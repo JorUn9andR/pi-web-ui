@@ -105,4 +105,5 @@ jobs:
             echo "Expected 1 tarball in release/npm, found ${#files[@]}"
             exit 1
           fi
-          npm publish "${files[0]}" --access public
+          npm --version
+          npm publish "${files[0]}" --access public --loglevel verbose
