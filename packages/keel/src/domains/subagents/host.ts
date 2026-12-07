@@ -6,6 +6,7 @@ import type {
 	SubagentCompletionRecord,
 	SubagentResumeResult,
 	SubagentSnapshot,
+	SubagentSteerReceipt,
 	SubagentToolHost,
 } from "../../subagents.js";
 import type { QuestionAnswer, UiQuestion } from "../../protocol.js";
@@ -53,7 +54,7 @@ export interface SubagentHostInput {
 	snapshots: SubagentSnapshotSource;
 	spawn: (spec: SubagentSpawnSpec) => Promise<string>;
 	stop: (id: string) => Promise<void>;
-	steer: (id: string, message: string) => Promise<void>;
+	steer: (id: string, message: string) => Promise<SubagentSteerReceipt | void>;
 	templates: () => SubagentTemplateInfo[];
 	/** 注入但当前没有消费者：本文件实现的成员都不计时（账本自带 `now`）——保留是因为任务规格要求这个入参。 */
 	now: () => number;

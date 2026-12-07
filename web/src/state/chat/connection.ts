@@ -307,6 +307,16 @@ export function openChatSocket(deps: ConnectionDeps): void {
 			case "sessions":
 				dispatch({ type: "sessions", sessions: msg.sessions, cwd: msg.cwd, hasMore: msg.hasMore });
 				break;
+			case "session_patched":
+				dispatch({
+					type: "session_patched",
+					cwd: msg.cwd,
+					path: msg.path,
+					...(msg.name !== undefined ? { name: msg.name } : {}),
+					...(msg.pinned !== undefined ? { pinned: msg.pinned } : {}),
+					...(msg.session !== undefined ? { session: msg.session } : {}),
+				});
+				break;
 			case "native_cli_prompt_submitted": {
 				const current = chatApi.current.chat;
 				const conversation = current.conversations.find(

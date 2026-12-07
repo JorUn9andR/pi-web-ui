@@ -9,7 +9,21 @@ import type {
 	TurnStartOptions,
 } from "../../contracts/session.js";
 import type { Conversation } from "../../kernel/conversation/index.js";
+import { SessionRetiredError } from "../../session-turns.js";
 import { feedSteer, feedTurn } from "./feed.js";
+
+export type TurnDeliveryState = "delivered" | "queued" | "started" | "missed";
+
+export interface TurnDeliveryReceipt {
+	state: TurnDeliveryState;
+}
+
+export interface TurnDeliverOptions {
+	/** 空闲态即将启动新一轮之前的同步钩子（例如子代理重开注册表与账本）。 */
+	onBeforeStart?: () => void;
+	/** 异步启动的一轮收尾后的回调。 */
+	onSettled?: (outcome: "done" | "failed", error?: unknown) => void;
+}
 
 export class TurnRejectedError extends Error {
 	readonly code = "turn_rejected" as const;
@@ -98,12 +112,55 @@ export class TurnRunner {
 		}
 	}
 
-	async steer(conv: Conversation, session: TurnCapableSession, input: string | TurnInput): Promise<void> {
+	async steer(
+		conv: Conversation,
+		session: TurnCapableSession,
+		input: string | TurnInput,
+		opts?: { onDisposition?(disposition: TurnPromptDisposition): void },
+	): Promise<void> {
 		this.assertAcceptsTurns(conv);
 		if (conv.phase !== "running") {
 			throw new TurnRejectedError(conv.id, `steer needs a running turn, phase is ${conv.phase}`);
 		}
-		await feedSteer(session, input);
+		await feedSteer(session, input, opts);
+	}
+
+	/**
+	 * 统一投递口（运行中 steer、空闲重开新一轮、不可接输入/已退役回 missed），
+	 * 并返回真实的投递回执（delivered / queued / started / missed）。
+	 */
+	async deliver(
+		conv: Conversation,
+		session: TurnCapableSession,
+		input: string | TurnInput,
+		opts?: TurnDeliverOptions,
+	): Promise<TurnDeliveryReceipt> {
+		if (!conv.acceptsTurns) return { state: "missed" };
+		if (conv.phase === "idle") {
+			opts?.onBeforeStart?.();
+			void this.start(conv, session, input).then(
+				() => {
+					opts?.onSettled?.("done");
+				},
+				(error: unknown) => {
+					opts?.onSettled?.("failed", error);
+				},
+			);
+			return { state: "started" };
+		}
+		if (conv.phase !== "running") return { state: "missed" };
+		let disposition: TurnPromptDisposition | undefined;
+		try {
+			await this.steer(conv, session, input, {
+				onDisposition: (next) => {
+					disposition = next;
+				},
+			});
+		} catch (error) {
+			if (error instanceof SessionRetiredError) return { state: "missed" };
+			throw error;
+		}
+		return { state: conv.compaction || disposition === "queued" ? "queued" : "delivered" };
 	}
 
 	/** 以结构化自定义消息开启一轮（如后台任务完成通知），复用统一的相位与 streaming 生命周期。 */

@@ -37,6 +37,15 @@ export function feedTurn(
 	});
 }
 
-export function feedSteer(session: TurnCapableSession, input: string | TurnInput): Promise<void> {
-	return steerSession(session as unknown as AgentSession, textOf(input), imagesOf(input));
+export function feedSteer(
+	session: TurnCapableSession,
+	input: string | TurnInput,
+	options: Pick<FeedTurnOptions, "onDisposition"> = {},
+): Promise<void> {
+	const images = imagesOf(input);
+	return promptSession(session as unknown as AgentSession, textOf(input), {
+		deliverAs: "steer",
+		...(images?.length ? { images } : {}),
+		...(options.onDisposition ? { onDisposition: options.onDisposition } : {}),
+	});
 }

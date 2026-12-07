@@ -284,6 +284,39 @@ export class MultiEngineBroker {
 			this.emitMergedSessions(cwdKey, rawCwd);
 			return;
 		}
+		if (msg.type === "session_patched") {
+			const cwdKey = normalizePathKey(msg.cwd);
+			const key = `${engine}:${cwdKey}`;
+			const pathKey = normalizePathKey(msg.path);
+			const existing = this.sessionsByKey.get(key);
+			if (existing) {
+				let found = false;
+				const updated = existing.sessions.map((s) => {
+					if (normalizePathKey(s.path) !== pathKey) return s;
+					found = true;
+					return {
+						...s,
+						...(msg.name !== undefined ? { name: msg.name, displayName: msg.name } : {}),
+						...(msg.pinned !== undefined ? { pinned: msg.pinned } : {}),
+					};
+				});
+				if (!found && msg.session) {
+					updated.unshift({ ...msg.session, engine });
+				}
+				this.sessionsByKey.set(key, { ...existing, sessions: updated });
+			}
+			if (msg.name !== undefined) {
+				this.options.sessionIndex?.renameSession(msg.path, msg.name, engine);
+			}
+			if (msg.pinned !== undefined) {
+				this.options.sessionIndex?.pinSession(msg.path, msg.pinned, engine);
+			}
+			this.options.send({
+				...msg,
+				...(msg.session ? { session: { ...msg.session, engine } } : {}),
+			});
+			return;
+		}
 		if (msg.type === "session_search_results") {
 			const pending = this.pendingSearches.get(msg.reqId);
 			if (pending) {

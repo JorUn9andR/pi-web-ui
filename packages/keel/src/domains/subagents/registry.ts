@@ -155,6 +155,16 @@ export class SubagentRegistry {
 		return true;
 	}
 
+	/** 返工重启：把已结算的子代理重新置为 running，以便新一轮结束后再次收口。 */
+	reopen(id: string): boolean {
+		const record = this.records.get(id);
+		if (!record) return false;
+		record.state = "running";
+		delete record.settledAt;
+		delete record.error;
+		return true;
+	}
+
 	get(id: string): SubagentRecord | undefined {
 		const record = this.records.get(id);
 		return record ? copyOf(record) : undefined;

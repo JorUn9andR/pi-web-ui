@@ -254,4 +254,23 @@ describe("终态单调与已通知（issues #981 / #964）", () => {
 		expect(reopened.read("exec-abc")?.notifyAttempts).toBe(1);
 		rmSync(dir, { recursive: true, force: true });
 	});
+
+	it("restart 语义会清掉旧的终态与通知字段，避免返工或重派跳过通知（#1127 / #1128）", async () => {
+		const dir = dataDir();
+		const ledger = new SubagentLedger(dir, { now: () => 5000 });
+		ledger.upsert(record({ state: "running" }));
+		ledger.finish("exec-abc", "done", { outputTail: "第一轮结果" });
+		ledger.markNotified("exec-abc");
+		ledger.markResumed("exec-abc", "exec-next");
+		ledger.upsert(record({ state: "running", prompt: "返工" }), { restart: true });
+		const restarted = ledger.read("exec-abc");
+		expect(restarted?.state).toBe("running");
+		expect(restarted?.finishedAt).toBeUndefined();
+		expect(restarted?.notifiedAt).toBeUndefined();
+		expect(restarted?.notifyError).toBeUndefined();
+		expect(restarted?.resumedBy).toBeUndefined();
+		expect(restarted?.outputTail).toBeUndefined();
+		await ledger.flush();
+		rmSync(dir, { recursive: true, force: true });
+	});
 });

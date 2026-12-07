@@ -52,6 +52,47 @@ export function reduceSessions(state: ChatState, action: Action): ChatState | un
 				},
 			};
 		}
+		case "session_patched": {
+			const normTarget = normalizeSessionPathKey(action.cwd);
+			const pathKey = normalizeSessionPathKey(action.path);
+			if (!pathKey) return state;
+			const applyPatch = (list: SessionSummary[]): SessionSummary[] => {
+				let found = false;
+				const next = list.map((s) => {
+					if (normalizeSessionPathKey(s.path) !== pathKey) return s;
+					found = true;
+					return {
+						...s,
+						...(action.name !== undefined ? { name: action.name, displayName: action.name } : {}),
+						...(action.pinned !== undefined ? { pinned: action.pinned } : {}),
+					};
+				});
+				if (!found && action.session) {
+					next.unshift(action.session);
+				}
+				return next;
+			};
+			const isCurrent = !normTarget || normalizeSessionPathKey(state.state?.cwd) === normTarget;
+			const nextSessions = isCurrent ? applyPatch(state.sessions) : state.sessions;
+			if (isCurrent) writeCachedSessions(state.state?.cwd, nextSessions, "all");
+			let nextProjectSessions = state.projectSessions;
+			if (normTarget) {
+				const prevList = state.projectSessions?.[normTarget];
+				if (prevList || action.session) {
+					const patchedList = applyPatch(prevList ?? []);
+					writeCachedSessions(action.cwd, patchedList, "all");
+					nextProjectSessions = {
+						...state.projectSessions,
+						[normTarget]: patchedList,
+					};
+				}
+			}
+			return {
+				...state,
+				sessions: nextSessions,
+				projectSessions: nextProjectSessions,
+			};
+		}
 		case "sessions": {
 			const targetCwd = action.cwd ?? (action as { targetCwd?: string }).targetCwd;
 			const isCurrent = !targetCwd || normalizeSessionPathKey(targetCwd) === normalizeSessionPathKey(state.state?.cwd);

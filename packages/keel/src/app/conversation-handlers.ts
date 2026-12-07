@@ -1,9 +1,13 @@
+import { resolve } from "node:path";
 import type { ConversationId } from "../contracts/ids.js";
 import type { TransportPort } from "../contracts/ports.js";
 import type { SnapshotConversationView } from "../contracts/snapshot-view.js";
+import type { SessionSummary } from "../protocol.js";
 import type { Conversation, ConversationRegistry } from "../kernel/conversation/index.js";
 import { dismissConversation, renameConversation, renameSession } from "../domains/sessions/index.js";
 import { buildProjectScriptsFrame } from "../project-scripts.js";
+import { restoreWorkspaceUriFromSessionDir } from "../remote-workspace.js";
+import { readCwdFromSessionHeader } from "../session-search.js";
 
 export interface ConversationDispatchOptions {
 	registry: ConversationRegistry<Conversation>;
@@ -19,6 +23,8 @@ export interface ConversationDispatchOptions {
 	): Promise<{ title: string } | void> | { title: string } | void;
 	/** 标题落盘后重扫所属项目的历史列表。 */
 	refreshSessionsFor?(cwd: string): Promise<void> | void;
+	/** 单条历史会话增量补丁（先于重扫立即更新客户端，不等磁盘全目录扫描）。 */
+	patchSession?(patch: { cwd: string; path: string; name?: string; pinned?: boolean; session?: SessionSummary }): void;
 	/** 出快照（切对话 / 计数变化后）。 */
 	requestSnapshot(): void;
 	/** `conversations` 帧（老 `emitConversations`）：换活动对话、移出一行之后要推。 */
@@ -57,6 +63,7 @@ export interface ConversationDispatchHandlers {
 	activeConversations(): number;
 	pendingMessages(): number;
 	getMessagesOfConversation(convId: string): unknown[] | undefined;
+	renameSession(path: string, name: string): Promise<void>;
 	renameConversation(id: string, name: string): Promise<void>;
 	dismissConversation(id: string, withFinishedSubagents?: boolean): Promise<void>;
 	abort(): Promise<void>;
@@ -91,6 +98,44 @@ export function createConversationDispatchHandlers(options: ConversationDispatch
 	const notice = (level: "info" | "warning" | "error", text: string, textEn: string): void => {
 		if (options.transport.isClosed()) return;
 		options.transport.send({ type: "notice", level, text, textEn });
+	};
+
+	const persistTitle = async (sessionFile: string, title: string): Promise<string | null> => {
+		if (!options.persistSessionTitle) return title;
+		try {
+			const persisted = await options.persistSessionTitle(sessionFile, title);
+			return persisted?.title || title;
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			notice("error", `重命名未保存：${reason}`, `Could not save the new conversation name: ${reason}`);
+			return null;
+		}
+	};
+
+	const refreshCwdSessions = async (targetCwd: string, warnOnFail: boolean): Promise<void> => {
+		if (!targetCwd || !options.refreshSessionsFor) return;
+		try {
+			await options.refreshSessionsFor(targetCwd);
+		} catch (error) {
+			if (!warnOnFail) return;
+			const reason = error instanceof Error ? error.message : String(error);
+			notice(
+				"warning",
+				`标题已保存，但历史列表刷新失败：${reason}`,
+				`The new name was saved, but refreshing the session list failed: ${reason}`,
+			);
+		}
+	};
+
+	const resolveSessionCwd = async (sessionFile: string, holder?: Conversation): Promise<string> => {
+		if (holder?.meta.cwd) return holder.meta.cwd;
+		try {
+			const headerCwd = restoreWorkspaceUriFromSessionDir((await readCwdFromSessionHeader(resolve(sessionFile))) ?? "");
+			if (headerCwd) return headerCwd;
+		} catch {
+			// 转录头不可读时退回当前工作区
+		}
+		return options.cwd();
 	};
 	/** 切对话失败必须发终止帧：客户端已按 35% 启动了过渡态，不能靠 20s 定时器兜底。 */
 	const transitionError = (target: string, text: string, textEn: string): void => {
@@ -165,21 +210,38 @@ export function createConversationDispatchHandlers(options: ConversationDispatch
 			return [...view.messages];
 		},
 
+		async renameSession(path: string, name: string): Promise<void> {
+			const normalized = renameSession({ sessionFile: path, title: name });
+			const title = await persistTitle(path, normalized.title);
+			if (title === null) return;
+			const holder = options.registry.bySessionFile(path) ?? options.registry.bySessionFile(resolve(path));
+			if (holder) {
+				const res = renameConversation({
+					registry: options.registry,
+					conversationId: holder.id,
+					title,
+					now: options.now(),
+				});
+				if (res.renamed) {
+					options.pushConversations?.();
+					options.requestSnapshot();
+				}
+			}
+			const targetCwd = await resolveSessionCwd(path, holder);
+			options.patchSession?.({ cwd: targetCwd, path, name: title });
+			await refreshCwdSessions(targetCwd, true);
+		},
+
 		async renameConversation(id: string, name: string): Promise<void> {
 			const conversation = options.registry.get(id);
 			if (!conversation) return;
 			const sessionFile = conversation.meta.sessionFile;
 			const normalized = renameSession({ sessionFile: sessionFile ?? "", title: name });
 			let title = normalized.title;
-			if (sessionFile && options.persistSessionTitle) {
-				try {
-					const persisted = await options.persistSessionTitle(sessionFile, title);
-					if (persisted?.title) title = persisted.title;
-				} catch (error) {
-					const reason = error instanceof Error ? error.message : String(error);
-					notice("error", `重命名未保存：${reason}`, `Could not save the new conversation name: ${reason}`);
-					return;
-				}
+			if (sessionFile) {
+				const persisted = await persistTitle(sessionFile, title);
+				if (persisted === null) return;
+				title = persisted;
 			}
 			const res = renameConversation({
 				registry: options.registry,
@@ -190,17 +252,8 @@ export function createConversationDispatchHandlers(options: ConversationDispatch
 			if (!res.renamed) return;
 			options.pushConversations?.();
 			options.requestSnapshot();
-			if (sessionFile && options.refreshSessionsFor) {
-				try {
-					await options.refreshSessionsFor(conversation.meta.cwd);
-				} catch (error) {
-					const reason = error instanceof Error ? error.message : String(error);
-					notice(
-						"warning",
-						`标题已保存，但历史列表刷新失败：${reason}`,
-						`The new name was saved, but refreshing the session list failed: ${reason}`,
-					);
-				}
+			if (sessionFile) {
+				await refreshCwdSessions(conversation.meta.cwd, true);
 			}
 		},
 
@@ -225,7 +278,10 @@ export function createConversationDispatchHandlers(options: ConversationDispatch
 					return;
 				}
 			}
-			await dismissConversation({
+			const targetCwd = conversation.meta.cwd;
+			const sessionFile = conversation.meta.sessionFile;
+			const messageCount = sessionFile ? (options.viewOf?.(conversation)?.messages.length ?? 0) : 0;
+			const res = await dismissConversation({
 				registry: options.registry,
 				conversationId: id as ConversationId,
 				withFinishedSubagents,
@@ -233,6 +289,24 @@ export function createConversationDispatchHandlers(options: ConversationDispatch
 				...(options.isAllowedPath ? { isAllowedPath: options.isAllowedPath } : {}),
 				closeSession: (convId) => options.closeSession?.(convId),
 			});
+			// 被移出的转录还在盘上：先立即下发单条补丁帧并重扫历史列表，再推 conversations，
+			// 客户端既无需等全目录重扫，也不会在两帧之间把这一行抹掉（#1126）。
+			if (res.dismissed && sessionFile && targetCwd) {
+				options.patchSession?.({
+					cwd: targetCwd,
+					path: sessionFile,
+					session: {
+						path: sessionFile,
+						name: conversation.meta.title,
+						displayName: conversation.meta.title,
+						firstMessage: conversation.meta.title,
+						messageCount,
+						modified: conversation.meta.lastActiveAt || options.now(),
+						cwd: targetCwd,
+					},
+				});
+				await refreshCwdSessions(targetCwd, false);
+			}
 			// 老 `emitConversations()` + `flushSnapshot()`：不移出帧，左栏还顶着已关掉的那一行。
 			options.pushConversations?.();
 			options.requestSnapshot();

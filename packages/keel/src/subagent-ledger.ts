@@ -305,8 +305,22 @@ export class SubagentLedger {
 		const next: LedgerRunRecord = {
 			...previous,
 			...patch,
+			...(opts.restart
+				? {
+						finishedAt: undefined,
+						notifiedAt: undefined,
+						notifyError: undefined,
+						notifyAttempts: undefined,
+						error: undefined,
+						evidence: undefined,
+						resumedBy: undefined,
+					}
+				: {}),
 			prompt: boundText(patch.prompt || previous?.prompt, LEDGER_PROMPT_CAP) ?? "",
-			outputTail: boundText(patch.outputTail ?? previous?.outputTail, LEDGER_OUTPUT_CAP),
+			outputTail: boundText(
+				opts.restart ? patch.outputTail : (patch.outputTail ?? previous?.outputTail),
+				LEDGER_OUTPUT_CAP,
+			),
 			createdAt: previous?.createdAt ?? patch.createdAt ?? this.now(),
 			updatedAt: patch.updatedAt ?? this.now(),
 			bootId: patch.bootId || previous?.bootId || BOOT_ID,

@@ -3419,6 +3419,7 @@ export type ServerMessage =
 	| { type: "extension_inventory_changed" }
 	| { type: "heartbeat"; hostMetrics?: UiHostMetrics; latencyMs?: number }
 	| { type: "sessions"; sessions: SessionSummary[]; cwd?: string; hasMore?: boolean }
+	| { type: "session_patched"; cwd: string; path: string; name?: string; pinned?: boolean; session?: SessionSummary }
 	/** Filename matches for the global search panel (reqId echo). Always sent
 	 *  in reply to a search_files request — ok:false means the walk failed. */
 	| {

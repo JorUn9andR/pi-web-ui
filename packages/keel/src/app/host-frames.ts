@@ -7,7 +7,7 @@ import { refreshSessions, sessionListLimitOf } from "../domains/history/index.js
 import type { ModelPusher } from "../domains/models/index.js";
 import type { Conversation } from "../kernel/conversation/index.js";
 import { DEFAULT_CONV_TITLE } from "../agent-formatters.js";
-import type { ServerMessage } from "../protocol.js";
+import type { ServerMessage, SessionSummary } from "../protocol.js";
 import type { NativeCliPort } from "../contracts/native-cli.js";
 import type { MobileNotificationEvent } from "../mobile-notification-events.js";
 import type { TerminalHost } from "../domains/terminals/index.js";
@@ -74,6 +74,9 @@ export function buildClientFrames(opts: {
 				return;
 			}
 			await pushSessionsFor(targetCwd, runtime.historyRootFor(targetCwd));
+		},
+		patchSession: (patch: { cwd: string; path: string; name?: string; pinned?: boolean; session?: SessionSummary }) => {
+			if (!transport.isClosed()) transport.send({ type: "session_patched", ...patch });
 		},
 		listModels: () => {
 			void modelPusher.push();

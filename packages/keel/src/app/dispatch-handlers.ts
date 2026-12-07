@@ -16,7 +16,6 @@ import {
 	createConversationStateHandlers,
 	createPersistConversationHandlers,
 	maxOpenConversationsNotice,
-	renameSession,
 	type SessionManagerLike,
 } from "../domains/sessions/index.js";
 import { createBackgroundHandlers } from "../domains/background/index.js";
@@ -189,6 +188,7 @@ export function createDispatchHandlers(runtime: DispatchRuntime): DispatchAssemb
 		transport: runtime.options.transport,
 		persistSessionTitle: runtime.options.persistSessionTitle,
 		refreshSessionsFor: (cwd) => runtime.optionalFrames()?.refreshSessionsFor?.(cwd),
+		patchSession: (patch) => runtime.optionalFrames()?.patchSession?.(patch),
 		cwd: () => runtime.cwd,
 		...(runtime.options.viewOf ? { viewOf: runtime.options.viewOf } : {}),
 		onActivated: (id) => runtime.publisher.switchConversation(id),
@@ -541,11 +541,7 @@ export function createDispatchHandlers(runtime: DispatchRuntime): DispatchAssemb
 			),
 		deleteProjectSessions: (path: string) =>
 			deleteProjectSessions({ ...sessionDeleteBase, historyRootFor: (cwd) => runtime.historyRootFor(cwd) }, path),
-		renameSession: async (path: string, name: string) => {
-			const { title } = renameSession({ sessionFile: path, title: name });
-			await runtime.options.persistSessionTitle?.(path, title);
-		},
-		// 对话级派发（切对话 / 终端归属 / 脚本 / 计数 / 消息 / 改名 / 关闭 / 中止）。
+		// 对话级派发（切对话 / 终端归属 / 脚本 / 计数 / 消息 / 历史行与对话改名 / 关闭 / 中止）。
 		...conversationDispatch,
 	};
 	// 分发表晚绑定：腾位（`vacateActive`）需要建一条**不复用当前对话**的新空白对话，否则唯一空白对话无法移出。

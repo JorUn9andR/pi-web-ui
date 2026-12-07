@@ -1,4 +1,5 @@
 import type { ClientId, ConversationId } from "../contracts/ids.js";
+import type { SessionSummary } from "../protocol.js";
 import type { ModelAdminPort, ModelMemoryPort } from "../contracts/model-admin.js";
 import type { SettingsFramePort } from "../contracts/settings.js";
 import type { SlashCommandsPort } from "../contracts/commands.js";
@@ -41,6 +42,8 @@ export interface ClientFrames {
 	refreshSessions(): Promise<void>;
 	/** 只重扫当前项目；`targetCwd` 不是当前项目时不动（别的项目的会话目录只有宿主认得）。 */
 	refreshSessionsFor?(targetCwd: string): Promise<void>;
+	/** 单条会话增量补丁（改名 / 关闭落回历史行），不等整目录重扫即可立即更新客户端与缓存。 */
+	patchSession?(patch: { cwd: string; path: string; name?: string; pinned?: boolean; session?: SessionSummary }): void;
 	pushProjects(): Promise<void>;
 	listModels(): void;
 	/** 全局默认模型帧（`default_model`）：换默认模型后必须显式推一次。 */

@@ -1,8 +1,12 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { createSubagentRuntime } from "../../packages/keel/src/app/subagent-runtime.js";
 import { Conversation, ConversationRegistry } from "../../packages/keel/src/kernel/conversation/index.js";
-import type { ClientRuntime } from "../../packages/keel/src/app/client-runtime.js";
+import { ClientRuntime } from "../../packages/keel/src/app/client-runtime.js";
 import type { SessionRegistry } from "../../packages/keel/src/app/session-registry.js";
+import { getSubagentLedger } from "../../packages/keel/src/subagent-ledger.js";
 
 function fakeRuntime() {
 	const registry = new ConversationRegistry<Conversation>();
@@ -12,6 +16,7 @@ function fakeRuntime() {
 	const runtime = {
 		registry,
 		turns,
+		isDisposed: () => false,
 		activeConversationId: () => active || undefined,
 		createConversation: (init: {
 			id?: string;
@@ -395,5 +400,313 @@ describe("app · 子代理派发的运行态", () => {
 			{ cwd: "/work" },
 		);
 		expect(childB.model).toBe(explicitModel);
+	});
+});
+
+describe("#1127 · 子代理 id 跨实例/跨重启唯一", () => {
+	it("两个全新 ClientRuntime 生成的子代理 id 不撞号且带 sa- 前缀", () => {
+		const mk = (clientId: string) =>
+			new ClientRuntime({
+				clientId,
+				cwd: "/work",
+				transport: { send: () => {}, isClosed: () => false },
+				env: () => ({}) as never,
+				clock: { now: () => 1000, after: () => () => {} },
+			});
+		const r1 = mk("c1");
+		const r2 = mk("c2");
+		const a = r1.openChildConversation({ parentId: "p1", title: "A" });
+		const b = r2.openChildConversation({ parentId: "p1", title: "B" });
+		expect(a.id).toMatch(/^sa-[0-9a-f]{8}$/);
+		expect(b.id).toMatch(/^sa-[0-9a-f]{8}$/);
+		expect(a.id).not.toBe(b.id);
+	});
+});
+
+describe("#1128 · steer 空闲返工与回执 + resume 上下文", () => {
+	it("空闲子代理 steer：重开同一会话新一轮、返回 restarted、完成后再次通知父对话", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "keel-sa-steer-"));
+		try {
+			const registry = new ConversationRegistry<Conversation>();
+			const parent = registry.add(
+				new Conversation({ id: "parent", clientId: "client-1", cwd: "/work", kind: "user", createdAt: 1 }),
+			);
+			registry.activate(parent.id);
+			let round = 0;
+			let finishTurn: (() => void) | undefined;
+			const childSession = {
+				getLastAssistantText: () => (round === 1 ? "初稿完成" : "返工完成"),
+				dispose: () => {},
+			};
+			const sessions = {
+				get: vi.fn((id: string) => (id.startsWith("sa-") ? { session: childSession } : undefined)),
+				ensure: vi.fn(async () => ({ session: childSession, sessionId: "s-child", dispose: () => {} })),
+				close: vi.fn(),
+			};
+			const turns = {
+				start: vi.fn(
+					(conv: Conversation) =>
+						new Promise<"done">((resolve) => {
+							round++;
+							conv.beginTurn(1000);
+							finishTurn = () => {
+								conv.endTurn(1001);
+								resolve("done");
+							};
+						}),
+				),
+				steer: vi.fn(async () => {}),
+			};
+			const noteConversation = vi.fn(async () => {});
+			const runtime = {
+				clientId: "client-1",
+				registry,
+				turns,
+				noteConversation,
+				isDisposed: () => false,
+				options: {
+					clientId: "client-1",
+					sessions,
+					transport: { send: vi.fn(), isClosed: () => false },
+					stateStore: () => ({ dataDir, getSettingsSnapshot: () => ({}) }),
+				},
+				activeConversationId: () => "parent",
+				openChildConversation: (init: { parentId: string; title: string; cwd?: string }) => {
+					const conv = new Conversation({
+						id: "sa-rework01",
+						clientId: "client-1",
+						cwd: init.cwd ?? "/work",
+						kind: "subagent",
+						createdAt: 1,
+						parentId: init.parentId,
+						title: init.title,
+					});
+					registry.add(conv);
+					return conv;
+				},
+			} as unknown as ClientRuntime;
+
+			const subagents = createSubagentRuntime({
+				runtime,
+				sessions: sessions as unknown as SessionRegistry,
+				now: () => 2000,
+			});
+			const tool = subagents.toolFor("parent") as {
+				execute: (
+					id: string,
+					params: Record<string, unknown>,
+					s: unknown,
+					u: unknown,
+					ctx: { cwd: string },
+				) => Promise<{
+					content: { text: string }[];
+				}>;
+			};
+
+			await tool.execute("t1", { action: "spawn", prompt: "写初稿" }, undefined, undefined, { cwd: "/work" });
+			finishTurn!();
+			await vi.waitFor(() => expect(noteConversation).toHaveBeenCalledTimes(1), { timeout: 2000 });
+
+			// 空闲态 steer → 在同一会话重启新一轮
+			const steerRes = await tool.execute(
+				"t2",
+				{ action: "steer", runId: "sa-rework01", message: "按意见返工" },
+				undefined,
+				undefined,
+				{ cwd: "/work" },
+			);
+			expect(steerRes.content[0].text).toContain("restarted");
+			expect(turns.start).toHaveBeenCalledTimes(2);
+			expect(getSubagentLedger(dataDir).read("sa-rework01")?.state).toBe("running");
+
+			finishTurn!();
+			await vi.waitFor(() => expect(noteConversation).toHaveBeenCalledTimes(2), { timeout: 2000 });
+			expect(getSubagentLedger(dataDir).read("sa-rework01")?.state).toBe("done");
+		} finally {
+			await getSubagentLedger(dataDir).flush();
+			await rm(dataDir, { recursive: true, force: true });
+		}
+	});
+
+	it("运行中 steer 返回 queued/delivered 回执，会话不存在返回 missed", async () => {
+		const registry = new ConversationRegistry<Conversation>();
+		const parent = registry.add(
+			new Conversation({ id: "parent", clientId: "client-1", cwd: "/work", kind: "user", createdAt: 1 }),
+		);
+		registry.activate(parent.id);
+		const child = registry.add(
+			new Conversation({
+				id: "sa-live01",
+				clientId: "client-1",
+				cwd: "/work",
+				kind: "subagent",
+				createdAt: 1,
+				parentId: "parent",
+				title: "live",
+			}),
+		);
+		child.beginTurn(100);
+		let nextDisposition: "queued" | undefined = "queued";
+		const turns = {
+			start: vi.fn(async () => "done" as const),
+			steer: vi.fn(async (_c: Conversation, _s: unknown, _m: string, opts?: { onDisposition?(d: string): void }) => {
+				if (nextDisposition) opts?.onDisposition?.(nextDisposition);
+			}),
+		};
+		const sessions = {
+			get: vi.fn((id: string) => (id === "sa-live01" ? { session: { dispose: () => {} } } : undefined)),
+			ensure: vi.fn(),
+			close: vi.fn(),
+		};
+		const runtime = {
+			clientId: "client-1",
+			registry,
+			turns,
+			options: { clientId: "client-1", sessions, transport: { send: vi.fn(), isClosed: () => false } },
+			activeConversationId: () => "parent",
+		} as unknown as ClientRuntime;
+
+		const subagents = createSubagentRuntime({
+			runtime,
+			sessions: sessions as unknown as SessionRegistry,
+			now: () => 1000,
+		});
+		const tool = subagents.toolFor("parent") as {
+			execute: (
+				id: string,
+				params: Record<string, unknown>,
+				s: unknown,
+				u: unknown,
+				ctx: { cwd: string },
+			) => Promise<{ content: { text: string }[] }>;
+		};
+		const queuedRes = await tool.execute(
+			"t1",
+			{ action: "steer", runId: "sa-live01", message: "排队消息" },
+			undefined,
+			undefined,
+			{ cwd: "/work" },
+		);
+		expect(queuedRes.content[0].text).toContain("queued");
+		nextDisposition = undefined;
+		const deliveredRes = await tool.execute(
+			"t2",
+			{ action: "steer", runId: "sa-live01", message: "直达消息" },
+			undefined,
+			undefined,
+			{ cwd: "/work" },
+		);
+		expect(deliveredRes.content[0].text).toContain("delivered");
+		const missedRes = await tool.execute(
+			"t3",
+			{ action: "steer", runId: "sa-missing", message: "无效" },
+			undefined,
+			undefined,
+			{ cwd: "/work" },
+		);
+		expect(missedRes.content[0].text).toContain("not found");
+	});
+
+	it("resume 携带 outputTail 已知进度与原 model/thinking，并标记 resumedBy 防重复续跑", async () => {
+		const dataDir = await mkdtemp(join(tmpdir(), "keel-sa-resume-"));
+		try {
+			const registry = new ConversationRegistry<Conversation>();
+			const parent = registry.add(
+				new Conversation({ id: "parent", clientId: "client-1", cwd: "/work", kind: "user", createdAt: 1 }),
+			);
+			registry.activate(parent.id);
+			const ledger = getSubagentLedger(dataDir);
+			ledger.upsert({
+				runId: "sa-old01",
+				parentRunId: "parent",
+				cwd: "/work",
+				type: "explore",
+				title: "旧任务",
+				model: "openai/gpt-5",
+				thinking: "high",
+				prompt: "原始探索任务",
+				outputTail: "已完成一半文件扫描",
+				state: "interrupted",
+				bootId: "old-boot",
+				createdAt: 100,
+				updatedAt: 200,
+				persisted: false,
+			});
+
+			const childSession = { setModel: vi.fn(async () => {}), setThinkingLevel: vi.fn(), dispose: () => {} };
+			const sessions = {
+				get: vi.fn((id: string) => (id.startsWith("sa-") ? { session: childSession } : undefined)),
+				ensure: vi.fn(async () => ({ session: childSession, sessionId: "s-new", dispose: () => {} })),
+				close: vi.fn(),
+			};
+			const turns = { start: vi.fn(async () => "done" as const), steer: vi.fn(async () => {}) };
+			const runtime = {
+				clientId: "client-1",
+				registry,
+				turns,
+				options: {
+					clientId: "client-1",
+					sessions,
+					transport: { send: vi.fn(), isClosed: () => false },
+					stateStore: () => ({ dataDir, getSettingsSnapshot: () => ({}) }),
+					resolveModel: async (provider: string, id: string) => ({ provider, id }),
+				},
+				activeConversationId: () => "parent",
+				openChildConversation: (init: { parentId: string; title: string; cwd?: string }) => {
+					const conv = new Conversation({
+						id: "sa-new02",
+						clientId: "client-1",
+						cwd: init.cwd ?? "/work",
+						kind: "subagent",
+						createdAt: 1,
+						parentId: init.parentId,
+						title: init.title,
+					});
+					registry.add(conv);
+					return conv;
+				},
+			} as unknown as ClientRuntime;
+
+			const subagents = createSubagentRuntime({
+				runtime,
+				sessions: sessions as unknown as SessionRegistry,
+				now: () => 3000,
+			});
+			const tool = subagents.toolFor("parent") as {
+				execute: (
+					id: string,
+					params: Record<string, unknown>,
+					s: unknown,
+					u: unknown,
+					ctx: { cwd: string },
+				) => Promise<{ content: { text: string }[]; details?: Record<string, unknown> }>;
+			};
+			const first = await tool.execute(
+				"t1",
+				{ action: "resume", runId: "sa-old01", message: "继续扫完" },
+				undefined,
+				undefined,
+				{ cwd: "/work" },
+			);
+			expect(first.details).toMatchObject({ ok: true, runId: "sa-old01", convId: "sa-new02" });
+			const launchedPrompt = (turns.start.mock.calls[0] as unknown[])[2] as string;
+			expect(launchedPrompt).toContain("原始探索任务");
+			expect(launchedPrompt).toContain("已完成一半文件扫描");
+			expect(launchedPrompt).toContain("继续扫完");
+			expect(childSession.setModel).toHaveBeenCalledWith({ provider: "openai", id: "gpt-5" });
+			expect(childSession.setThinkingLevel).toHaveBeenCalledWith("high");
+
+			const dup = await tool.execute(
+				"t2",
+				{ action: "resume", runId: "sa-old01", message: "再续一次" },
+				undefined,
+				undefined,
+				{ cwd: "/work" },
+			);
+			expect(dup.details).toEqual({ ok: false, error: "already_resumed", runId: "sa-new02" });
+		} finally {
+			await getSubagentLedger(dataDir).flush();
+			await rm(dataDir, { recursive: true, force: true });
+		}
 	});
 });

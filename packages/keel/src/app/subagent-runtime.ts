@@ -1,4 +1,7 @@
-import type { SubagentSnapshot } from "../subagents.js";
+import { randomUUID } from "node:crypto";
+import type { SubagentSnapshot, SubagentSteerReceipt } from "../subagents.js";
+import type { TurnPromptDisposition } from "../contracts/session.js";
+import { SessionRetiredError } from "../session-turns.js";
 import { SubagentRegistry, type SubagentRecord } from "../domains/subagents/registry.js";
 import {
 	createSubagentToolHost,
@@ -126,7 +129,7 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 		entry.owner = owner;
 		entry.runIds.add(item.id);
 		noticeOwners.set(parentId, entry);
-		notices.announce({ parentId, isDisposed: () => owner.isDisposed(), item });
+		notices.announce({ parentId, isDisposed: () => owner.isDisposed?.() ?? false, item });
 	};
 
 	// 终态收口（注册表 → 账本 → 一条通知）在 `subagent-settlement.ts`（单源），这里只接账本与通知口。
@@ -198,6 +201,44 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 		},
 	};
 
+	const findSubagentTarget = (id: string): { owner: ClientRuntime; conv?: Conversation } => {
+		const own = runtime.registry.get(id);
+		if (own) return { owner: runtime, conv: own };
+		if (options.getRuntimes) {
+			for (const other of options.getRuntimes()) {
+				const otherConv = other.registry.get(id);
+				if (otherConv) return { owner: other, conv: otherConv };
+			}
+		}
+		return { owner: runtime };
+	};
+
+	const runSubagentTurn = (
+		owner: ClientRuntime,
+		childId: string,
+		conv: Conversation,
+		session: { getLastAssistantText?(): string | undefined },
+		prompt: string,
+	): void => {
+		void owner.turns.start(conv, session as never, prompt).then(
+			() => {
+				settlement.settle(owner, childId, {
+					state: "done",
+					output: session.getLastAssistantText?.() ?? "",
+					cwd: conv.meta.cwd,
+				});
+			},
+			(error: unknown) => {
+				settlement.settle(owner, childId, {
+					state: "failed",
+					error: error instanceof Error ? error.message : String(error),
+					output: session.getLastAssistantText?.() ?? "",
+					cwd: conv.meta.cwd,
+				});
+			},
+		);
+	};
+
 	const spawnChild = async (spec: SubagentSpawnSpec): Promise<string> => {
 		const parentId = spec.parentId ?? runtime.activeConversationId();
 		if (!parentId) throw new Error("子代理派发缺少父对话");
@@ -213,7 +254,9 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 			}
 		}
 
+		const runId = `sa-${randomUUID().slice(0, 8)}`;
 		const child = ownerRuntime.openChildConversation({
+			id: runId,
 			parentId,
 			title: spec.prompt.split("\n")[0]?.slice(0, 40) ?? spec.prompt.slice(0, 40),
 			cwd: spec.cwd,
@@ -226,42 +269,32 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 			prompt: spec.prompt,
 			...(spec.notifyOnDone === undefined ? {} : { notifyOnDone: spec.notifyOnDone }),
 		});
-		ledgerFor(ownerRuntime)?.upsert({
-			runId: child.id,
-			parentRunId: parentId,
-			cwd: child.meta.cwd,
-			type: spec.type,
-			title: child.meta.title,
-			prompt: spec.prompt,
-			state: "running",
-			createdAt: options.now(),
-			updatedAt: options.now(),
-			bootId: "",
-			persisted: Boolean(spec.persist),
-		});
+		ledgerFor(ownerRuntime)?.upsert(
+			{
+				runId: child.id,
+				parentRunId: parentId,
+				cwd: child.meta.cwd,
+				type: spec.type,
+				title: child.meta.title,
+				...(spec.templateName ? { template: spec.templateName } : {}),
+				...(spec.model ? { model: spec.model } : {}),
+				...(spec.thinking ? { thinking: spec.thinking } : {}),
+				prompt: spec.prompt,
+				state: "running",
+				createdAt: options.now(),
+				updatedAt: options.now(),
+				bootId: "",
+				persisted: Boolean(spec.persist),
+			},
+			{ restart: true },
+		);
 		try {
 			const sessionRegistry = ownerRuntime.options.sessions ?? sessions;
 			const opened = await sessionRegistry.ensure(child);
 			// 子代理会话的模型与档位必须在第一轮之前落到 SDK 会话上：先设模型再设档位，否则跑的是 SDK 默认配置。
 			await applyModel(opened.session, ownerRuntime, parentId, spec);
 			applyThinkingLevel(opened.session, parentId, spec);
-			void ownerRuntime.turns.start(child, opened.session, spec.prompt).then(
-				() => {
-					settlement.settle(ownerRuntime, child.id, {
-						state: "done",
-						output: opened.session.getLastAssistantText?.() ?? "",
-						cwd: child.meta.cwd,
-					});
-				},
-				(error: unknown) => {
-					settlement.settle(ownerRuntime, child.id, {
-						state: "failed",
-						error: error instanceof Error ? error.message : String(error),
-						output: opened.session.getLastAssistantText?.() ?? "",
-						cwd: child.meta.cwd,
-					});
-				},
-			);
+			runSubagentTurn(ownerRuntime, child.id, child, opened.session, spec.prompt);
 		} catch (error) {
 			// 父对话的这个工具调用会同步抛出：结果已经知道，不再另发一条异步通知。
 			settlement.settle(
@@ -293,22 +326,51 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 			owner.options.sessions?.close(id);
 			settlement.settle(owner, id, { state: "stopped" });
 		},
-		steer: async (id, message) => {
-			let owner = runtime;
-			let conv = runtime.registry.get(id);
-			if (!conv && options.getRuntimes) {
-				for (const other of options.getRuntimes()) {
-					const otherConv = other.registry.get(id);
-					if (otherConv) {
-						owner = other;
-						conv = otherConv;
-						break;
-					}
-				}
-			}
+		steer: async (id, message): Promise<SubagentSteerReceipt> => {
+			const { owner, conv } = findSubagentTarget(id);
 			const opened = owner.options.sessions?.get(id);
-			if (!conv || !opened) throw new Error(`子代理 ${id} 没有在跑的会话`);
-			await owner.turns.steer(conv, opened.session, message);
+			if (!conv || !conv.acceptsTurns || !opened) return { state: "missed" };
+			const reopenForRework = () => {
+				registry.reopen(id);
+				const ledger = ledgerFor(owner);
+				const existing = ledger?.read(id);
+				if (ledger && existing) {
+					ledger.upsert({ ...existing, runId: id, state: "running", updatedAt: options.now() }, { restart: true });
+					ledger.event(id, "steer_restart");
+				}
+			};
+			if (typeof owner.turns.deliver === "function") {
+				const receipt = await owner.turns.deliver(conv, opened.session, message, {
+					onBeforeStart: reopenForRework,
+					onSettled: (outcome, error) => {
+						settlement.settle(owner, id, {
+							state: outcome,
+							...(error !== undefined ? { error: error instanceof Error ? error.message : String(error) } : {}),
+							output: opened.session.getLastAssistantText?.() ?? "",
+							cwd: conv.meta.cwd,
+						});
+					},
+				});
+				return { state: receipt.state === "started" ? "restarted" : receipt.state };
+			}
+			if (conv.phase === "idle") {
+				reopenForRework();
+				runSubagentTurn(owner, id, conv, opened.session, message);
+				return { state: "restarted" };
+			}
+			if (conv.phase !== "running") return { state: "missed" };
+			let disposition: TurnPromptDisposition | undefined;
+			try {
+				await owner.turns.steer(conv, opened.session, message, {
+					onDisposition: (next) => {
+						disposition = next;
+					},
+				});
+			} catch (error) {
+				if (error instanceof SessionRetiredError) return { state: "missed" };
+				throw error;
+			}
+			return { state: conv.compaction || disposition === "queued" ? "queued" : "delivered" };
 		},
 		templates: () => [...templateRows()],
 		selfId: () => runtime.activeConversationId(),
@@ -396,25 +458,35 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 		 * 不是假装接上原转录。
 		 */
 		resume: async (selfId, runId, message) => {
-			const rec = ledgerFor(runtime)?.read(runId);
-			if (!rec) return { ok: false, error: `Run ${runId} is not in the ledger.` };
-			const prompt = [rec.prompt, message?.trim()].filter((part) => part && part.trim()).join("\n\n");
+			const ledger = ledgerFor(runtime);
+			const rec = ledger?.read(runId);
+			if (!rec) return { ok: false, error: "not_found" };
+			if (rec.resumedBy) return { ok: false, error: "already_resumed", runId: rec.resumedBy };
+			if (registry.get(runId)?.state === "running") return { ok: false, error: "running" };
+			if (!runtime.registry.get(selfId)) return { ok: false, error: "parent_missing" };
+			const progress = rec.outputTail?.trim();
+			const prompt = [rec.prompt, progress ? `[已知进度 / Known progress]\n${progress}` : "", message?.trim()]
+				.filter((part) => part && part.trim())
+				.join("\n\n");
 			if (!prompt) return { ok: false, error: "Nothing to resume: the run has no prompt." };
 			const convId = await spawnChild({
 				prompt,
 				type: rec.type || "general",
 				cwd: rec.cwd || runtime.registry.activeConv()?.meta.cwd || "",
 				parentId: selfId,
+				...(rec.template ? { templateName: rec.template } : {}),
+				...(rec.model ? { model: rec.model } : {}),
+				...(rec.thinking ? { thinking: rec.thinking } : {}),
 			});
-			ledgerFor(runtime)?.upsert({
-				...rec,
-				runId: convId,
-				parentRunId: selfId,
-				state: "running",
-				finishedAt: undefined,
-				updatedAt: options.now(),
-			});
-			return { ok: true, runId: convId, convId, mode: "relaunch", previousState: rec.state };
+			ledger?.markResumed(runId, convId);
+			return {
+				ok: true,
+				runId,
+				convId,
+				mode: "relaunch",
+				previousState: rec.state,
+				...(rec.sessionFile ? { sessionFile: rec.sessionFile } : {}),
+			};
 		},
 		/**
 		 * 移出一行已结束的子代理：结算账本 → 关会话 → 退役并**从注册表摘掉**（侧栏行随之消失）。

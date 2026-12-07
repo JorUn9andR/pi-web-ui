@@ -1,4 +1,5 @@
-﻿import type { ClientId, ConversationId } from "../contracts/ids.js";
+﻿import { randomUUID } from "node:crypto";
+import type { ClientId, ConversationId } from "../contracts/ids.js";
 import type { TurnInput } from "../contracts/session.js";
 import { flushConversationAndPeer } from "./host-frames.js";
 import type { SessionSurface } from "./session-surface.js";
@@ -325,7 +326,7 @@ export class ClientRuntime {
 
 	openChildConversation(init: { parentId: string; title: string; cwd?: string; id?: string }): Conversation {
 		const conv = this.newConversation({
-			id: init.id ?? `sa-${this.registry.nextSeq()}`,
+			id: init.id ?? `sa-${randomUUID().slice(0, 8)}`,
 			kind: "subagent",
 			parentId: init.parentId,
 			title: init.title,
