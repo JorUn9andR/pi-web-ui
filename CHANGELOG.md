@@ -12,7 +12,7 @@
 
 暂无未发布内容。
 
-## [1.0.0] - 2026-12-08
+## [0.133.0] - 2026-12-08
 
 ### Added
 
@@ -2946,8 +2946,8 @@ when?, children?}`，也收 `topbar` / `settings` 这类简写别名）；宿主
 [0.90.1]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.90.1
 [0.90.0]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.90.0
 [0.89.0]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.89.0
-[Unreleased]: https://github.com/xing-shuyin/keel/compare/v1.0.0...main
-[1.0.0]: https://github.com/xing-shuyin/keel/releases/tag/v1.0.0
+[Unreleased]: https://github.com/xing-shuyin/keel/compare/v0.133.0...main
+[0.133.0]: https://github.com/xing-shuyin/keel/releases/tag/v0.133.0
 [0.132.0]: https://github.com/xing-shuyin/keel/releases/tag/v0.132.0
 [0.131.1]: https://github.com/xing-shuyin/keel/releases/tag/v0.131.1
 [0.131.0]: https://github.com/xing-shuyin/keel/releases/tag/v0.131.0
