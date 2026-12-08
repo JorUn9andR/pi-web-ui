@@ -49,27 +49,33 @@ export function SettingsNavRail({
 		);
 	};
 
+	const query = tabSearchQuery.trim().toLowerCase();
+	const recentMatches = query.length > 0 && ("最近修改".includes(query) || "recent".includes(query));
+	const recentBtn = (
+		<button
+			key="recent"
+			type="button"
+			data-tab="recent"
+			className={`settings-tab${viewRecent ? " active" : ""}`}
+			onClick={onSelectRecent}
+		>
+			<span className="settings-tab-icon">
+				<FiClock />
+			</span>
+			<span className="settings-tab-label">最近修改</span>
+			{recentCount > 0 && <span className="set-count">{recentCount}</span>}
+		</button>
+	);
+
 	return (
 		<nav className="settings-rail" ref={railRef}>
-			{!tabSearchQuery.trim() && (
-				<div className="settings-group">
-					<button
-						type="button"
-						data-tab="recent"
-						className={`settings-tab${viewRecent ? " active" : ""}`}
-						onClick={onSelectRecent}
-					>
-						<span className="settings-tab-icon">
-							<FiClock />
-						</span>
-						<span className="settings-tab-label">最近修改</span>
-						{recentCount > 0 && <span className="set-count">{recentCount}</span>}
-					</button>
-				</div>
-			)}
-			{tabSearchQuery.trim() ? (
-				filteredTabs.length > 0 ? (
-					filteredTabs.map(renderTabBtn)
+			{!query && <div className="settings-group">{recentBtn}</div>}
+			{query ? (
+				filteredTabs.length > 0 || recentMatches ? (
+					<>
+						{recentMatches && recentBtn}
+						{filteredTabs.map(renderTabBtn)}
+					</>
 				) : (
 					<div className="settings-search-empty">{emptyLabel}</div>
 				)

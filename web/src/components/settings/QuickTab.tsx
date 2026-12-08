@@ -11,6 +11,7 @@ import {
 	MIN_COMPOSER_COMPLETE_MIN_CHARS,
 } from "../../../../packages/keel/src/composer-complete-settings";
 import { PromptHistoryTab } from "./PromptHistoryTab";
+import { RecapSettings } from "../RecapSettings";
 
 type QuickSettingsSlice = Pick<
 	UiSettingsState,
@@ -606,6 +607,7 @@ export function QuickTab({
 			)}
 
 			{activeTab === "history" && <PromptHistoryTab phCount={phCount} onRefreshCount={onRefreshCount} />}
+			{activeTab === "phrases" && <RecapSettings models={models} />}
 		</div>
 	);
 }

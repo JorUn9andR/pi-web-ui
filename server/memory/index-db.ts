@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { computeDocHash, parseAndChunkMarkdown } from "./chunker.js";
 import { memoryIndexDir } from "./paths.js";
 import type {
@@ -95,7 +96,10 @@ export class MemoryIndexDb {
 	constructor(dataDir: string, embedder: EmbeddingProvider | null = null) {
 		const dbPath = join(memoryIndexDir(dataDir), "memory.sqlite");
 		mkdirSync(dirname(dbPath), { recursive: true });
-		this.db = new DatabaseSync(dbPath);
+		const { DatabaseSync: NodeDatabaseSync } = createRequire(import.meta.url)(
+			"node:sqlite",
+		) as typeof import("node:sqlite");
+		this.db = new NodeDatabaseSync(dbPath);
 		this.embedder = embedder;
 		this.initSchema();
 	}
