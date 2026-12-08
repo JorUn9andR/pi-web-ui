@@ -6,16 +6,20 @@ import { PluginInbox } from "../../server/plugin-inbox.js";
 
 describe("PluginInbox（至少一次 + 幂等键）", () => {
 	let dir: string;
+	const created: PluginInbox[] = [];
 
 	beforeEach(() => {
 		dir = mkdtempSync(join(tmpdir(), "plugin-inbox-test-"));
 	});
-	afterEach(() => {
+	afterEach(async () => {
+		await Promise.all(created.splice(0).map((inbox) => inbox.dispose()));
 		rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	});
 
 	function makeInbox(over: Partial<ConstructorParameters<typeof PluginInbox>[0]> = {}): PluginInbox {
-		return new PluginInbox({ dataDir: dir, pluginId: "qq", flushDelayMs: 0, now: () => 1_000, ...over });
+		const inbox = new PluginInbox({ dataDir: dir, pluginId: "qq", flushDelayMs: 0, now: () => 1_000, ...over });
+		created.push(inbox);
+		return inbox;
 	}
 
 	it("首次 claim 是 new，完成后同一个 key 是 duplicate(done)", async () => {
@@ -115,7 +119,7 @@ describe("PluginInbox（至少一次 + 幂等键）", () => {
 		qq.claim("m1");
 		qq.complete("m1");
 		expect(wx.claim("m1")).toMatchObject({ status: "new" });
-		wx.dispose();
+		await wx.dispose();
 	});
 
 	it("写盘失败不抛错、不丢内存记录（下次变更再试）", async () => {
