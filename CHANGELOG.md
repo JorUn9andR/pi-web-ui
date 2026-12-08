@@ -12,6 +12,36 @@
 
 暂无未发布内容。
 
+## [0.132.0] - 2026-12-08
+
+### Added
+
+- **通用持久化记忆系统与记忆浏览器**：新增 `server/memory/`（Markdown 分块、SQLite FTS + 向量混合检索、Embedding 配置热更新与增量索引）、统一 `memory` 工具（覆盖工作区与全局作用域）、系统提示词可选自动注入开关、Bot 记忆投影统一接入、插件宿主 `host.memory` API 以及顶栏「记忆浏览器」弹窗（`MemoryExplorerModal`）。
+- **全局持久化通知中心**：新增 `server/notifications.ts`（版本化文档 `notifications.json`）、WS `notifications` 推送协议、插件宿主 `host.notifications.push` API 与顶栏非遮罩通知中心弹窗（`NotificationPopover`），支持未读角标、全部已读/清空及点击跳转对应对话、Bot、记忆或设置页。
+- **设置面板全面重构与新分组**：新增分组左侧导航栏（`SettingsNavRail`）、全局设置检索面板（`SettingsSearchPalette`）、最近变更页（`RecentChangesTab`）、上下文与队列页（`ContextQueueTab`）、系统运维页（`SystemOpsTab`）、审批规则可视化编辑器弹窗（`ApprovalRuleEditorModal`）、记忆 Embedding 配置区与外观扩展区。
+- **扩展斜杠命令支持**：服务端补齐扩展注册斜杠命令的发现与执行路径。
+
+### Changed
+
+- **协议版本 v67 → v68**：`ClientMessage.prompt` 与 `QueuedPromptItem` 新增 `clientId` 用于乐观队列对齐去重，`ServerMessage` 新增 `notifications` 事件；同步更新桌面协议校验常量与 12 个语言包。
+- **并发队列与插队体验优化**：完善工具执行期插队与流式吐字期智能打断、乐观队列对齐去重以及通用引擎并发回合投递。
+
+### Fixed
+
+- **侧栏同步与子代理生命周期修复（#1125, #1126, #1127, #1128）**：修复侧栏会话重命名与状态同步、以及子代理运行态与账本生命周期边界问题。
+- **CI 发布日志增强**：OIDC 发布流程输出 npm 版本与详细日志便于排查。
+
+<!-- auto-i18n:start -->
+
+### i18n
+
+- 前端新增 key（73）：`settingsMemoryEmbedding`、`settingsMemoryEmbeddingDesc`、`settingsMemoryAutoInject`、`settingsMemoryAutoInjectHint`、`settingsMemoryEmbeddingEnable`、`settingsMemoryEmbeddingEnableHint`、`settingsMemoryEmbeddingBaseUrl`、`settingsMemoryEmbeddingModel`、`settingsMemoryEmbeddingApiKey`、`settingsMemoryEmbeddingApiKeyHint`、`settingsMemoryEmbeddingSave`、`settingsMemoryEmbeddingClearKey`、`settingsMemoryEmbeddingSaved`、`settingsMemoryEmbeddingFailed`、`memoryTopbarTitle`、`memoryModalTitle`、`memoryReindex`、`memorySearchPlaceholder`、`memoryNewDoc`、`memoryNewFolder`、`memoryDeleteConfirm`、`memoryEmptyScope`、`memorySelectDocHint`、`memoryLivePreview`、`memorySourceMode`、`memorySaveNow`、`memoryAutoSave`、`memoryCopySource`、`memoryExportMd`、`memoryHintBar`、`memoryVectorSynced`、`memoryFtsOnly`、`approvalRuleSectionAction`、`approvalRuleSectionCondition`、`approvalRuleSectionDetails`、`approvalRuleToolsInputPlaceholder`、`approvalRuleToolsCommon`、`approvalRuleToolsAll`、`approvalRuleOutsideWsAutoHint`、`approvalRuleRegexValid`、`approvalRulePatternEmpty`、`approvalRuleLangZh`、`approvalRuleLangEn`、`approvalRuleNameShort`、`approvalRuleReasonShort`、`memoryToolEnabledDesc`、`memoryToolOffHint`、`notificationsTitle`、`notificationsTip`、`notificationsMarkAllRead`、`notificationsClear`、`notificationsEmpty`、`notificationsDelete`、`notifJustNow`、`notifMinsAgo`、`notifHoursAgo`、`notifDaysAgo`、`settingsRiskDanger`、`settingsRiskWarn`、`settingsSwitchLightMode`、`settingsSwitchDarkMode`、`settingsToolApprovalRecover`、`settingsValueOn`、`settingsValueOff`、`settingsValueDefault`、`settingsJustNow`、`settingsTabSystemOps`、`settingsGroupAgent`、`settingsGroupSafety`、`settingsGroupInteraction`、`settingsGroupAppearance`、`settingsGroupOps`、`settingsTabContextQueue`
+- 前端删除 key（9）：`globalPromptFilesDesc`、`globalPromptExists`、`globalPromptPiHint`、`globalPromptOtherAgentHint`、`globalPromptSave`、`globalPromptSaving`、`globalPromptRevisionHint`、`globalPromptAdding`、`composerCompleteDesc`
+- 前端中文变更（1）：`quickPhrasesAndComplete`
+- 前端英文变更（1）：`quickPhrasesAndComplete`
+
+<!-- auto-i18n:end -->
+
 ## [0.131.1] - 2026-12-07
 
 ### Added
@@ -2905,6 +2935,7 @@ when?, children?}`，也收 `topbar` / `settings` 这类简写别名）；宿主
 [0.90.0]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.90.0
 [0.89.0]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.89.0
 [Unreleased]: https://github.com/xing-shuyin/keel/compare/v0.131.1...main
+[0.132.0]: https://github.com/xing-shuyin/keel/releases/tag/v0.132.0
 [0.131.1]: https://github.com/xing-shuyin/keel/releases/tag/v0.131.1
 [0.131.0]: https://github.com/xing-shuyin/keel/releases/tag/v0.131.0
 [0.130.1]: https://github.com/xing-shuyin/keel/releases/tag/v0.130.1
