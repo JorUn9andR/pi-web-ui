@@ -123,9 +123,8 @@ export interface SettingsModalProps {
 export type SettingsTab =
 	| "models"
 	| "prompt"
+	| "context"
 	| "quick-ask"
-	| "bots"
-	| "prompt-history"
 	| "scheduler"
 	| "tools"
 	| "approval-rules"
@@ -143,7 +142,8 @@ export type SettingsTab =
 	| "presets"
 	| "subagent-templates"
 	| "device-collab"
-	| "desktop";
+	| "desktop"
+	| "system-ops";
 
 export interface SettingsPatch extends QuickAskPatch, BotDraftPatch {
 	nativeCliInheritModel?: UiSettingsState["nativeCliInheritModel"];

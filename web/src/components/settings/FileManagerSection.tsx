@@ -3,6 +3,7 @@ import { FiFolder, FiRotateCcw, FiSave } from "react-icons/fi";
 import { requestJson } from "../../api-client";
 import { useT } from "../../i18n";
 import { FieldRow } from "./FieldRow";
+import { HintTip } from "../HintTip";
 
 /**
  * 「在文件管理器中显示」用哪个程序开。
@@ -61,10 +62,8 @@ export function FileManagerSection() {
 			<div className="set-section-title">
 				<FiFolder className="set-section-icon" />
 				{t("settingsFileManager")}
+				<HintTip text={t("settingsFileManagerDesc")} />
 			</div>
-			<p className="set-hint" style={{ margin: "10px 0" }}>
-				{t("settingsFileManagerDesc")}
-			</p>
 			<FieldRow label={t("settingsFileManagerCommand")}>
 				<input
 					className="set-input"

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { writeAtomic } from "../atomic-file.js";
+import { getSharedMemoryService, normalizeMemoryScope, type MemoryService } from "../memory/index.js";
 
 /**
  * Bot 个人记忆（"独立记忆目录"）单源。
@@ -194,6 +195,28 @@ function dateKey(ms: number): string {
 export interface BotMemoryOptions {
 	root: string;
 	now?: () => number;
+	/** 可选显式指定全局记忆底座同步目标；省略时若 `root` 符合 `<dataDir>/bot-agents/<botId>/memory` 布局会自动挂载。 */
+	universal?: { service: MemoryService; scope: string; botId: string } | false;
+}
+
+/** 从 `<dataDir>/bot-agents/<botId>/memory` 布局自动推导全局记忆底座归属。 */
+export function resolveBotUniversalMemoryTarget(
+	root: string,
+): { dataDir: string; botId: string; scope: string } | null {
+	const resolved = resolve(root);
+	if (basename(resolved) !== "memory") return null;
+	const botDir = dirname(resolved);
+	const agentsDir = dirname(botDir);
+	if (basename(agentsDir) !== "bot-agents") return null;
+	const botId = basename(botDir);
+	const dataDir = dirname(agentsDir);
+	if (!botId || !dataDir) return null;
+	try {
+		const scope = normalizeMemoryScope(`bot/${botId}`);
+		return { dataDir, botId, scope };
+	} catch {
+		return null;
+	}
 }
 
 export interface MemoryInjectionOptions {
@@ -267,6 +290,33 @@ export function createBotMemory(options: BotMemoryOptions) {
 	const now = options.now ?? (() => Date.now());
 	const indexPath = join(root, "index.jsonl");
 	const auditPath = join(root, "audit.jsonl");
+
+	function universalTarget(): { service: MemoryService; scope: string; botId: string } | null {
+		if (options.universal === false) return null;
+		if (options.universal) return options.universal;
+		const inferred = resolveBotUniversalMemoryTarget(root);
+		if (!inferred) return null;
+		return {
+			service: getSharedMemoryService(inferred.dataDir),
+			scope: inferred.scope,
+			botId: inferred.botId,
+		};
+	}
+
+	async function syncUniversalDoc(relPath: string, content: string | null): Promise<void> {
+		const target = universalTarget();
+		if (!target) return;
+		const caller = { kind: "bot" as const, id: target.botId, allowedScopes: [target.scope] };
+		try {
+			if (content === null) {
+				await target.service.delete({ scope: target.scope, path: relPath }, caller);
+			} else {
+				await target.service.write({ scope: target.scope, path: relPath, content, mode: "overwrite" }, caller);
+			}
+		} catch {
+			// 同步投影失败不阻断 Bot 结构化记忆主写盘（例如单测只读目录或非法 scope 字符）。
+		}
+	}
 
 	function enqueue<T>(operation: () => Promise<T>): Promise<T> {
 		return enqueueOnRoot(root, operation);
@@ -385,6 +435,7 @@ export function createBotMemory(options: BotMemoryOptions) {
 				"MEMORY.md is full (2KB): merge or forget entries before promoting",
 			);
 		await writeAtomic(join(root, "MEMORY.md"), content);
+		await syncUniversalDoc("MEMORY.md", content);
 	}
 
 	async function renderScopes(entries: MemoryEntry[], changedScopes?: Iterable<string>): Promise<void> {
@@ -397,15 +448,19 @@ export function createBotMemory(options: BotMemoryOptions) {
 		}
 		const scopes = changedScopes ? new Set(changedScopes) : new Set(groups.keys());
 		for (const scope of scopes) {
-			const path = join(root, memoryScopePath(scope));
+			const relPath = memoryScopePath(scope);
+			const path = join(root, relPath);
 			assertInsideRoot(path);
 			const list = groups.get(scope) ?? [];
 			if (!list.length) {
 				await rm(path, { force: true });
+				await syncUniversalDoc(relPath, null);
 				continue;
 			}
 			await mkdir(dirname(path), { recursive: true });
-			await writeAtomic(path, renderFile(list));
+			const rendered = renderFile(list);
+			await writeAtomic(path, rendered);
+			await syncUniversalDoc(relPath, rendered);
 		}
 	}
 

@@ -21,6 +21,7 @@ export function removeQueuedByIndexOrText(list: readonly string[], text: string,
 
 export interface QueuedMessageEntry {
 	id: string;
+	clientId?: string;
 	text: string;
 	images?: QueuedImageRef[];
 	/** 对外可传播的引用，不允许出现内联字节。 */
@@ -46,6 +47,7 @@ export function createQueuedEntry(
 	text: string,
 	opts?: {
 		id?: string;
+		clientId?: string;
 		images?: QueuedImageRef[];
 		attachments?: readonly PromptAttachment[];
 		createdAt?: number;
@@ -53,6 +55,7 @@ export function createQueuedEntry(
 ): QueuedMessageEntry {
 	return {
 		id: opts?.id || generateQueueId(),
+		...(opts?.clientId ? { clientId: opts.clientId } : {}),
 		text,
 		images: opts?.images,
 		attachments: toQueuedPromptAttachments(opts?.attachments),
@@ -179,6 +182,7 @@ export function reconcileQueuedEntries(
 			const matched = available[foundIdx]!;
 			result[i] = {
 				id: matched.id,
+				...(matched.clientId ? { clientId: matched.clientId } : {}),
 				text: targetText,
 				images: matched.images,
 				attachments: matched.attachments,
@@ -196,6 +200,7 @@ export function reconcileQueuedEntries(
 export function toQueuedPromptItems(entries: readonly QueuedMessageEntry[]): QueuedPromptItem[] {
 	return entries.map((e) => ({
 		id: e.id,
+		...(e.clientId ? { clientId: e.clientId } : {}),
 		text: e.text,
 		attachments: toQueuedPromptAttachments(e.attachments),
 		createdAt: e.createdAt,

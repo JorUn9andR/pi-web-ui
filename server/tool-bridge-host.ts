@@ -24,6 +24,7 @@ import { makePhoneTool } from "./phone-tool.js";
 import { makeSubagentTool, type SubagentToolHost } from "./subagents.js";
 import type { PhoneCallFn } from "../packages/keel/src/contracts/phone.js";
 import { makeObsRecallTool } from "./obs-recall-tool.js";
+import { makeMemoryTool, workspaceScopeForCwd, type MemoryService } from "./memory/index.js";
 
 export interface KeelHostToolsOptions {
 	cwd: string;
@@ -45,6 +46,8 @@ export interface KeelHostToolsOptions {
 	obsRecall?: { sessionsDir: string; sessionFile?: () => string | undefined };
 	/** 画布流水线编辑（只读 dataDir）；缺省 = 不注册 `canvas`。 */
 	canvas?: { dataDir: string };
+	/** 全局持久化记忆（进程单例 MemoryService）；缺省 = 不注册 `memory`。 */
+	memory?: { service: MemoryService };
 	/** Git 工作树（切工作树 = 换工作区，由本引擎会话落地）；缺省 = 不注册 `worktree`。 */
 	worktree?: { getCwd: () => string; setCwd: (path: string) => Promise<void>; onChanged?: () => Promise<void> };
 	/** 受管沙盒（注册表 / diff / 写回全在宿主）；缺省 = 不注册 `sandbox`。 */
@@ -108,6 +111,22 @@ export function buildKeelHostTools(options: KeelHostToolsOptions): ToolDefinitio
 			: []),
 		...(options.canvas
 			? [makeCanvasTool({ dataDir: options.canvas.dataDir, getCwd: () => options.cwd }, options.getLang)]
+			: []),
+		...(options.memory
+			? [
+					(() => {
+						const wsScope = workspaceScopeForCwd(options.cwd);
+						return makeMemoryTool(options.memory!.service, {
+							defaultScope: wsScope,
+							defaultScopes: [wsScope, "global"],
+							caller: {
+								kind: "agent",
+								id: options.conversationId ?? options.ownerId,
+								allowedScopes: ["global", wsScope],
+							},
+						});
+					})(),
+				]
 			: []),
 		// 引擎无关的宿主工具：工作树 / 沙盒（两件都要，标准引擎走同一支端口）。
 		...(options.worktree

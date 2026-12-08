@@ -14,6 +14,7 @@ export interface TurnImageContent {
  */
 export interface TurnInput {
 	text: string;
+	clientId?: string;
 	visibleText?: string;
 	images?: TurnImageContent[];
 	queuedImages?: QueuedImageRef[];

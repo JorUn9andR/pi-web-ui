@@ -12,6 +12,7 @@ import {
 	CODEMODE_TOOL_NAME,
 	COMPACT_CONTEXT_TOOL_NAME,
 	DEVICE_COLLAB_TOOL_NAME,
+	MEMORY_TOOL_NAME,
 	BOT_MEMORY_TOOL_NAME,
 	AGENT_BOT_TOOL_NAME,
 	EVAL_TOOL_NAME,
@@ -89,6 +90,7 @@ const FACTORY_TOOLS: Record<string, string[]> = {
 	makeSandboxTool: [SANDBOX_TOOL_NAME],
 	makeWorktreeTool: [WORKTREE_TOOL_NAME],
 	makeDeviceCollabTool: [DEVICE_COLLAB_TOOL_NAME],
+	makeMemoryTool: [MEMORY_TOOL_NAME],
 	makeBotMemoryTool: [BOT_MEMORY_TOOL_NAME],
 	makeAgentBotTool: [AGENT_BOT_TOOL_NAME],
 	makeCanvasTool: [CANVAS_TOOL_NAME],
@@ -219,9 +221,10 @@ describe("注册→目录", () => {
 		expect(AGENT_TOOL_CATALOG.some((tool) => tool.name === AGENT_BOT_TOOL_NAME)).toBe(true);
 	});
 
-	it("memory 是 Bot 私产技能：只对有记忆目录的 Bot 执行注册，不进普通设置目录", () => {
-		expect(AGENT_TOOL_CATALOG.some((tool) => tool.name === BOT_MEMORY_TOOL_NAME)).toBe(false);
-		expect(GROUP_BOT_TOOL_CATALOG.some((tool) => tool.name === BOT_MEMORY_TOOL_NAME)).toBe(true);
+	it("memory 已升级为全局统一记忆工具：进入 AGENT_TOOL_CATALOG，同时 Bot 工具面复用同一工具名", () => {
+		expect(AGENT_TOOL_CATALOG.some((tool) => tool.name === MEMORY_TOOL_NAME)).toBe(true);
+		expect(BOT_MEMORY_TOOL_NAME).toBe(MEMORY_TOOL_NAME);
+		expect(GROUP_BOT_TOOL_CATALOG.some((tool) => tool.name === MEMORY_TOOL_NAME)).toBe(false);
 	});
 
 	it("目录里的每个工具都被某个工厂产出（反向：有目录无工厂 = 开关摆设）", () => {

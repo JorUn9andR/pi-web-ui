@@ -633,3 +633,399 @@
 .prompt-a-fold-body {
 	padding: 0 12px 12px;
 }
+
+/* 方案 D：极致简洁无框流（整行点击开关 · 预览图标原地折叠 · 左对齐 · 点击内容直接编辑） */
+.prompt-d-page {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+.prompt-d-top {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
+	margin-bottom: 14px;
+	min-width: 0;
+}
+.prompt-d-top-left {
+	display: flex;
+	align-items: baseline;
+	gap: 10px;
+	min-width: 0;
+	flex-wrap: wrap;
+}
+.prompt-d-title {
+	margin: 0;
+	font-size: var(--fs-16);
+	font-weight: 600;
+	color: var(--text);
+	letter-spacing: -0.01em;
+}
+.prompt-d-meta {
+	font-size: var(--fs-11-5);
+	color: var(--text-dim);
+	font-variant-numeric: tabular-nums;
+	white-space: nowrap;
+}
+.prompt-d-top-icons {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+	flex-shrink: 0;
+}
+.prompt-d-ico {
+	width: 28px;
+	height: 28px;
+	border: none;
+	background: transparent;
+	color: var(--text-dim);
+	border-radius: 6px;
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 0;
+	transition:
+		background 0.12s,
+		color 0.12s,
+		opacity 0.12s;
+}
+.prompt-d-ico:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--text) 6%, transparent);
+	color: var(--text);
+}
+.prompt-d-ico.active {
+	color: var(--accent);
+	background: color-mix(in srgb, var(--text) 6%, transparent);
+}
+.prompt-d-ico.danger:hover:not(:disabled) {
+	color: var(--red);
+}
+.prompt-d-ico:disabled {
+	opacity: 0.25;
+	cursor: default;
+}
+.prompt-d-global-fold {
+	margin: 0 -10px 14px;
+	padding: 10px 12px;
+	border-radius: 8px;
+	background: color-mix(in srgb, var(--text) 3%, transparent);
+	min-width: 0;
+}
+.prompt-d-global-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	font-size: var(--fs-11-5);
+	color: var(--text-dim);
+	margin-bottom: 6px;
+}
+.prompt-d-global-actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+.prompt-d-nav {
+	display: flex;
+	align-items: center;
+	gap: 18px;
+	margin-bottom: 12px;
+	min-width: 0;
+	flex-wrap: wrap;
+}
+.prompt-d-nav-btn {
+	border: none;
+	background: transparent;
+	padding: 4px 0;
+	font-size: var(--fs-12-5);
+	color: var(--text-dim);
+	cursor: pointer;
+	position: relative;
+	transition: color 0.15s;
+}
+.prompt-d-nav-btn:hover {
+	color: var(--text);
+}
+.prompt-d-nav-btn.active {
+	color: var(--text);
+	font-weight: 600;
+}
+.prompt-d-nav-btn.active::after {
+	content: "";
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: -2px;
+	height: 1.5px;
+	background: var(--text);
+	border-radius: 2px;
+}
+.prompt-d-nav-spacer {
+	flex: 1;
+}
+.prompt-d-tpl-select {
+	border: none;
+	background: transparent;
+	color: var(--text-dim);
+	font-size: var(--fs-12);
+	cursor: pointer;
+	outline: none;
+	max-width: 180px;
+}
+.prompt-d-tpl-select:hover {
+	color: var(--text);
+}
+.prompt-d-list {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+.prompt-d-item {
+	margin: 0 -10px;
+	min-width: 0;
+}
+.prompt-d-row {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	padding: 8px 10px;
+	border-radius: 8px;
+	cursor: pointer;
+	user-select: none;
+	min-width: 0;
+	transition:
+		background 0.12s,
+		opacity 0.15s;
+}
+.prompt-d-row:hover {
+	background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.prompt-d-item.off .prompt-d-row {
+	opacity: 0.42;
+}
+.prompt-d-item.off .prompt-d-row:hover {
+	opacity: 0.65;
+}
+.prompt-d-state {
+	width: 16px;
+	height: 16px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex-shrink: 0;
+	color: var(--green);
+	font-size: var(--fs-13);
+}
+.prompt-d-item.off .prompt-d-state {
+	color: var(--text-faint);
+}
+.prompt-d-item.edited .prompt-d-state {
+	color: var(--amber);
+}
+.prompt-d-main {
+	flex: 1;
+	min-width: 0;
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	overflow: hidden;
+}
+.prompt-d-name {
+	flex: none;
+	font-weight: 500;
+	font-size: var(--fs-13);
+	color: var(--text);
+	white-space: nowrap;
+}
+.prompt-d-desc {
+	min-width: 0;
+	font-size: var(--fs-12);
+	color: var(--text-dim);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.prompt-d-flag {
+	flex-shrink: 0;
+	font-size: var(--fs-11);
+	color: var(--amber);
+}
+.prompt-d-tok {
+	flex-shrink: 0;
+	font-family: var(--mono);
+	font-size: var(--fs-11-5);
+	color: var(--text-faint);
+	font-variant-numeric: tabular-nums;
+}
+.prompt-d-row-actions {
+	display: flex;
+	align-items: center;
+	gap: 1px;
+	flex-shrink: 0;
+	opacity: 0.45;
+	transition: opacity 0.15s;
+}
+.prompt-d-row:hover .prompt-d-row-actions,
+.prompt-d-item.expanded .prompt-d-row-actions {
+	opacity: 1;
+}
+.prompt-d-reorder {
+	display: flex;
+	opacity: 0;
+	transition: opacity 0.15s;
+}
+.prompt-d-row:hover .prompt-d-reorder {
+	opacity: 1;
+}
+.prompt-d-fold {
+	padding: 4px 10px 14px 10px;
+	min-width: 0;
+}
+.prompt-d-content {
+	margin: 0;
+	padding: 10px 12px;
+	border-radius: 7px;
+	background: color-mix(in srgb, var(--text) 3%, transparent);
+	font-family: var(--mono);
+	font-size: var(--fs-12);
+	line-height: 1.65;
+	color: var(--text-dim);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	word-break: break-word;
+	max-height: 320px;
+	overflow-y: auto;
+}
+.prompt-d-content.editable {
+	cursor: text;
+	color: var(--text);
+}
+.prompt-d-content.editable:hover {
+	background: color-mix(in srgb, var(--text) 5%, transparent);
+}
+.prompt-d-content.empty {
+	color: var(--text-faint);
+	font-family: inherit;
+	font-style: italic;
+}
+.prompt-d-textarea {
+	display: block;
+	width: 100%;
+	min-height: 110px;
+	border: none;
+	outline: none;
+	resize: vertical;
+	border-radius: 7px;
+	padding: 10px 12px;
+	background: color-mix(in srgb, var(--text) 5%, transparent);
+	color: var(--text);
+	font-family: var(--mono);
+	font-size: var(--fs-12);
+	line-height: 1.65;
+}
+.prompt-d-foot {
+	display: flex;
+	justify-content: flex-end;
+	margin-top: 10px;
+}
+.prompt-d-link {
+	border: none;
+	background: transparent;
+	color: var(--text-dim);
+	font-size: var(--fs-11-5);
+	cursor: pointer;
+	padding: 2px 4px;
+}
+.prompt-d-link:hover:not(:disabled) {
+	color: var(--text);
+	text-decoration: underline;
+}
+.prompt-d-link:disabled {
+	opacity: 0.35;
+	cursor: default;
+}
+.prompt-d-tpl-list {
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+.prompt-d-tpl-row {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 4px 6px;
+	border-radius: 6px;
+}
+.prompt-d-tpl-row:hover {
+	background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.prompt-d-tpl-main {
+	flex: 1;
+	min-width: 0;
+	border: none;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	text-align: left;
+	cursor: pointer;
+	display: flex;
+	align-items: baseline;
+	gap: 8px;
+	padding: 0;
+}
+.prompt-d-tpl-name {
+	font-size: var(--fs-12-5);
+	font-weight: 500;
+	color: var(--text);
+}
+.prompt-d-tpl-meta {
+	font-size: var(--fs-11);
+	color: var(--text-dim);
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.prompt-d-tpl-save {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	margin-top: 8px;
+}
+.prompt-d-tpl-input {
+	flex: 1;
+	min-width: 0;
+	border: none;
+	outline: none;
+	background: color-mix(in srgb, var(--text) 4%, transparent);
+	color: var(--text);
+	border-radius: 6px;
+	padding: 6px 10px;
+	font-size: var(--fs-12);
+}
+.prompt-d-subview {
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+	min-width: 0;
+}
+.prompt-d-files {
+	display: flex;
+	flex-direction: column;
+	min-width: 0;
+}
+.prompt-d-files-bar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	margin-bottom: 8px;
+	min-width: 0;
+}
+.prompt-d-files-actions {
+	display: flex;
+	align-items: center;
+	gap: 2px;
+	flex-shrink: 0;
+}

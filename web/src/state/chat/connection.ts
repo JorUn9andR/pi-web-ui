@@ -9,6 +9,7 @@ import type { MessageKey } from "../../i18n/catalog";
 import { isMobileRuntime } from "../../mobile-runtime";
 import { handleNativeCliEvent, resolveNativeCliControlResult } from "../../native-cli-events";
 import { resolveNewChatResult } from "../../new-chat-request";
+import { applyNotificationsPush, type NotificationItem } from "../../notification-state";
 import type { QuestionSource } from "../../pending-question";
 import { settleIntent, type PendingCwd } from "../../pending-workspace";
 import { phoneHost } from "../../phone-control";
@@ -839,6 +840,12 @@ export function openChatSocket(deps: ConnectionDeps): void {
 				break;
 			case "scheduler_tasks":
 				dispatch({ type: "scheduler_tasks", tasks: msg.tasks });
+				break;
+			case "notifications":
+				applyNotificationsPush(
+					(msg as { items?: NotificationItem[] }).items ?? [],
+					(msg as { unreadCount?: number }).unreadCount,
+				);
 				break;
 			case "plugin_panel_items":
 				dispatch({ type: "plugin_panel_items", groups: msg.groups });

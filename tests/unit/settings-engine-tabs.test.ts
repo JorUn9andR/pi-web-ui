@@ -79,7 +79,7 @@ describe("设置面板多引擎动态自适应（分区条件隐藏与模型中�
 	it("群组协作与执行设置（device-collab）集成到统一设置弹窗", () => {
 		expect(SETTINGS_SRC).toContain('import("./DeviceExecutionSettings")');
 		expect(SETTINGS_TYPES_SRC).toContain('| "device-collab"');
-		expect(SETTINGS_NAV_SRC).toContain('"device-collab": "advanced"');
+		expect(SETTINGS_NAV_SRC).toContain('"device-collab": "ops"');
 		expect(SETTINGS_NAV_SRC).toContain('"device-collab": split(t("settingsSearchKeywordsDeviceCollab"))');
 		expect(SETTINGS_SRC).toMatch(/tab === "device-collab"\s*&&\s*isPi[\s\S]*?<DeviceExecutionSettings/);
 		expect(SETTINGS_SRC).toContain("onNotice={() => triggerSyncState()}");

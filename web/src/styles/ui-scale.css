@@ -21,6 +21,7 @@
 	--fs-14: calc(14px * var(--ui-scale));
 	--fs-14-5: calc(14.5px * var(--ui-scale));
 	--fs-15: calc(15px * var(--ui-scale));
+	--fs-15-5: calc(15.5px * var(--ui-scale));
 	--fs-16: calc(16px * var(--ui-scale));
 	--fs-17: calc(17px * var(--ui-scale));
 	--fs-18: calc(18px * var(--ui-scale));
@@ -32,6 +33,7 @@
 	--fs-25: calc(25px * var(--ui-scale));
 	--fs-26: calc(26px * var(--ui-scale));
 	--fs-28: calc(28px * var(--ui-scale));
+	--fs-30: calc(30px * var(--ui-scale));
 	--fs-32: calc(32px * var(--ui-scale));
 	--fs-34: calc(34px * var(--ui-scale));
 	--fs-40: calc(40px * var(--ui-scale));

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FiPlus, FiTrash2, FiUsers } from "react-icons/fi";
+import { FiCheck, FiCircle, FiEdit3, FiPlus, FiTrash2, FiUsers } from "react-icons/fi";
 import { appSend } from "../../app-globals";
 import { isZhLocale, useI18n, useT } from "../../i18n";
 import { useEscapeKey } from "../../shortcut-stack";
@@ -146,82 +146,88 @@ export function SubagentTemplatesTab({
 			{settings.subagentTemplates.length === 0 ? (
 				<p className="set-empty">{t("noSubagentTemplates")}</p>
 			) : (
-				<div className="set-list set-list-flat">
+				<div className="prompt-d-list">
 					{settings.subagentTemplates.map((tp) => (
-						<div className="set-row" key={tp.name}>
-							<div className="set-row-info">
-								<div className="set-row-name">
-									{tp.name}
-									{settings.subagentDefaultTemplates.includes(tp.name) && (
-										<span className="tpl-badge default">{t("tplDefaultBadge")}</span>
-									)}
-									{!tp.enabled && <span className="tpl-badge">{t("subagentTemplateClosed")}</span>}
-									{tp.securityMode === "readonly" && (
-										<span className="tpl-badge secure">{t("tplSecurityBadgeReadonly")}</span>
-									)}
-									{tp.securityMode === "verify" && (
-										<span className="tpl-badge secure">{t("tplSecurityBadgeVerify")}</span>
-									)}
+						<div className={`prompt-d-item${tp.enabled ? "" : " off"}`} key={tp.name}>
+							<div
+								className="prompt-d-row"
+								role="switch"
+								aria-checked={tp.enabled}
+								tabIndex={0}
+								title={`${tp.enabled ? t("subagentTemplateDisable") : t("subagentTemplateEnable")} · ${t(
+									"subagentTemplateOffHint",
+								)}`}
+								onClick={() => appSend({ type: "save_subagent_template", template: { ...tp, enabled: !tp.enabled } })}
+								onKeyDown={(e) => {
+									if (e.key === "Enter" || e.key === " ") {
+										e.preventDefault();
+										appSend({ type: "save_subagent_template", template: { ...tp, enabled: !tp.enabled } });
+									}
+								}}
+							>
+								<span className="prompt-d-state">{tp.enabled ? <FiCheck /> : <FiCircle />}</span>
+								<div className="set-row-info" style={{ minWidth: 0 }}>
+									<div className="set-row-name">
+										{tp.name}
+										{settings.subagentDefaultTemplates.includes(tp.name) && (
+											<span className="tpl-badge default">{t("tplDefaultBadge")}</span>
+										)}
+										{!tp.enabled && <span className="tpl-badge">{t("subagentTemplateClosed")}</span>}
+										{tp.securityMode === "readonly" && (
+											<span className="tpl-badge secure">{t("tplSecurityBadgeReadonly")}</span>
+										)}
+										{tp.securityMode === "verify" && (
+											<span className="tpl-badge secure">{t("tplSecurityBadgeVerify")}</span>
+										)}
+									</div>
+									<div className="set-row-desc">
+										{(!isZhLocale(locale) && tp.descriptionEn ? tp.descriptionEn : tp.description) ||
+											`${tp.promptMode === "replace" ? t("promptModeReplace") : t("promptModeAppend")}`}
+										{tp.model ? ` · ${t("tplModelLabel")} ${tp.model}` : ` · ${t("subagentFollowMain")}`}
+										{tp.thinkingLevel ? ` · ${t("tplThinkingLabel")} ${tt(`thinking.${tp.thinkingLevel}`)}` : ""}
+										{tp.enabledSkills.length > 0 && ` · ${t("tplSkillsLabel")} ${tp.enabledSkills.length}`}
+										{tp.enabledExtensions.length > 0 && ` · ${t("tplExtensionsLabel")} ${tp.enabledExtensions.length}`}
+										{!tp.description &&
+											tp.enabledSkills.length === 0 &&
+											tp.enabledExtensions.length === 0 &&
+											` · ${t("tplInherit")}`}
+									</div>
 								</div>
-								<div className="set-row-desc">
-									{(!isZhLocale(locale) && tp.descriptionEn ? tp.descriptionEn : tp.description) ||
-										`${tp.promptMode === "replace" ? t("promptModeReplace") : t("promptModeAppend")}`}
-									{tp.model ? ` · ${t("tplModelLabel")} ${tp.model}` : ` · ${t("subagentFollowMain")}`}
-									{tp.thinkingLevel ? ` · ${t("tplThinkingLabel")} ${tt(`thinking.${tp.thinkingLevel}`)}` : ""}
-									{tp.enabledSkills.length > 0 && ` · ${t("tplSkillsLabel")} ${tp.enabledSkills.length}`}
-									{tp.enabledExtensions.length > 0 && ` · ${t("tplExtensionsLabel")} ${tp.enabledExtensions.length}`}
-									{!tp.description &&
-										tp.enabledSkills.length === 0 &&
-										tp.enabledExtensions.length === 0 &&
-										` · ${t("tplInherit")}`}
-								</div>
-							</div>
-							<div className="set-row-actions">
-								<button
-									type="button"
-									className={`set-switch${tp.enabled ? " on" : ""}`}
-									role="switch"
-									aria-checked={tp.enabled}
-									title={`${tp.enabled ? t("subagentTemplateDisable") : t("subagentTemplateEnable")} · ${t(
-										"subagentTemplateOffHint",
-									)}`}
-									onClick={() => appSend({ type: "save_subagent_template", template: { ...tp, enabled: !tp.enabled } })}
-								>
-									<span className="set-switch-knob" />
-								</button>
-								<button
-									type="button"
-									className="set-uninstall"
-									title={t("subagentTemplateEdit")}
-									onClick={() => {
-										setTplDraft({ ...tp });
-										setTplIsNew(false);
-									}}
-								>
-									{t("subagentTemplateEdit")}
-								</button>
-								{confirmTplDelete === tp.name ? (
+								<div className="prompt-d-row-actions" onClick={(e) => e.stopPropagation()}>
 									<button
 										type="button"
-										className="set-uninstall confirm"
-										title={t("uninstallConfirmHint")}
+										className="prompt-d-ico"
+										title={t("subagentTemplateEdit")}
 										onClick={() => {
-											appSend({ type: "delete_subagent_template", name: tp.name });
-											setConfirmTplDelete(null);
+											setTplDraft({ ...tp });
+											setTplIsNew(false);
 										}}
 									>
-										{t("uninstallConfirm")}
+										<FiEdit3 />
 									</button>
-								) : (
-									<button
-										type="button"
-										className="set-icon-btn danger"
-										title={t("tplDelete")}
-										onClick={() => setConfirmTplDelete(tp.name)}
-									>
-										<FiTrash2 />
-									</button>
-								)}
+									{confirmTplDelete === tp.name ? (
+										<button
+											type="button"
+											className="set-uninstall confirm"
+											title={t("uninstallConfirmHint")}
+											onClick={() => {
+												appSend({ type: "delete_subagent_template", name: tp.name });
+												setConfirmTplDelete(null);
+											}}
+										>
+											{t("uninstallConfirm")}
+										</button>
+									) : (
+										<button
+											type="button"
+											className="prompt-d-ico danger"
+											title={t("tplDelete")}
+											onClick={() => setConfirmTplDelete(tp.name)}
+										>
+											<FiTrash2 />
+										</button>
+									)}
+								</div>
 							</div>
 						</div>
 					))}

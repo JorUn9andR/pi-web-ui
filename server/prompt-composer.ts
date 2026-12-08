@@ -341,8 +341,14 @@ export function renderPromptTemplate(
 		if (dis.has(name)) return "";
 		if (isLegacyPromptToken(name)) return "";
 		const ov = overrideOf(overrides, name);
+		const base = Object.prototype.hasOwnProperty.call(texts, name) ? (texts[name] ?? "") : undefined;
+		if (name === "append") {
+			// {{append}} 采用叠加语义：保留 APPEND_SYSTEM.md 自动段并追加用户自定义覆盖。
+			const parts = [base, ov].filter((part): part is string => typeof part === "string" && part.trim().length > 0);
+			return parts.length > 0 ? [...new Set(parts)].join("\n\n") : "";
+		}
 		if (ov) return ov;
-		return Object.prototype.hasOwnProperty.call(texts, name) ? (texts[name] ?? "") : full;
+		return base !== undefined ? base : full;
 	});
 }
 

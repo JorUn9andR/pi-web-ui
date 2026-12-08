@@ -51,6 +51,7 @@ import { formatCwdForPrompt } from "./remote-ssh-service.js";
 import { isRemoteWorkspaceUri, restoreWorkspaceUriFromSessionDir } from "../packages/keel/src/remote-workspace.js";
 import { getPkgRoot } from "./pkg-info.js";
 import { appendConstraints, buildPlatformConstraints } from "./platform-constraints.js";
+import { getSharedMemoryService } from "./memory/index.js";
 
 export interface CoreSettingsAdapterOptions extends CoreSettingsSinks {
 	/** 设置落盘（`client-state.json` 的唯一写入者）：宿主进程里共用一个实例。 */
@@ -311,6 +312,10 @@ function computePromptSnapshot(
 			delegateMode: false,
 			planPrompt: { mode: settings.planModePromptMode, custom: settings.planModePrompt },
 		});
+		if (!target?.skipGlobalPrompt && options.stateStore.dataDir) {
+			const autoInjectBlock = getSharedMemoryService(options.stateStore.dataDir).buildAutoInjectBlockSync(realCwd);
+			if (autoInjectBlock) constraints.push(autoInjectBlock);
+		}
 		const full = rendered ? appendConstraints(rendered, constraints) : (session.systemPrompt ?? "");
 
 		return { texts, full, toolsSchema };
@@ -328,7 +333,10 @@ function renderTurnPrompt(options: CoreSettingsAdapterOptions, input: PromptRend
 	const settings = options.stateStore.getSettings(options.clientId);
 	const botExecution = getBotExecution(input.clientId) ?? (input.botId ? getBotChatCapability(input.botId) : undefined);
 	const isRemote = isRemoteWorkspaceUri(restoreWorkspaceUriFromSessionDir(input.cwd));
-	if (!botExecution && !lazyEffectiveOf(settings) && !isRemote) return undefined;
+	const memoryAutoInject = options.stateStore.dataDir
+		? getSharedMemoryService(options.stateStore.dataDir).getConfig().autoInject
+		: false;
+	if (!botExecution && !lazyEffectiveOf(settings) && !isRemote && !memoryAutoInject) return undefined;
 	const session = sessionOfConversation(options, input.conversationId);
 	if (!session) return undefined;
 	if (botExecution) {

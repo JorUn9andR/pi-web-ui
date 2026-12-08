@@ -1144,6 +1144,7 @@ export interface MaterialBlob {
 
 export interface QueuedPromptItem {
 	id: string;
+	clientId?: string;
 	text: string;
 	attachments?: QueuedPromptAttachment[];
 	createdAt?: number;
@@ -1190,6 +1191,7 @@ export type ClientMessage =
 	| {
 			type: "prompt";
 			text: string;
+			clientId?: string;
 			samplingOverrides?: SamplingOverrides;
 			targetConversationId?: string;
 			queue?: boolean;
@@ -3838,6 +3840,7 @@ export type ServerMessage =
 			error?: string;
 	  }
 	| { type: "scheduler_tasks"; tasks: SchedulerTaskView[] }
+	| { type: "notifications"; items: unknown[]; unreadCount: number }
 	| {
 			type: "compacted_messages_result";
 			compactionMessageId: string;

@@ -94,6 +94,8 @@ export interface PromptSessionOptions {
 	images?: TurnImageContent[];
 	/** SDK 已决定本轮输入的实际去向；仅 `prompt()` 路径可观测。 */
 	onDisposition?(disposition: TurnPromptDisposition): void;
+	/** 是否允许 SDK 展开提示词模板与 `/skill:` / 扩展命令；默认 false。 */
+	expandPromptTemplates?: boolean;
 }
 
 /**
@@ -121,7 +123,7 @@ export function promptSession(
 			.prompt(text, {
 				...(options.images?.length ? { images: options.images } : {}),
 				...(options.deliverAs ? { streamingBehavior: options.deliverAs } : {}),
-				expandPromptTemplates: false,
+				expandPromptTemplates: options.expandPromptTemplates ?? false,
 				source: "rpc",
 				...(options.onDisposition ? { preflightResult: options.onDisposition } : {}),
 			})

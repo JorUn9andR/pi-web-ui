@@ -5,6 +5,7 @@ import type {
 	SlashCommandsPort,
 } from "../packages/keel/src/contracts/commands.js";
 import { SlashCommandsService, parseSlash, type SlashHost } from "./slash-commands.js";
+import { runTurn } from "./session-turns.js";
 import type { PluginCommandDef } from "./plugins.js";
 
 /** 插件命令定义是宿主类型（`PluginCommandDef`），内核递过来的是 `unknown[]`：这里收窄一次。 */
@@ -70,6 +71,12 @@ export function createCoreSlashCommands(sinks: SlashCommandSinks): SlashCommands
 			...(actions.setPlanMode ? { setPlanMode: (enabled: boolean) => actions.setPlanMode?.(enabled) } : {}),
 			...(actions.getPlanMode ? { getPlanMode: () => actions.getPlanMode?.() === true } : {}),
 			...(actions.onQuit ? { onQuit: () => actions.onQuit?.() === true } : {}),
+			execExtensionCommand: async (name, args) => {
+				const target = ((await actions.ensureSession?.()) ?? session()) as AgentSession | undefined;
+				if (!target?.extensionRunner?.getCommand?.(name)) return false;
+				await runTurn(target, args ? `/${name} ${args}` : `/${name}`);
+				return true;
+			},
 			execPluginCommand: async (name, args) => {
 				const def = pluginCommandOf(pluginDefs(), name);
 				if (!def) return false;

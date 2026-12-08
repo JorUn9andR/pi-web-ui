@@ -18,7 +18,7 @@ export function usePromptHistoryCount(tab: string): { count: number; refresh: ()
 	const [count, setCount] = useState(readCount);
 	const refresh = () => setCount(readCount());
 	useEffect(() => {
-		if (tab === "prompt-history") refresh();
+		if (tab === "quick") refresh();
 	}, [tab]);
 	return { count, refresh };
 }

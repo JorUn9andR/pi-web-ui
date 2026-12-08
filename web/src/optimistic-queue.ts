@@ -25,6 +25,7 @@ export function isEchoMessageId(id: string | undefined): boolean {
 export interface PendingQueueAdd {
 	conversationId: string;
 	kind: "steer" | "followUp";
+	clientId?: string;
 	rawText: string;
 	formattedText: string;
 	baselineQueueMatches: number;
@@ -294,6 +295,7 @@ export function recordOptimisticQueueAdd(
 		text: string;
 		attachments?: readonly PromptAttachment[];
 		queue?: boolean;
+		clientId?: string;
 		engine?: string;
 		goalReviewing?: boolean;
 		now?: number;
@@ -331,6 +333,7 @@ export function recordOptimisticQueueAdd(
 
 	const item: QueuedPromptItem = {
 		id: `optimistic-${state.conversationId}-${now}-${tracker.adds.length}`,
+		...(opts.clientId ? { clientId: opts.clientId } : {}),
 		text: formattedText,
 		...(opts.attachments?.length ? { attachments: [...opts.attachments] } : {}),
 		createdAt: now,
@@ -338,6 +341,7 @@ export function recordOptimisticQueueAdd(
 	const addEntry: PendingQueueAdd = {
 		conversationId: state.conversationId,
 		kind,
+		...(opts.clientId ? { clientId: opts.clientId } : {}),
 		rawText,
 		formattedText,
 		baselineQueueMatches,
@@ -503,13 +507,15 @@ export function reconcileOptimisticQueue(
 			continue;
 		}
 		const targetList = add.kind === "steer" ? steering : followUp;
+		const targetEntries = add.kind === "steer" ? steeringEntries : followUpEntries;
 		const key = `${add.kind}:${normalizeQueuedPromptKey(add.formattedText)}`;
 		const claimed = claimedServerExtras.get(key) ?? 0;
 
+		const confirmedByClientId = Boolean(add.clientId && targetEntries.some((entry) => entry.clientId === add.clientId));
 		const serverQueueMatches = countMatchingInQueue(targetList, add.formattedText);
 		const serverUserMsgMatches = countMatchingUserMessages(incomingState.messages, add.rawText);
 
-		const confirmedInQueue = serverQueueMatches > add.baselineQueueMatches + claimed;
+		const confirmedInQueue = confirmedByClientId || serverQueueMatches > add.baselineQueueMatches + claimed;
 		const confirmedInMessages = serverUserMsgMatches > add.baselineUserMsgMatches;
 
 		if (confirmedInQueue) {

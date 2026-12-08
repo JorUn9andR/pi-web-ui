@@ -33,6 +33,8 @@ export interface SlashCommandActions {
 	afterReload?(): void;
 	setPlanMode?(enabled: boolean): Promise<void> | void;
 	getPlanMode?(): boolean;
+	/** 确保当前对话已打开底层会话（供扩展斜杠命令在空白对话上直接执行）。 */
+	ensureSession?(): Promise<unknown>;
 	/** 退出服务（supervisor 会拉起来）；返回 true = 宿主自己排了重启。 */
 	onQuit?(): boolean;
 }

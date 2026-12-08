@@ -20,6 +20,7 @@ export function reduceMessages(state: ChatState, action: Action): ChatState | un
 				text: action.text,
 				attachments: action.attachments,
 				queue: action.queue,
+				clientId: action.clientId,
 				engine: state.engine,
 				goalReviewing,
 			});

@@ -25,6 +25,7 @@ const refused =
 export const STALE_REFUSALS: Record<string, () => unknown> = {
 	broadcast: () => {},
 	notify: () => {},
+	"notifications.push": () => null,
 	sendTo: () => {},
 	"events.emit": () => {},
 	"leftPanel.setRunning": () => {},

@@ -250,6 +250,13 @@ describe("renderPromptTemplate — 组合与覆盖", () => {
 		const out = renderPromptTemplate("{{soul}}", texts, { soul: "   \n" });
 		expect(out).toBe(texts.soul);
 	});
+
+	it("append 为叠加语义：保留 APPEND_SYSTEM.md 并追加用户覆盖且去重", () => {
+		const withAppend = resolveSectionTexts(inputs({ appendFiles: ["from file"] }));
+		expect(renderPromptTemplate("{{append}}", withAppend, { append: "configured" })).toBe("from file\n\nconfigured");
+		expect(renderPromptTemplate("{{append}}", withAppend, { append: "from file" })).toBe("from file");
+		expect(renderPromptTemplate("{{append}}", withAppend, { append: "  " })).toBe("from file");
+	});
 });
 
 describe("buildToolsSchemaText — 工具 schema 只读文本", () => {

@@ -1,6 +1,7 @@
 ﻿import { describe, expect, it, vi } from "vitest";
 import { ClientRuntime, type ClientRuntimeOptions } from "../../packages/keel/src/app/client-runtime.js";
 import { CoreEngineNotReadyError } from "../../packages/keel/src/app/core-engine.js";
+import { applyQueueUpdateEvent } from "../../packages/keel/src/app/session-compaction.js";
 import type { ClockPort } from "../../packages/keel/src/contracts/ports.js";
 import type { ServerMessage } from "../../server/protocol.js";
 import type { SnapshotBuilders } from "../../packages/keel/src/domains/snapshots/index.js";
@@ -137,6 +138,115 @@ describe("app · ClientRuntime 组合根", () => {
 		});
 		expect(conv.queues.entries("steer")[0]).not.toHaveProperty("attachments.0.imageData");
 		expect(conv.queues.entries("steer")[0]?.id).toBeTruthy();
+	});
+
+	it("SDK 先发 queue_update 再回调 preflightResult('queued') 时，队列快照只保留一份条目", async () => {
+		const fakeSession = {
+			dispose: () => {},
+			prompt: async (text: string, options: { preflightResult?: (value: string) => void }) => {
+				const active = runtime.registry.activeConv()!;
+				applyQueueUpdateEvent(active, { type: "queue_update", steering: [text], followUp: [] });
+				options.preflightResult?.("queued");
+			},
+		};
+		const sessions = {
+			ensure: async (conv: { beginTurn(now: number): void }) => {
+				conv.beginTurn(1);
+				return { session: fakeSession };
+			},
+			get: () => ({ session: fakeSession }),
+		};
+		const { runtime } = makeRuntime({ sessions: sessions as never });
+		const imageRef = { attachmentHash: "a".repeat(64), mimeType: "image/png", name: "shot.png" };
+		const attachment = {
+			path: "",
+			name: "shot.png",
+			mimeType: "image/png",
+			attachmentHash: imageRef.attachmentHash,
+			attachmentUrl: `/api/attachment/${imageRef.attachmentHash}`,
+		};
+
+		await runtime.feedTurn({
+			text: "sad",
+			clientId: "cli-sad-1",
+			visibleText: "sad",
+			images: [{ type: "image", data: "img", mimeType: "image/png" }],
+			queuedImages: [imageRef],
+			attachments: [attachment],
+		});
+
+		const conv = runtime.registry.activeConv()!;
+		expect(conv.queues.entries("steer")).toHaveLength(1);
+		expect(conv.queues.entries("steer")[0]).toMatchObject({
+			clientId: "cli-sad-1",
+			text: "sad",
+			images: [imageRef],
+			attachments: [attachment],
+		});
+		expect(conv.queues.view().entries.steering[0]?.clientId).toBe("cli-sad-1");
+	});
+
+	it("智能混合打断：纯流式吐字期插队自动 abort 并立即开启新轮；工具执行期走 steer 不打断工具", async () => {
+		let releaseFirstTurn: (() => void) | undefined;
+		let abortedCount = 0;
+		const calls: Array<{ text: string; deliverAs?: string }> = [];
+		const fakeSession = {
+			dispose: () => {},
+			abort: async () => {
+				abortedCount += 1;
+				releaseFirstTurn?.();
+			},
+			prompt: async (
+				text: string,
+				options: { streamingBehavior?: string; preflightResult?: (value: string) => void },
+			) => {
+				calls.push({ text, deliverAs: options.streamingBehavior });
+				if (text === "first") {
+					await new Promise<void>((resolve) => {
+						releaseFirstTurn = resolve;
+					});
+					return;
+				}
+				if (text === "steer-in-tool") {
+					const active = runtime.registry.activeConv()!;
+					applyQueueUpdateEvent(active, { type: "queue_update", steering: [text], followUp: [] });
+					options.preflightResult?.("queued");
+					return;
+				}
+				if (text === "tool-turn") {
+					await new Promise<void>((resolve) => {
+						releaseFirstTurn = resolve;
+					});
+				}
+			},
+		};
+		const sessions = {
+			ensure: async () => ({ session: fakeSession }),
+			get: () => ({ session: fakeSession }),
+		};
+		const { runtime } = makeRuntime({ sessions: sessions as never });
+
+		// 1. 纯流式吐字期：插队触发 abort 并等待空闲后直接开启新轮
+		const firstPromise = runtime.feedTurn({ text: "first", visibleText: "first" });
+		await Promise.resolve();
+		await runtime.feedTurn({ text: "interrupt-now", visibleText: "interrupt-now" });
+		await firstPromise;
+		expect(abortedCount).toBe(1);
+		expect(calls.map((c) => c.text)).toEqual(["first", "interrupt-now"]);
+		expect(runtime.registry.activeConv()!.queues.entries("steer")).toHaveLength(0);
+
+		// 2. 工具执行期：有 activeTool 时走 steer，不触发 abort
+		const toolTurnPromise = runtime.feedTurn({ text: "tool-turn", visibleText: "tool-turn" });
+		await Promise.resolve();
+		const conv = runtime.registry.activeConv()!;
+		runtime.turns.trackToolEvent(conv.id, { type: "tool_execution_start", toolCallId: "tc-1" });
+		await runtime.feedTurn({ text: "steer-in-tool", visibleText: "steer-in-tool", clientId: "cli-tool-steer" });
+		expect(abortedCount).toBe(1);
+		expect(conv.queues.entries("steer")).toHaveLength(1);
+		expect(conv.queues.entries("steer")[0]?.clientId).toBe("cli-tool-steer");
+		runtime.turns.trackToolEvent(conv.id, { type: "tool_execution_end", toolCallId: "tc-1" });
+		releaseFirstTurn?.();
+		await toolTurnPromise;
 	});
 
 	it("删除同文不同图中的一个条目后，幸存条目按自己的图片重投", async () => {

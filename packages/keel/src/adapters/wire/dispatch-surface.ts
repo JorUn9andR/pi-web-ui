@@ -4,6 +4,7 @@ export const DISPATCH_SURFACE = [
 	"cwd",
 	"workspaceRoots",
 	"prompt",
+	"submitPrompt",
 	"removeQueued",
 	"saveDraft",
 	"abort",
@@ -192,6 +193,7 @@ export type DispatchSessionMember = (typeof DISPATCH_SURFACE)[number];
 
 export const DISPATCH_OPTIONAL_MEMBERS = [
 	"workspaceRoots",
+	"submitPrompt",
 	"saveDraft",
 	"listProjectScripts",
 	"startBgScript",

@@ -17,6 +17,7 @@ import {
 	FiTerminal,
 } from "react-icons/fi";
 import {
+	LuBrain,
 	LuFlaskConical,
 	LuFolderTree,
 	LuFolders,
@@ -31,6 +32,7 @@ import { focusComposer } from "../composer-bridge";
 import { isDesktopShell } from "../desktop";
 import { resolvePluginBarButton } from "../features/bar/bar-plugin-button";
 import { BarLanguageMenu, BarThemeMenu, BarUpdateChip } from "../features/bar/BarMenus";
+import { NotificationPopover } from "./NotificationPopover";
 import {
 	BarCacheItem,
 	BarConnItem,
@@ -66,6 +68,7 @@ export function BarItem({
 	onOpenSettings,
 	onOpenGlobalSearch,
 	onOpenBgTasks,
+	onOpenMemory,
 	onOpenProjectPicker,
 	onOpenPluginMenu,
 	isPluginMenuOpen,
@@ -391,6 +394,23 @@ export function BarItem({
 			labelText = named(t("settings"));
 			extraClasses = "chip";
 			onClick = () => onOpenSettings?.();
+			break;
+		case "host:notifications":
+			if (!chat) return null;
+			return (
+				<NotificationPopover
+					chat={chat}
+					onViewChange={(v) => onViewChange?.(v)}
+					onOpenMemory={onOpenMemory}
+					onOpenSettings={() => onOpenSettings?.()}
+				/>
+			);
+		case "host:memory":
+			iconNode = <LuBrain className="bar-item-icon" />;
+			labelText = named(t("memoryTopbarTitle"));
+			extraClasses = "chip";
+			tipOverride = t("memoryModalTitle");
+			onClick = () => onOpenMemory?.();
 			break;
 		case "host:plugins":
 			iconNode = <FiBox className="bar-item-icon" />;

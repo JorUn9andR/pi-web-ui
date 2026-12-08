@@ -6,6 +6,7 @@ import { useT } from "../../i18n";
 import type { EngineId, EngineStatus, UiSettingsState } from "../../types";
 import { SUPPORTED_ENGINES } from "../EnginePicker";
 import { HintTip } from "../HintTip";
+import { MemoryEmbeddingSection } from "./MemoryEmbeddingSection";
 import { ToggleRow } from "./ToggleRow";
 
 /** 设置页「模型与引擎」Tab：管理引擎切换/安装/更新/卸载、模型管理入口与原生 CLI 模型继承。 */
@@ -198,18 +199,17 @@ export function ModelsTab({
 			<div className="set-section-title" style={{ marginTop: 20 }}>
 				<FiCpu className="set-section-icon" />
 				{t("settingsModelsAndProviders")}
-				<HintTip text={t("settingsModelsDesc")} />
+				<HintTip
+					text={`${t("settingsModelsDesc")}\n${isCodex ? t("engineCodexModelDesc") : isClaude ? t("engineClaudeModelDesc") : t("enginePiModelDesc")}`}
+				/>
 			</div>
-			<p className="set-desc" style={{ marginTop: 4, marginBottom: 12 }}>
-				{isCodex ? t("engineCodexModelDesc") : isClaude ? t("engineClaudeModelDesc") : t("enginePiModelDesc")}
-			</p>
 
 			{onOpenManageModels && (
 				<div className="set-block" style={{ marginTop: 8 }}>
-					<div className="set-row">
-						<div>
-							<div className="set-label">{t("manageModelsAndProviders")}</div>
-							<div className="set-desc">{t("manageModelsAndProvidersHint")}</div>
+					<div className="set-row" data-tip-text={t("manageModelsAndProvidersHint")}>
+						<div className="set-row-name">
+							<span>{t("manageModelsAndProviders")}</span>
+							<HintTip text={t("manageModelsAndProvidersHint")} />
 						</div>
 						<button
 							type="button"
@@ -251,6 +251,7 @@ export function ModelsTab({
 						}
 					/>
 				))}
+			<MemoryEmbeddingSection />
 		</div>
 	);
 }

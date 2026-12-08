@@ -1,5 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { FiEdit3, FiFileText, FiGitBranch, FiPlus, FiShare2, FiTrash2 } from "react-icons/fi";
+import {
+	FiBookmark,
+	FiCheck,
+	FiChevronDown,
+	FiChevronUp,
+	FiCircle,
+	FiCode,
+	FiCpu,
+	FiEdit3,
+	FiEye,
+	FiGitBranch,
+	FiPlus,
+	FiRotateCcw,
+	FiShare2,
+	FiTrash2,
+} from "react-icons/fi";
 import {
 	collectTemplateTokens,
 	DEFAULT_PROMPT_DISABLED,
@@ -13,14 +28,12 @@ import {
 } from "../../../../server/prompt-composer.js";
 import { appSend } from "../../app-globals";
 import { useT } from "../../i18n";
-import { HostIcon } from "../../host-icon";
 import { reconcileOverrideDraft, releaseConfirmedDrafts } from "../../settings-sync";
 import type { UiSettingsState } from "../../types";
 import { CopyButton } from "../copy-button";
 import { GlobalPromptFiles } from "../GlobalPromptFiles";
 import { HintTip } from "../HintTip";
 import type { PresetShareTab } from "../PresetShareModal";
-import { PromptOverrideEditor } from "./PromptOverrideEditor";
 
 export interface PromptTabPatch {
 	promptMode?: "append" | "replace";
@@ -32,6 +45,7 @@ export interface PromptTabPatch {
 	scmCommitMsgPrompt?: string;
 	planModePromptMode?: "append" | "replace";
 	planModePrompt?: string;
+	botDraftPrompt?: string;
 }
 
 /** 设置页「提示词」Tab：系统提示词拼装、片段覆盖、预设模板、提交信息与计划模式提示词。 */
@@ -70,7 +84,8 @@ export function PromptTab({
 	const overrideFocus = useRef<string | null>(null);
 	const [editingSource, setEditingSource] = useState<string | null>(null);
 	const [openSource, setOpenSource] = useState<string | null>(null);
-	const [defaultOpen, setDefaultOpen] = useState<Record<string, boolean>>({});
+	const [activeTab, setActiveTab] = useState<"sources" | "files" | "modes">("sources");
+	const [showTemplates, setShowTemplates] = useState(false);
 
 	const [scmMsgDraft, setScmMsgDraft] = useState("");
 	const [scmMsgMode, setScmMsgMode] = useState<"append" | "replace">("append");
@@ -78,6 +93,8 @@ export function PromptTab({
 	const [planModeDraft, setPlanModeDraft] = useState("");
 	const [planModeMode, setPlanModeMode] = useState<"append" | "replace">("append");
 	const planModeFocus = useRef(false);
+	const [botDraftDraft, setBotDraftDraft] = useState("");
+	const botDraftFocus = useRef(false);
 	const [showFullPrompt, setShowFullPrompt] = useState(false);
 	const [showToolsSchema, setShowToolsSchema] = useState(false);
 	const [promptTemplateName, setPromptTemplateName] = useState("");
@@ -119,6 +136,9 @@ export function PromptTab({
 					? settings.planModePrompt
 					: settings.planModeDefaultPrompt || "",
 			);
+		}
+		if (!botDraftFocus.current) {
+			setBotDraftDraft(settings.botDraftPrompt ?? "");
 		}
 	}, [settings]);
 
@@ -177,8 +197,6 @@ export function PromptTab({
 			onPatch({ promptOverrides: { [token]: "" } });
 		}
 	};
-
-	const toggleDefault = (tk: string) => setDefaultOpen((p) => ({ ...p, [tk]: !p[tk] }));
 
 	const seedFromDefault = (tk: string, def: string) => {
 		overridesDirtyRef.current.add(tk);
@@ -361,518 +379,551 @@ export function PromptTab({
 		(promptTemplateDraft.trim() && promptTemplateDraft.trim() !== DEFAULT_PROMPT_TEMPLATE) ||
 		Object.values(promptOverridesDraft).some((v) => v.trim());
 
+	const activeTemplateName = useMemo(
+		() => promptTemplates.find((p) => templateActive(p))?.name ?? "",
+		[promptTemplates, serverSettings],
+	);
+
 	return (
-		<>
-			<div className="set-section prompt-a">
-				<div className="prompt-a-engine-note">
-					<span className="prompt-a-dot" />
-					<span className="prompt-a-engine-name">{t("settingsSystemPrompt")}</span>
+		<div className="prompt-d-page">
+			{/* 极简顶部栏：标题 + Token 摘要 + 图标按钮 */}
+			<div className="prompt-d-top">
+				<div className="prompt-d-top-left">
+					<h3 className="prompt-d-title">{t("settingsSystemPrompt")}</h3>
+					{totalContextTokenEstimate > 0 && (
+						<span className="prompt-d-meta">
+							{promptTokenEstimate.toLocaleString()} + {toolsSchemaTokenEstimate.toLocaleString()} tok
+						</span>
+					)}
 					<HintTip text={`${t("promptComposeHint")}\n${t("promptComposeDesc")}`} />
-					<button type="button" className="prompt-a-engine-jump" onClick={onJumpToModels}>
-						{t("settingsEngineSection")} ›
+				</div>
+				<div className="prompt-d-top-icons">
+					<button
+						type="button"
+						className={`prompt-d-ico${showFullPrompt ? " active" : ""}`}
+						aria-expanded={showFullPrompt}
+						title={t("settingsViewPrompt")}
+						onClick={() => {
+							setShowFullPrompt((v) => !v);
+							setShowToolsSchema(false);
+						}}
+					>
+						<FiEye />
+					</button>
+					<button
+						type="button"
+						className={`prompt-d-ico${showToolsSchema ? " active" : ""}`}
+						aria-expanded={showToolsSchema}
+						title={t("settingsViewToolsSchema")}
+						onClick={() => {
+							setShowToolsSchema((v) => !v);
+							setShowFullPrompt(false);
+						}}
+					>
+						<FiCode />
+					</button>
+					<button
+						type="button"
+						className={`prompt-d-ico${showTemplates ? " active" : ""}`}
+						aria-expanded={showTemplates}
+						title={t("promptTemplateLibLabel")}
+						onClick={() => setShowTemplates((v) => !v)}
+					>
+						<FiBookmark />
+					</button>
+					<button type="button" className="prompt-d-ico" title={t("settingsEngineSection")} onClick={onJumpToModels}>
+						<FiCpu />
 					</button>
 				</div>
-				{totalContextTokenEstimate > 0 ? (
-					<div className="set-token-meter-card">
-						<div className="set-token-meter-header">
-							<div className="set-token-meter-stats">
-								<span className="set-token-tag prompt-tag">
-									<span className="set-token-dot prompt-dot" />
-									{t("settingsSystemPrompt")} {promptTokenEstimate.toLocaleString()}
-								</span>
-								<span className="set-token-tag tools-tag">
-									<span className="set-token-dot tools-dot" />
-									{t("settingsTools")} Schema {toolsSchemaTokenEstimate.toLocaleString()}
-								</span>
-								<span className="set-token-tag total-tag">
-									{t("settingsPromptContextTotal", { n: totalContextTokenEstimate.toLocaleString() })}
-								</span>
-							</div>
-							<span className="set-token-safe-badge">
-								<HostIcon name="shield" /> {t("settingsContextSafeZone")}
-							</span>
-						</div>
-						<div className="set-token-bar-track">
-							<div
-								className="set-token-bar-segment prompt-segment"
-								style={{
-									width: `${Math.max(2, Math.min(100, (promptTokenEstimate / totalContextTokenEstimate) * 100))}%`,
-								}}
-								title={`${t("settingsSystemPrompt")}: ${promptTokenEstimate.toLocaleString()} tokens`}
-							/>
-							<div
-								className="set-token-bar-segment tools-segment"
-								style={{
-									width: `${Math.max(2, Math.min(100, (toolsSchemaTokenEstimate / totalContextTokenEstimate) * 100))}%`,
-								}}
-								title={`Tools Schema: ${toolsSchemaTokenEstimate.toLocaleString()} tokens`}
-							/>
-						</div>
-						<div className="set-token-bar-footer">
-							<span className="set-token-cache-hint">✓ {t("settingsCacheReady")}</span>
-							<div className="set-prompt-view-triggers">
-								<button
-									type="button"
-									className="set-view-prompt-btn"
-									aria-expanded={showFullPrompt}
-									onClick={() => setShowFullPrompt((v) => !v)}
-								>
-									<span>{t("settingsViewPrompt")}</span>
-									{promptTokenEstimate > 0 && (
-										<span className="set-prompt-token-est">
-											{t("settingsViewPromptTokens", { n: promptTokenEstimate.toLocaleString() })}
-										</span>
-									)}
-									<span>{showFullPrompt ? "▴" : "▾"}</span>
-								</button>
-								<button
-									type="button"
-									className="set-view-prompt-btn"
-									aria-expanded={showToolsSchema}
-									onClick={() => setShowToolsSchema((v) => !v)}
-								>
-									<span>{t("settingsViewToolsSchema")}</span>
-									{toolsSchemaTokenEstimate > 0 && (
-										<span className="set-prompt-token-est">
-											{t("settingsViewPromptTokens", { n: toolsSchemaTokenEstimate.toLocaleString() })}
-										</span>
-									)}
-									<span>{showToolsSchema ? "▴" : "▾"}</span>
-								</button>
-							</div>
-						</div>
-					</div>
-				) : (
-					<div className="set-prompt-view-triggers">
-						<button
-							type="button"
-							className="set-view-prompt-btn"
-							aria-expanded={showFullPrompt}
-							onClick={() => setShowFullPrompt((v) => !v)}
-						>
-							<span>{t("settingsViewPrompt")}</span>
-							{promptTokenEstimate > 0 && (
-								<span className="set-prompt-token-est">
-									{t("settingsViewPromptTokens", { n: promptTokenEstimate.toLocaleString() })}
-								</span>
-							)}
-							<span>{showFullPrompt ? "▴" : "▾"}</span>
-						</button>
-						<button
-							type="button"
-							className="set-view-prompt-btn"
-							aria-expanded={showToolsSchema}
-							onClick={() => setShowToolsSchema((v) => !v)}
-						>
-							<span>{t("settingsViewToolsSchema")}</span>
-							{toolsSchemaTokenEstimate > 0 && (
-								<span className="set-prompt-token-est">
-									{t("settingsViewPromptTokens", { n: toolsSchemaTokenEstimate.toLocaleString() })}
-								</span>
-							)}
-							<span>{showToolsSchema ? "▴" : "▾"}</span>
-						</button>
-					</div>
-				)}
-				{showFullPrompt && (
-					<div className="set-prompt-view">
-						<div className="set-prompt-view-head">
-							<span>{t("settingsViewPrompt")}</span>
-							<HintTip text={t("settingsViewPromptHint")} />
+			</div>
+
+			{/* 顶部原地折叠预览：完整提示词 / Tools Schema */}
+			{showFullPrompt && (
+				<div className="prompt-d-global-fold">
+					<div className="prompt-d-global-head">
+						<span>{t("settingsViewPrompt")}</span>
+						<div className="prompt-d-global-actions">
 							<CopyButton text={settings.effectiveSystemPrompt} />
 						</div>
-						{settings.effectiveSystemPrompt ? (
-							<pre className="set-prompt-view-text">{settings.effectiveSystemPrompt}</pre>
-						) : (
-							<p className="set-empty">{t("settingsViewPromptEmpty")}</p>
-						)}
 					</div>
-				)}
-				{showToolsSchema && (
-					<div className="set-prompt-view">
-						<div className="set-prompt-tools">
-							<div className="set-prompt-view-head">
-								<span>{t("settingsViewToolsSchema")}</span>
-								<HintTip text={t("settingsViewToolsSchemaHint")} />
-								<CopyButton text={settings.toolsSchema} />
-							</div>
-							{settings.toolsSchema ? (
-								<pre className="set-prompt-view-text">{settings.toolsSchema}</pre>
-							) : (
-								<p className="set-empty">{t("settingsViewToolsSchemaEmpty")}</p>
-							)}
+					{settings.effectiveSystemPrompt ? (
+						<pre className="prompt-d-content">{settings.effectiveSystemPrompt}</pre>
+					) : (
+						<p className="set-empty">{t("settingsViewPromptEmpty")}</p>
+					)}
+				</div>
+			)}
+
+			{showToolsSchema && (
+				<div className="prompt-d-global-fold">
+					<div className="prompt-d-global-head">
+						<span>{t("settingsViewToolsSchema")}</span>
+						<div className="prompt-d-global-actions">
+							<CopyButton text={settings.toolsSchema} />
 						</div>
 					</div>
-				)}
-				<>
-					<GlobalPromptFiles onApplied={() => appSend({ type: "extensions_reload" })} />
-					<details className="set-field prompt-templates set-fold">
-						<summary className="prompt-templates-head">
-							<span className="set-field-label">{t("promptTemplateLibLabel")}</span>
-							<HintTip text={t("promptTemplateLibHint")} />
-							<span className="set-count">{promptTemplates.length}</span>
-							<span className="set-fold-chev" aria-hidden="true">
-								▾
-							</span>
-						</summary>
-						<div className="prompt-templates-body">
-							<div className="prompt-templates-actions">
-								<button
-									type="button"
-									className="set-btn-mini"
-									onClick={() => onOpenPresetShare({ name: "", tab: "import" })}
-								>
-									{t("presetShareImportBtn")}
-								</button>
-							</div>
-							{promptTemplates.length === 0 ? (
-								<p className="set-hint">{t("promptTemplateEmpty")}</p>
-							) : (
-								<div className="prompt-template-list">
-									{promptTemplates.map((p) => {
-										const active = templateActive(p);
-										return (
-											<div className={`prompt-template-row${active ? " active" : ""}`} key={p.name}>
-												<span className="prompt-template-name">{p.name}</span>
-												{active && <span className="prompt-template-badge">{t("promptTemplateActive")}</span>}
-												<span className="set-muted prompt-template-meta">{templateMeta(p)}</span>
-												<span className="prompt-template-actions">
-													{!active && (
-														<button
-															type="button"
-															className="set-btn-mini"
-															onClick={() => appSend({ type: "apply_preset", name: p.name })}
-														>
-															{t("promptTemplateApply")}
-														</button>
-													)}
-													<button
-														type="button"
-														className="set-icon-btn"
-														title={t("presetShare")}
-														onClick={() => onOpenPresetShare({ name: p.name, tab: "export" })}
-													>
-														<FiShare2 />
-													</button>
-													<button
-														type="button"
-														className="set-icon-btn danger"
-														title={t("deletePreset")}
-														onClick={() => appSend({ type: "delete_preset", name: p.name })}
-													>
-														<FiTrash2 />
-													</button>
-												</span>
-											</div>
-										);
-									})}
-								</div>
-							)}
-							<div className="set-preset-save">
-								<input
-									className="set-input"
-									placeholder={t("promptTemplateSaveNamePh")}
-									value={promptTemplateName}
-									onChange={(e) => setPromptTemplateName(e.target.value)}
-									onKeyDown={(e) => {
-										if (e.key === "Enter") savePromptTemplate();
-									}}
-								/>
-								<button
-									type="button"
-									className="set-save-btn"
-									disabled={!promptTemplateName.trim()}
-									onClick={savePromptTemplate}
-								>
-									<FiPlus /> {t("promptTemplateSaveBtn")}
-								</button>
-							</div>
-						</div>
-					</details>
-					<div className="set-field prompt-sources">
-						<div className="prompt-sources-head">
-							<label className="set-field-label">{t("promptAssemblyLabel")}</label>
-							<HintTip text={t("promptAssemblyHint")} />
-							<span className="set-muted prompt-assembly-count">
-								{assemblyRows.filter((tk) => sourceEnabled(tk)).length}/{PROMPT_TOKENS.length}
-							</span>
-						</div>
-						{templateCustom?.hasExtras && <p className="prompt-assembly-warn">{t("promptAssemblyLegacyWarn")}</p>}
-						<div className="prompt-src-list" role="group" aria-label={t("promptSourcesLabel")}>
-							{assemblyRows.map((tk, idx) => {
-								const v = promptOverridesDraft[tk] ?? "";
-								const def = settings.promptSourceDefaults?.[tk] ?? "";
-								const on = sourceEnabled(tk);
-								const open = openSource === tk;
-								const edited = Boolean(v.trim());
-								const readonly = isReadonlyPromptSource(tk);
-								const isLong = def.split("\n").length > 6 || def.length > 480;
-								const effTokens = on ? estimatePromptTokens(v.trim() ? v : def) : 0;
-								const shownDef = readonly && edited ? v : def;
+					{settings.toolsSchema ? (
+						<pre className="prompt-d-content">{settings.toolsSchema}</pre>
+					) : (
+						<p className="set-empty">{t("settingsViewToolsSchemaEmpty")}</p>
+					)}
+				</div>
+			)}
+
+			{/* 模板库原地折叠区 */}
+			{showTemplates && (
+				<div className="prompt-d-global-fold">
+					<div className="prompt-d-global-head">
+						<span>
+							{t("promptTemplateLibLabel")} ({promptTemplates.length})
+						</span>
+						<button
+							type="button"
+							className="prompt-d-link"
+							onClick={() => onOpenPresetShare({ name: "", tab: "import" })}
+						>
+							{t("presetShareImportBtn")}
+						</button>
+					</div>
+					{promptTemplates.length === 0 ? (
+						<p className="set-hint">{t("promptTemplateEmpty")}</p>
+					) : (
+						<div className="prompt-d-tpl-list">
+							{promptTemplates.map((p) => {
+								const active = templateActive(p);
 								return (
-									<div className={`prompt-src${on ? "" : " off"}${open ? " open" : ""}`} data-token={tk} key={tk}>
-										<div className="prompt-src-row">
+									<div className={`prompt-d-tpl-row${active ? " active" : ""}`} key={p.name}>
+										<button
+											type="button"
+											className="prompt-d-tpl-main"
+											onClick={() => !active && appSend({ type: "apply_preset", name: p.name })}
+										>
+											<span className="prompt-d-tpl-name">{p.name}</span>
+											<span className="prompt-d-tpl-meta">{templateMeta(p)}</span>
+										</button>
+										<div className="prompt-d-row-actions">
+											{active && <span className="prompt-d-flag">{t("promptTemplateActive")}</span>}
 											<button
 												type="button"
-												role="switch"
-												aria-checked={on}
-												className={`set-switch${on ? " on" : ""}`}
-												title={t("promptToggleEnabled")}
-												onClick={() => toggleSource(tk, !on)}
+												className="prompt-d-ico"
+												title={t("presetShare")}
+												onClick={() => onOpenPresetShare({ name: p.name, tab: "export" })}
 											>
-												<span className="set-switch-knob" />
+												<FiShare2 />
 											</button>
 											<button
 												type="button"
-												className="prompt-src-main"
-												aria-expanded={open}
-												onClick={() => {
-													const next = open ? null : tk;
-													setOpenSource(next);
-													if (next) setEditingSource(next);
-												}}
+												className="prompt-d-ico danger"
+												title={t("deletePreset")}
+												onClick={() => appSend({ type: "delete_preset", name: p.name })}
 											>
-												<span className="prompt-src-name">{tt(`promptTok_${tk}`)}</span>
-												<span className="prompt-src-desc">{tt(`promptTok_${tk}_desc`)}</span>
+												<FiTrash2 />
 											</button>
-											{edited ? (
-												<span className="prompt-src-flag edited">{t("promptSecEdited")}</span>
-											) : (
-												<span className="prompt-src-flag" title={readonly ? t("promptReadonlyBadge") : undefined}>
-													{t("promptAutoBadge")}
-												</span>
-											)}
-											<span className="prompt-src-meta">≈{effTokens.toLocaleString()}</span>
-											<span className="prompt-src-move">
-												<button
-													type="button"
-													className="set-btn-mini"
-													disabled={idx === 0}
-													title={t("promptMoveUp")}
-													onClick={() => moveSource(idx, -1)}
-												>
-													↑
-												</button>
-												<button
-													type="button"
-													className="set-btn-mini"
-													disabled={idx === assemblyRows.length - 1}
-													title={t("promptMoveDown")}
-													onClick={() => moveSource(idx, 1)}
-												>
-													↓
-												</button>
-											</span>
-											<span className={`prompt-src-chev${open ? " open" : ""}`} aria-hidden="true">
-												▾
-											</span>
 										</div>
-										{open && (
-											<div className="prompt-src-body">
-												<div className="prompt-src-label">
-													<span>{tt(`promptSec_${tk}_edit`)}</span>
-													<em>{tt(`promptSec_${tk}_hint`)}</em>
-												</div>
-												{readonly ? (
-													<>
-														<div
-															className={`source-default readonly${shownDef.trim() ? "" : " empty"}`}
-															title={t("promptReadonlyTitle")}
-														>
-															{shownDef.trim() ? (
-																<>
-																	<pre
-																		className={`source-default-text${
-																			isLong ? (defaultOpen[tk] ? " expanded" : " clamped") : ""
-																		}`}
-																	>
-																		{shownDef}
-																	</pre>
-																	{isLong && (
-																		<button
-																			type="button"
-																			className="source-default-toggle"
-																			onClick={() => toggleDefault(tk)}
-																		>
-																			{defaultOpen[tk] ? t("promptSourceCollapse") : t("promptSourceExpand")}
-																		</button>
-																	)}
-																</>
-															) : (
-																<span className="source-default-empty">{t("promptSourceDefaultEmpty")}</span>
-															)}
-														</div>
-														{edited && (
-															<div className="prompt-src-foot">
-																<button
-																	type="button"
-																	className="set-btn-mini"
-																	title={t("promptReadonlyLockedHint")}
-																	onClick={() => resetOverride(tk)}
-																>
-																	{t("promptResetSource")}
-																</button>
-															</div>
-														)}
-													</>
-												) : (
-													<>
-														<textarea
-															className="set-prompt-input override-input"
-															rows={Math.min(10, Math.max(1, v.split("\n").length))}
-															autoFocus={editingSource === tk}
-															placeholder={t("promptOverridePlaceholder")}
-															value={v}
-															onFocus={(e) => {
-																overrideFocus.current = tk;
-																setEditingSource(tk);
-																const el = e.currentTarget as HTMLTextAreaElement;
-																if (el.value && el.value === def)
-																	el.setSelectionRange(el.value.length, el.value.length);
-															}}
-															onBlur={() => {
-																if (overrideFocus.current === tk) overrideFocus.current = null;
-																const val = promptOverridesDraftRef.current[tk] ?? "";
-																if (val.trim() && val === def) {
-																	resetOverride(tk);
-																	return;
-																}
-																commitOverride(tk);
-															}}
-															onChange={(e) => {
-																const val = e.target.value;
-																overridesDirtyRef.current.add(tk);
-																setPromptOverridesDraft((p) => {
-																	const next = { ...p, [tk]: val };
-																	promptOverridesDraftRef.current = next;
-																	return next;
-																});
-																scheduleOverrideCommit(tk);
-															}}
-														/>
-														<div className="prompt-src-foot">
-															{def.trim() ? (
-																<button
-																	type="button"
-																	className="source-default-toggle"
-																	onClick={() => toggleDefault(tk)}
-																>
-																	{defaultOpen[tk] ? t("promptSourceCollapse") : t("promptSecShowDefault")}
-																</button>
-															) : (
-																<span className="set-muted">{t("promptSourceDefaultEmpty")}</span>
-															)}
-															<span className="prompt-src-foot-spacer" />
-															{edited && (
-																<button type="button" className="set-btn-mini" onClick={() => resetOverride(tk)}>
-																	{t("promptResetSource")}
-																</button>
-															)}
-														</div>
-														{defaultOpen[tk] && def.trim() && (
-															<div className="prompt-src-ref" title={t("promptSourceDefaultEditHint")}>
-																<div className="prompt-src-ref-head">
-																	<span className="set-muted">{t("promptSourceRefLabel")}</span>
-																</div>
-																<pre className="source-default-text expanded">{def}</pre>
-																{!edited && (
-																	<button
-																		type="button"
-																		className="override-seed-btn"
-																		title={t("promptSourceSeedTip")}
-																		onClick={() => seedFromDefault(tk, def)}
-																	>
-																		{t("promptSourceSeedButton")}
-																	</button>
-																)}
-															</div>
-														)}
-													</>
-												)}
-											</div>
-										)}
 									</div>
 								);
 							})}
 						</div>
-						{offSourceChips.length > 0 && (
-							<div className="compose-toolbar">
-								<span className="set-field-label set-muted">{t("promptAssemblyOff")}</span>
-								{offSourceChips.map((tk) => (
-									<button
-										key={tk}
-										type="button"
-										className="token-chip"
-										title={t("promptAssemblyAddHint")}
-										onClick={() => toggleSource(tk, true)}
-									>
-										{tt(`promptTok_${tk}`)}
-									</button>
-								))}
-							</div>
-						)}
-						<div className="compose-toolbar">
-							<button type="button" className="set-btn" onClick={resetAllPrompt} disabled={!hasPromptCustom}>
-								{t("promptResetAll")}
-							</button>
-						</div>
+					)}
+					<div className="prompt-d-tpl-save">
+						<input
+							className="prompt-d-tpl-input"
+							placeholder={t("promptTemplateSaveNamePh")}
+							value={promptTemplateName}
+							onChange={(e) => setPromptTemplateName(e.target.value)}
+							onKeyDown={(e) => {
+								if (e.key === "Enter") savePromptTemplate();
+							}}
+						/>
+						<button
+							type="button"
+							className="prompt-d-ico"
+							disabled={!promptTemplateName.trim()}
+							title={t("promptTemplateSaveBtn")}
+							onClick={savePromptTemplate}
+						>
+							<FiPlus />
+						</button>
 					</div>
-				</>
+				</div>
+			)}
+
+			{/* 极简文字导航 + 模板快捷选择 */}
+			<div className="prompt-d-nav">
+				<button
+					type="button"
+					className={`prompt-d-nav-btn${activeTab === "sources" ? " active" : ""}`}
+					onClick={() => setActiveTab("sources")}
+				>
+					{t("promptAssemblyLabel")}
+				</button>
+				<button
+					type="button"
+					className={`prompt-d-nav-btn${activeTab === "files" ? " active" : ""}`}
+					onClick={() => setActiveTab("files")}
+				>
+					{t("globalPromptFilesTitle")}
+				</button>
+				<button
+					type="button"
+					className={`prompt-d-nav-btn${activeTab === "modes" ? " active" : ""}`}
+					onClick={() => setActiveTab("modes")}
+				>
+					{t("scmCommitMsgSettingsTitle")} / {t("planModePromptSettingsTitle")}
+				</button>
+				<span className="prompt-d-nav-spacer" />
+				{promptTemplates.length > 0 && (
+					<select
+						className="prompt-d-tpl-select"
+						value={activeTemplateName}
+						aria-label={t("promptTemplateLibLabel")}
+						onChange={(e) => {
+							if (e.target.value) appSend({ type: "apply_preset", name: e.target.value });
+						}}
+					>
+						<option value="">{activeTemplateName || t("promptTemplateLibLabel")}</option>
+						{promptTemplates.map((p) => (
+							<option key={p.name} value={p.name}>
+								{p.name}
+							</option>
+						))}
+					</select>
+				)}
 			</div>
 
-			<details className="set-section prompt-a-fold">
-				<summary className="prompt-a-fold-head">
-					<FiGitBranch className="set-section-icon" />
-					{t("scmCommitMsgSettingsTitle")}
-					<HintTip text={t("scmCommitMsgSettingsDesc")} />
-					<span className="prompt-a-fold-chev">›</span>
-				</summary>
-				<div className="prompt-a-fold-body">
-					<PromptOverrideEditor
-						mode={scmMsgMode}
-						onModeChange={setScmMsgMode}
-						draft={scmMsgDraft}
-						onDraftChange={setScmMsgDraft}
-						defaultPrompt={settings.scmCommitMsgDefaultPrompt}
-						placeholder={t("scmCommitMsgPromptPlaceholder")}
-						rows={4}
-						onCommit={(mode, text) => {
-							onPatch({
-								scmCommitMsgPromptMode: mode,
-								scmCommitMsgPrompt: text,
-							});
-						}}
-						hint={t("scmCommitMsgSettingsHint")}
-						focusRef={scmMsgFocus}
-					/>
-				</div>
-			</details>
+			{/* 视图 1：拼装来源（整行点击开关 · 预览图标原地折叠 · 点击内容直接变输入框） */}
+			{activeTab === "sources" && (
+				<>
+					{templateCustom?.hasExtras && <p className="prompt-assembly-warn">{t("promptAssemblyLegacyWarn")}</p>}
+					<div className="prompt-d-list" role="group" aria-label={t("promptSourcesLabel")}>
+						{assemblyRows.map((tk, idx) => {
+							const v = promptOverridesDraft[tk] ?? "";
+							const def = settings.promptSourceDefaults?.[tk] ?? "";
+							const on = sourceEnabled(tk);
+							const open = openSource === tk;
+							const edited = Boolean(v.trim());
+							const readonly = isReadonlyPromptSource(tk);
+							const effTokens = on ? estimatePromptTokens(v.trim() ? v : def) : 0;
+							const displayVal = readonly ? (edited ? v : def) : v.trim() ? v : def;
+							const isEditing = editingSource === tk && !readonly;
 
-			<details className="set-section prompt-a-fold">
-				<summary className="prompt-a-fold-head">
-					<FiEdit3 className="set-section-icon" />
-					{t("planModePromptSettingsTitle")}
-					<HintTip text={t("planModePromptSettingsDesc")} />
-					<span className="prompt-a-fold-chev">›</span>
-				</summary>
-				<div className="prompt-a-fold-body">
-					<PromptOverrideEditor
-						mode={planModeMode}
-						onModeChange={setPlanModeMode}
-						draft={planModeDraft}
-						onDraftChange={setPlanModeDraft}
-						defaultPrompt={settings.planModeDefaultPrompt}
-						placeholder={t("planModePromptPlaceholder")}
-						rows={8}
-						onCommit={(mode, text) => {
-							onPatch({ planModePromptMode: mode, planModePrompt: text });
-						}}
-						modeLabel={t("planModePromptMode")}
-						hint={t("planModePromptSettingsHint")}
-						focusRef={planModeFocus}
-					/>
+							return (
+								<div
+									className={`prompt-d-item${on ? "" : " off"}${edited && on ? " edited" : ""}${open ? " expanded" : ""}`}
+									data-token={tk}
+									key={tk}
+								>
+									<div className="prompt-d-row" onClick={() => toggleSource(tk, !on)}>
+										<span className="prompt-d-state" title={t("promptToggleEnabled")}>
+											{on ? <FiCheck /> : <FiCircle />}
+										</span>
+										<span className="prompt-d-main">
+											<span className="prompt-d-name">{tt(`promptTok_${tk}`)}</span>
+											<span className="prompt-d-desc">{tt(`promptTok_${tk}_desc`)}</span>
+										</span>
+										{edited && <span className="prompt-d-flag">{t("promptSecEdited")}</span>}
+										<span className="prompt-d-tok">{on ? effTokens.toLocaleString() : "—"}</span>
+										<span className="prompt-d-row-actions" onClick={(e) => e.stopPropagation()}>
+											<span className="prompt-d-reorder">
+												<button
+													type="button"
+													className="prompt-d-ico"
+													disabled={idx === 0}
+													title={t("promptMoveUp")}
+													onClick={() => moveSource(idx, -1)}
+												>
+													<FiChevronUp />
+												</button>
+												<button
+													type="button"
+													className="prompt-d-ico"
+													disabled={idx === assemblyRows.length - 1}
+													title={t("promptMoveDown")}
+													onClick={() => moveSource(idx, 1)}
+												>
+													<FiChevronDown />
+												</button>
+											</span>
+											{edited && !readonly && (
+												<button
+													type="button"
+													className="prompt-d-ico"
+													title={t("promptResetSource")}
+													onClick={() => resetOverride(tk)}
+												>
+													<FiRotateCcw />
+												</button>
+											)}
+											<button
+												type="button"
+												className={`prompt-d-ico${open ? " active" : ""}`}
+												aria-expanded={open}
+												title={readonly ? t("promptReadonlyTitle") : tt(`promptSec_${tk}_edit`)}
+												onClick={() => {
+													const next = open ? null : tk;
+													setOpenSource(next);
+													setEditingSource(null);
+												}}
+											>
+												<FiEye />
+											</button>
+										</span>
+									</div>
+
+									{open && (
+										<div className="prompt-d-fold">
+											{isEditing ? (
+												<textarea
+													className="prompt-d-textarea"
+													rows={Math.min(14, Math.max(4, (v || def).split("\n").length + 1))}
+													autoFocus
+													placeholder={t("promptOverridePlaceholder")}
+													value={v}
+													onFocus={(e) => {
+														overrideFocus.current = tk;
+														const el = e.currentTarget;
+														if (el.value && el.value === def) {
+															el.setSelectionRange(el.value.length, el.value.length);
+														}
+													}}
+													onBlur={() => {
+														if (overrideFocus.current === tk) overrideFocus.current = null;
+														setEditingSource(null);
+														const val = promptOverridesDraftRef.current[tk] ?? "";
+														if (val.trim() && val === def) {
+															resetOverride(tk);
+															return;
+														}
+														commitOverride(tk);
+													}}
+													onChange={(e) => {
+														const val = e.target.value;
+														overridesDirtyRef.current.add(tk);
+														setPromptOverridesDraft((p) => {
+															const next = { ...p, [tk]: val };
+															promptOverridesDraftRef.current = next;
+															return next;
+														});
+														scheduleOverrideCommit(tk);
+													}}
+													onKeyDown={(e) => {
+														if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+															e.currentTarget.blur();
+														}
+													}}
+												/>
+											) : (
+												<pre
+													className={`prompt-d-content${readonly ? "" : " editable"}${displayVal.trim() ? "" : " empty"}`}
+													title={readonly ? t("promptReadonlyTitle") : tt(`promptSec_${tk}_hint`)}
+													onClick={() => {
+														if (readonly) return;
+														if (!v.trim() && def.trim()) {
+															seedFromDefault(tk, def);
+														} else {
+															setEditingSource(tk);
+														}
+													}}
+												>
+													{displayVal.trim() ? displayVal : t("promptOverridePlaceholder")}
+												</pre>
+											)}
+										</div>
+									)}
+								</div>
+							);
+						})}
+					</div>
+
+					{offSourceChips.length > 0 && (
+						<div className="compose-toolbar">
+							<span className="set-field-label set-muted">{t("promptAssemblyOff")}</span>
+							{offSourceChips.map((tk) => (
+								<button
+									key={tk}
+									type="button"
+									className="token-chip"
+									title={t("promptAssemblyAddHint")}
+									onClick={() => toggleSource(tk, true)}
+								>
+									{tt(`promptTok_${tk}`)}
+								</button>
+							))}
+						</div>
+					)}
+
+					<div className="prompt-d-foot">
+						<button type="button" className="prompt-d-link" onClick={resetAllPrompt} disabled={!hasPromptCustom}>
+							{t("promptResetAll")}
+						</button>
+					</div>
+				</>
+			)}
+
+			{/* 视图 2：全局 Agent 指令文件 */}
+			{activeTab === "files" && (
+				<div className="prompt-d-subview">
+					<GlobalPromptFiles onApplied={() => appSend({ type: "extensions_reload" })} />
 				</div>
-			</details>
-		</>
+			)}
+
+			{/* 视图 3：Git 提交信息 & 计划模式 */}
+			{activeTab === "modes" && (
+				<div className="prompt-d-list">
+					{[
+						{
+							key: "mode_scm",
+							icon: <FiGitBranch />,
+							title: t("scmCommitMsgSettingsTitle"),
+							desc: t("scmCommitMsgSettingsDesc"),
+							mode: scmMsgMode as "append" | "replace" | undefined,
+							setMode: setScmMsgMode as ((m: "append" | "replace") => void) | undefined,
+							draft: scmMsgDraft,
+							setDraft: setScmMsgDraft,
+							def: settings.scmCommitMsgDefaultPrompt ?? "",
+							placeholder: t("scmCommitMsgPromptPlaceholder"),
+							focusRef: scmMsgFocus,
+							commit: (m: "append" | "replace" | undefined, text: string) =>
+								onPatch({ scmCommitMsgPromptMode: m, scmCommitMsgPrompt: text }),
+						},
+						{
+							key: "mode_plan",
+							icon: <FiEdit3 />,
+							title: t("planModePromptSettingsTitle"),
+							desc: t("planModePromptSettingsDesc"),
+							mode: planModeMode as "append" | "replace" | undefined,
+							setMode: setPlanModeMode as ((m: "append" | "replace") => void) | undefined,
+							draft: planModeDraft,
+							setDraft: setPlanModeDraft,
+							def: settings.planModeDefaultPrompt ?? "",
+							placeholder: t("planModePromptPlaceholder"),
+							focusRef: planModeFocus,
+							commit: (m: "append" | "replace" | undefined, text: string) =>
+								onPatch({ planModePromptMode: m, planModePrompt: text }),
+						},
+						{
+							key: "mode_bot_draft",
+							icon: <FiCpu />,
+							title: t("botDraftPrompt"),
+							desc: t("botDraftSettingsDesc"),
+							mode: undefined,
+							setMode: undefined,
+							draft: botDraftDraft,
+							setDraft: setBotDraftDraft,
+							def: settings.botDraftDefaultPrompt ?? "",
+							placeholder: t("botDraftPromptPlaceholder"),
+							focusRef: botDraftFocus,
+							commit: (_m: "append" | "replace" | undefined, text: string) => {
+								const next = text.trim() && text === (settings.botDraftDefaultPrompt ?? "") ? "" : text;
+								if (next !== (settings.botDraftPrompt ?? "")) onPatch({ botDraftPrompt: next });
+							},
+						},
+					].map((item) => {
+						const open = openSource === item.key;
+						const isEditing = editingSource === item.key;
+						const shown = item.draft.trim() ? item.draft : item.def;
+						const hasOverride = !item.mode && Boolean(item.draft.trim());
+						return (
+							<div className={`prompt-d-item${open ? " expanded" : ""}`} key={item.key}>
+								<div
+									className="prompt-d-row"
+									onClick={() => {
+										setOpenSource(open ? null : item.key);
+										setEditingSource(null);
+									}}
+								>
+									<span className="prompt-d-state">{item.icon}</span>
+									<span className="prompt-d-main">
+										<span className="prompt-d-name">{item.title}</span>
+										<span className="prompt-d-desc">{item.desc}</span>
+									</span>
+									<span className="prompt-d-row-actions" onClick={(e) => e.stopPropagation()}>
+										{item.mode && item.setMode && (
+											<select
+												className="prompt-d-tpl-select"
+												value={item.mode}
+												onChange={(e) => {
+													const nextMode = e.target.value as "append" | "replace";
+													item.setMode?.(nextMode);
+													const text = nextMode === "replace" && item.def && item.draft === item.def ? "" : item.draft;
+													item.commit(nextMode, text);
+												}}
+											>
+												<option value="append">{t("promptModeAppend")}</option>
+												<option value="replace">{t("promptModeReplace")}</option>
+											</select>
+										)}
+										{hasOverride && (
+											<button
+												type="button"
+												className="prompt-d-ico"
+												title={t("botDraftPromptReset")}
+												onClick={() => {
+													item.setDraft("");
+													setEditingSource(null);
+													item.commit(undefined, "");
+												}}
+											>
+												<FiRotateCcw />
+											</button>
+										)}
+										<button
+											type="button"
+											className={`prompt-d-ico${open ? " active" : ""}`}
+											aria-expanded={open}
+											title={item.title}
+											onClick={() => {
+												setOpenSource(open ? null : item.key);
+												setEditingSource(null);
+											}}
+										>
+											<FiEye />
+										</button>
+									</span>
+								</div>
+								{open && (
+									<div className="prompt-d-fold">
+										{isEditing ? (
+											<textarea
+												className="prompt-d-textarea"
+												rows={Math.min(14, Math.max(5, (item.draft || item.def).split("\n").length + 1))}
+												autoFocus
+												placeholder={item.placeholder}
+												value={item.draft || item.def}
+												onFocus={() => {
+													item.focusRef.current = true;
+												}}
+												onBlur={() => {
+													item.focusRef.current = false;
+													setEditingSource(null);
+													const text = item.mode === "replace" && item.def && item.draft === item.def ? "" : item.draft;
+													item.commit(item.mode, text);
+												}}
+												onChange={(e) => item.setDraft(e.target.value)}
+												onKeyDown={(e) => {
+													if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+														e.currentTarget.blur();
+													}
+												}}
+											/>
+										) : (
+											<pre
+												className={`prompt-d-content editable${shown.trim() ? "" : " empty"}`}
+												onClick={() => {
+													if (!item.draft.trim() && item.def.trim()) item.setDraft(item.def);
+													setEditingSource(item.key);
+												}}
+											>
+												{shown.trim() ? shown : item.placeholder}
+											</pre>
+										)}
+									</div>
+								)}
+							</div>
+						);
+					})}
+				</div>
+			)}
+		</div>
 	);
 }

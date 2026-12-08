@@ -186,6 +186,58 @@ describe("kernel/conversation · 两条排队", () => {
 
 		expect(q.view().entries.steering.map((entry) => entry.attachments?.[0]?.name)).toEqual(["a.png", "c.png"]);
 	});
+
+	it("confirmQueued 认领 queue_update 新建的同文条目并补全载荷，不重复入队", () => {
+		const q = new ConversationQueues();
+		const imageA = [{ attachmentHash: "a".repeat(64), mimeType: "image/png" }];
+		const imageB = [{ attachmentHash: "b".repeat(64), mimeType: "image/png" }];
+
+		q.reconcile("steer", ["sad"]);
+		const reconciledId = q.entries("steer")[0]!.id;
+		const confirmed = q.confirmQueued("steer", "sad", {
+			images: imageA,
+			attachments: [{ path: "", name: "a.png", attachmentHash: imageA[0]!.attachmentHash }],
+		});
+		expect(q.entries("steer")).toHaveLength(1);
+		expect(confirmed.id).toBe(reconciledId);
+		expect(confirmed.images).toEqual(imageA);
+		expect(confirmed.attachments?.[0]?.name).toBe("a.png");
+
+		// 同文第二条经过 reconcile 后再 confirmQueued，不会重复认领第一条
+		q.reconcile("steer", ["sad", "sad"]);
+		const secondConfirmed = q.confirmQueued("steer", "sad", { images: imageB });
+		expect(q.entries("steer")).toHaveLength(2);
+		expect(secondConfirmed.id).not.toBe(reconciledId);
+		expect(q.entries("steer").map((entry) => entry.images)).toEqual([imageA, imageB]);
+
+		// 未经 reconcile 时，confirmQueued 兜底新建入队
+		q.confirmQueued("followUp", "直接入队");
+		expect(q.entries("followUp")).toHaveLength(1);
+		expect(q.entries("followUp")[0]?.text).toBe("直接入队");
+	});
+
+	it("registerPending 旁路登记在 reconcile 到达瞬间绑定 clientId 与附件，confirmQueued 不重复", () => {
+		const q = new ConversationQueues();
+		const imageA = [{ attachmentHash: "c".repeat(64), mimeType: "image/png" }];
+		const token = q.registerPending("steer", "sad", {
+			clientId: "cli-123",
+			images: imageA,
+			attachments: [{ path: "", name: "c.png", attachmentHash: imageA[0]!.attachmentHash }],
+		});
+
+		expect(q.reconcile("steer", ["sad"])).toBe(true);
+		const view = q.view();
+		expect(view.entries.steering).toHaveLength(1);
+		expect(view.entries.steering[0]).toMatchObject({
+			clientId: "cli-123",
+			text: "sad",
+		});
+		expect(view.entries.steering[0]?.attachments?.[0]?.name).toBe("c.png");
+
+		const confirmed = q.confirmQueued("steer", "sad", { clientId: "cli-123", images: imageA }, token);
+		expect(confirmed.id).toBe(view.entries.steering[0]!.id);
+		expect(q.entries("steer")).toHaveLength(1);
+	});
 });
 
 describe("kernel/conversation · 注册表", () => {

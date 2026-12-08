@@ -239,4 +239,72 @@ describe("UniversalSession concurrent conversations", () => {
 		first.finish();
 		await runningTurn;
 	});
+
+	it("工具执行期插队支持完整附件、clientId、撤回/删除，且回合结束后优先出队", async () => {
+		const drv = controlledDriver(dir);
+		const sendSpy = vi.mocked(drv.driver.sendPrompt);
+		const { session, frames } = makeSession(dir, drv.driver);
+
+		const firstTurn = session.submitPrompt({ text: "run tool" });
+		await drv.started;
+		drv.sink().onToolStart("tc-1", "bash", { command: "ls" });
+
+		const att1 = { path: "a.ts", name: "a.ts", mode: "reference" as const };
+		const att2 = { path: "b.ts", name: "b.ts", mode: "reference" as const };
+		await session.submitPrompt({ text: "steer-one", attachments: [att1], clientId: "cli-u-1" });
+		await session.submitPrompt({ text: "steer-two", attachments: [att2], clientId: "cli-u-2" });
+
+		// 工具执行期不触发 abort，两条插队进入 steering 队列并带 clientId 与附件
+		expect(drv.abort).not.toHaveBeenCalled();
+		const latestQueue = () => {
+			for (let i = frames.length - 1; i >= 0; i -= 1) {
+				const f = frames[i];
+				if (f?.type === "snapshot") return f.state.queue;
+				if (f?.type === "snapshot_delta" && f.state.queue) return f.state.queue;
+			}
+			return undefined;
+		};
+		const queueState = latestQueue();
+		expect(queueState?.steering).toEqual(["steer-one", "steer-two"]);
+		expect(queueState?.entries?.steering).toHaveLength(2);
+		expect(queueState?.entries?.steering[0]).toMatchObject({
+			clientId: "cli-u-1",
+			text: "steer-one",
+		});
+		expect(queueState?.entries?.steering[0]?.attachments?.[0]?.name).toBe("a.ts");
+
+		// 撤回/删除第一条插队消息
+		const firstSteerId = queueState?.entries?.steering[0]?.id;
+		session.removeQueued("steer", "steer-one", 0, firstSteerId);
+		expect(latestQueue()?.steering).toEqual(["steer-two"]);
+
+		// 工具结束并完成第一轮，幸存的 steer-two 带附件自动出队发送
+		drv.sink().onToolEnd("tc-1", { output: "ok" });
+		drv.finish();
+		await firstTurn;
+		await new Promise((r) => setTimeout(r, 10));
+
+		expect(sendSpy).toHaveBeenCalledTimes(2);
+		expect(sendSpy.mock.calls[1]?.[0]).toContain("steer-two");
+		expect(sendSpy.mock.calls[1]?.[1]).toEqual(expect.arrayContaining([expect.objectContaining({ name: "b.ts" })]));
+	});
+
+	it("纯流式吐字期插队触发智能混合打断并立即开启新轮", async () => {
+		const drv = controlledDriver(dir);
+		const sendSpy = vi.mocked(drv.driver.sendPrompt);
+		const { session } = makeSession(dir, drv.driver);
+
+		const firstTurn = session.submitPrompt({ text: "long streaming" });
+		await drv.started;
+		// pendingToolCalls === 0（纯流式吐字期），插队直接 abort 并发送新问题
+		const secondTurn = session.submitPrompt({ text: "interrupt now", clientId: "cli-u-int" });
+		await firstTurn;
+		await new Promise((r) => setTimeout(r, 10));
+
+		expect(drv.abort).toHaveBeenCalledTimes(1);
+		expect(sendSpy).toHaveBeenCalledTimes(2);
+		expect(sendSpy.mock.calls[1]?.[0]).toBe("interrupt now");
+		drv.finish();
+		await secondTurn;
+	});
 });

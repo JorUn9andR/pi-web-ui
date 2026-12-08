@@ -25,33 +25,39 @@ import { groupTabs } from "../settings-mobile/mobile-ia";
 import type { MobileSettingsGroup } from "../settings-mobile/SettingsMobileHome";
 import type { SettingsModalProps, SettingsTab } from "./types";
 
-export const TAB_GROUPS: Record<string, "core" | "tools" | "ui" | "advanced"> = {
-	models: "core",
-	prompt: "core",
-	"quick-ask": "core",
-	bots: "core",
-	presets: "core",
-	"subagent-templates": "core",
+export type SettingsGroupKey = "agent" | "safety" | "interaction" | "appearance" | "ops";
 
-	tools: "tools",
-	"approval-rules": "tools",
-	question: "tools",
-	mcp: "tools",
-	skills: "tools",
-	plugins: "tools",
-	layout: "ui",
-	display: "ui",
-	sound: "ui",
-	quick: "ui",
-	vision: "ui",
+export const TAB_GROUPS: Record<string, SettingsGroupKey> = {
+	models: "agent",
+	prompt: "agent",
+	context: "agent",
+	review: "agent",
+	"subagent-templates": "agent",
+	presets: "agent",
+	bots: "agent",
 
-	"prompt-history": "advanced",
-	scheduler: "advanced",
-	review: "advanced",
-	"device-collab": "advanced",
+	tools: "safety",
+	"approval-rules": "safety",
+	question: "safety",
+
+	display: "interaction",
+	quick: "interaction",
+	"quick-ask": "interaction",
+
+	layout: "appearance",
+	sound: "appearance",
+
+	skills: "ops",
+	mcp: "ops",
+	plugins: "ops",
+	vision: "ops",
+	scheduler: "ops",
+	"device-collab": "ops",
+	desktop: "ops",
+	"system-ops": "ops",
 };
 
-export const GROUP_KEYS: Array<"core" | "tools" | "ui" | "advanced"> = ["core", "tools", "ui", "advanced"];
+export const GROUP_KEYS: SettingsGroupKey[] = ["agent", "safety", "interaction", "appearance", "ops"];
 
 export interface SettingsTabDef {
 	id: SettingsTab;
@@ -72,7 +78,6 @@ export function useSettingsNav({
 	hasManageModels,
 	settings,
 	chat,
-	phCount,
 	disabledToolsCount,
 	hasPluginUpdate,
 	tabSearchQuery,
@@ -85,7 +90,6 @@ export function useSettingsNav({
 	hasManageModels: boolean;
 	settings: UiSettingsState;
 	chat: SettingsModalProps["chat"];
-	phCount: number;
 	disabledToolsCount: number;
 	hasPluginUpdate: boolean;
 	tabSearchQuery: string;
@@ -103,14 +107,10 @@ export function useSettingsNav({
 				]
 			: []),
 		...(isPi ? [{ id: "prompt" as const, icon: <FiFileText />, label: t("settingsSystemPrompt") }] : []),
+		...(isPi ? [{ id: "context" as const, icon: <FiSliders />, label: t("settingsTabContextQueue") }] : []),
+		{ id: "display", icon: <FiMessageSquare />, label: t("settingsMessageDisplay") },
+		{ id: "quick", icon: <FiSend />, label: t("quickPhrasesAndComplete"), count: settings.quickPhrases.length },
 		{ id: "quick-ask" as const, icon: <FiMessageSquare />, label: t("quickAskSettingsTitle") },
-		...(isPi ? [{ id: "bots" as const, icon: <FiCpu />, label: t("settingsBotsTitle") }] : []),
-		{
-			id: "prompt-history",
-			icon: <FiClock />,
-			label: t("settingsPromptHistory"),
-			count: phCount,
-		},
 		...(isPi
 			? [
 					{
@@ -138,9 +138,7 @@ export function useSettingsNav({
 					},
 				]
 			: []),
-		{ id: "display", icon: <FiMessageSquare />, label: t("settingsMessageDisplay") },
 		{ id: "sound", icon: <FiVolume2 />, label: t("settingsSoundVoice") },
-		{ id: "quick", icon: <FiSend />, label: t("quickPhrasesAndComplete"), count: settings.quickPhrases.length },
 		...(isPi
 			? [{ id: "skills" as const, icon: <FiCpu />, label: t("settingsSkills"), count: settings.skills.length }]
 			: []),
@@ -207,6 +205,11 @@ export function useSettingsNav({
 					},
 				]
 			: []),
+		{
+			id: "system-ops" as const,
+			icon: <FiServer />,
+			label: t("settingsTabSystemOps"),
+		},
 	];
 
 	const tabKeywords = useMemo<Record<string, string[]>>(() => {
@@ -219,7 +222,6 @@ export function useSettingsNav({
 			models: split(t("settingsSearchKeywordsModels")),
 			prompt: split(t("settingsSearchKeywordsPrompt")),
 			"quick-ask": split(t("settingsSearchKeywordsQuickAsk")),
-			"prompt-history": split(t("settingsSearchKeywordsPromptHistory")),
 			scheduler: split(t("settingsSearchKeywordsScheduler")),
 			tools: split(t("settingsSearchKeywordsTools")),
 			"approval-rules": split(t("settingsSearchKeywordsApprovalRules")),
@@ -239,11 +241,12 @@ export function useSettingsNav({
 		};
 	}, [t]);
 
-	const GROUP_LABELS = {
-		core: t("settingsGroupCore"),
-		tools: t("settingsGroupTools"),
-		ui: t("settingsGroupUi"),
-		advanced: t("settingsGroupAdvanced"),
+	const GROUP_LABELS: Record<SettingsGroupKey, string> = {
+		agent: t("settingsGroupAgent"),
+		safety: t("settingsGroupSafety"),
+		interaction: t("settingsGroupInteraction"),
+		appearance: t("settingsGroupAppearance"),
+		ops: t("settingsGroupOps"),
 	};
 
 	const filteredTabs = useMemo(() => {
@@ -265,7 +268,7 @@ export function useSettingsNav({
 		dot: tb.dot,
 		value: tb.id === "models" ? engine : undefined,
 	});
-	const mobileGroups: MobileSettingsGroup[] = groupTabs(tabs, (id) => TAB_GROUPS[id] ?? "ui", GROUP_KEYS).map(
+	const mobileGroups: MobileSettingsGroup[] = groupTabs(tabs, (id) => TAB_GROUPS[id] ?? "interaction", GROUP_KEYS).map(
 		(group) => ({
 			key: group.key,
 			label: GROUP_LABELS[group.key as keyof typeof GROUP_LABELS] ?? "",
@@ -274,7 +277,7 @@ export function useSettingsNav({
 	);
 	const mobileResults = filteredTabs.map((tb) => ({
 		...mobileTabOf(tb),
-		group: GROUP_LABELS[(TAB_GROUPS[tb.id] ?? "ui") as keyof typeof GROUP_LABELS] ?? "",
+		group: GROUP_LABELS[(TAB_GROUPS[tb.id] ?? "interaction") as keyof typeof GROUP_LABELS] ?? "",
 	}));
 
 	return {

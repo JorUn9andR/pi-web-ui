@@ -20,17 +20,28 @@ export interface ConversationQueueView {
 
 export interface QueueEntryOptions {
 	id?: string;
+	clientId?: string;
 	images?: QueuedMessageEntry["images"];
 	attachments?: QueuedMessageEntry["attachments"];
 	createdAt?: number;
 }
 
+export interface PendingQueueToken {
+	readonly kind: QueueKind;
+	readonly text: string;
+	readonly opts?: QueueEntryOptions;
+	matchedEntryId?: string;
+	disposed?: boolean;
+}
+
 /**
  * 一个对话的两条排队（steer / followUp）。增删规则单源在 `queue-utils.ts`，
- * 这里只负责「按 kind 分开持有」与出队顺序，避免第二条实现漂移。
+ * 这里只负责「按 kind 分开持有」、SDK `queue_update` 旁路载荷绑定与出队顺序。
  */
 export class ConversationQueues {
 	private readonly lists: Record<QueueKind, QueuedMessageEntry[]> = { steer: [], followUp: [] };
+	private readonly reconciledIds = new Set<string>();
+	private readonly pendingPayloads: Record<QueueKind, PendingQueueToken[]> = { steer: [], followUp: [] };
 	private rewriteDepth = 0;
 	private deferred: Partial<Record<QueueKind, readonly string[]>> = {};
 
@@ -38,6 +49,56 @@ export class ConversationQueues {
 		const entry = createQueuedEntry(text, opts);
 		this.lists[kind] = [...this.lists[kind], entry];
 		return entry;
+	}
+
+	/**
+	 * 旁路载荷登记：在调用 SDK 入队前先登记富载荷（`clientId` / 图片 / 附件）。
+	 * SDK 发出 `queue_update` 时直接消费并绑定到新建条目；若 SDK 未发 `queue_update`，
+	 * 再由 `confirmQueued` 消费并兜底入队，确保绝对单源、不重复。
+	 */
+	registerPending(kind: QueueKind, text: string, opts?: QueueEntryOptions): PendingQueueToken {
+		const token: PendingQueueToken = { kind, text, opts };
+		this.pendingPayloads[kind].push(token);
+		return token;
+	}
+
+	discardPending(token: PendingQueueToken): void {
+		token.disposed = true;
+		const list = this.pendingPayloads[token.kind];
+		const idx = list.indexOf(token);
+		if (idx >= 0) list.splice(idx, 1);
+	}
+
+	/**
+	 * 确认入队：若 `queue_update` 已认领并绑定了对应的 `PendingQueueToken`，直接返回该条目；
+	 * 若尚未绑定（如未发 `queue_update` 的适配器），再由 `confirmQueued` 兜底入队。
+	 */
+	confirmQueued(
+		kind: QueueKind,
+		text: string,
+		opts?: QueueEntryOptions,
+		token?: PendingQueueToken,
+	): QueuedMessageEntry {
+		if (token) {
+			this.discardPending(token);
+			if (token.matchedEntryId) {
+				const existing = this.lists[kind].find((entry) => entry.id === token.matchedEntryId);
+				if (existing) return existing;
+			}
+			return this.enqueue(kind, text, opts);
+		}
+		const list = this.lists[kind];
+		const matchIndex = list.findIndex((entry) => this.reconciledIds.has(entry.id) && entry.text === text);
+		if (matchIndex < 0) return this.enqueue(kind, text, opts);
+		const existing = list[matchIndex]!;
+		this.reconciledIds.delete(existing.id);
+		const hydrated = createQueuedEntry(text, {
+			...opts,
+			id: existing.id,
+			createdAt: existing.createdAt,
+		});
+		this.lists[kind] = [...list.slice(0, matchIndex), hydrated, ...list.slice(matchIndex + 1)];
+		return hydrated;
 	}
 
 	/**
@@ -58,27 +119,36 @@ export class ConversationQueues {
 		const after = removeQueuedEntry(before, query);
 		if (after.length === before.length) return undefined;
 		this.lists[kind] = after;
-		return before.find((entry) => !after.includes(entry));
+		const removed = before.find((entry) => !after.includes(entry));
+		if (removed) this.reconciledIds.delete(removed.id);
+		return removed;
 	}
 
 	/** 出队用于投递：先取队列再交给调用方，队列立刻变空（返回副本）。 */
 	take(kind: QueueKind): QueuedMessageEntry[] {
 		const taken = this.lists[kind];
+		for (const entry of taken) this.reconciledIds.delete(entry.id);
 		this.lists[kind] = [];
 		return taken;
 	}
 
 	clear(kind?: QueueKind): void {
 		if (kind) {
+			for (const entry of this.lists[kind]) this.reconciledIds.delete(entry.id);
 			this.lists[kind] = [];
+			this.pendingPayloads[kind] = [];
 			return;
 		}
+		this.reconciledIds.clear();
 		this.lists.steer = [];
 		this.lists.followUp = [];
+		this.pendingPayloads.steer = [];
+		this.pendingPayloads.followUp = [];
 	}
 
 	/** SDK clearQueue 会同步发出空 queue_update：重投前用捕获的完整条目恢复本地事实。 */
 	replace(kind: QueueKind, entries: readonly QueuedMessageEntry[]): void {
+		for (const entry of this.lists[kind]) this.reconciledIds.delete(entry.id);
 		this.lists[kind] = [...entries];
 	}
 
@@ -125,7 +195,31 @@ export class ConversationQueues {
 		const before = this.lists[kind];
 		const after = reconcileQueuedEntries(before, texts);
 		if (after.length === before.length && after.every((entry, index) => entry === before[index])) return false;
-		this.lists[kind] = after;
+		const beforeIds = new Set(before.map((entry) => entry.id));
+		const afterIds = new Set(after.map((entry) => entry.id));
+		for (const entry of before) {
+			if (!afterIds.has(entry.id)) this.reconciledIds.delete(entry.id);
+		}
+		const pending = this.pendingPayloads[kind];
+		const boundAfter = after.map((entry) => {
+			if (beforeIds.has(entry.id)) return entry;
+			const tokenIdx = pending.findIndex((p) => !p.disposed && !p.matchedEntryId && p.text === entry.text);
+			if (tokenIdx >= 0) {
+				const token = pending.splice(tokenIdx, 1)[0]!;
+				token.matchedEntryId = entry.id;
+				if (token.opts) {
+					return createQueuedEntry(entry.text, {
+						...token.opts,
+						id: entry.id,
+						createdAt: entry.createdAt,
+					});
+				}
+				return entry;
+			}
+			this.reconciledIds.add(entry.id);
+			return entry;
+		});
+		this.lists[kind] = boundAfter;
 		return true;
 	}
 

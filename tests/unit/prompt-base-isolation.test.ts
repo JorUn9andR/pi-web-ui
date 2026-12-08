@@ -114,4 +114,19 @@ describe("issue #812 — SYSTEM.md 不跨项目泄漏", () => {
 			expect(readPromptBase(services.resourceLoader).system).toBe("global persona");
 		}
 	});
+
+	it("未挂载 observer 时（0.131+ createAgentSessionServices 默认路径），仍保留全局 SYSTEM.md 与 APPEND_SYSTEM.md", async () => {
+		const globalDir = join(ROOT, "agent-no-observer");
+		mkdirSync(globalDir, { recursive: true });
+		writeFileSync(join(globalDir, "SYSTEM.md"), "no-observer system");
+		writeFileSync(join(globalDir, "APPEND_SYSTEM.md"), "no-observer append");
+		const cwd = join(ROOT, "proj-no-observer");
+		mkdirSync(cwd, { recursive: true });
+		const services = await createAgentSessionServices({ cwd, agentDir: globalDir });
+		expect(readPromptBase(services.resourceLoader)).toEqual({
+			system: "no-observer system",
+			soul: "no-observer system",
+			append: ["no-observer append"],
+		});
+	});
 });

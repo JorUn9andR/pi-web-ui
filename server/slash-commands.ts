@@ -28,6 +28,7 @@ export interface SlashHost {
 		| Promise<Array<{ name: string; description?: string; filePath?: string }>>;
 	getExtraCommands?: () => SlashCommandInfo[] | Promise<SlashCommandInfo[]>;
 	execExtraCommand?: (name: string, args: string) => Promise<boolean> | boolean;
+	execExtensionCommand?: (name: string, args: string) => Promise<boolean> | boolean;
 	compact?: (instructions?: string) => Promise<void>;
 	supportsCompact?: () => boolean;
 	getSupportedThinkingLevels?: () => string[];
@@ -488,6 +489,10 @@ export class SlashCommandsService {
 			case "copy":
 				return true;
 			default:
+				if (this.host.execExtensionCommand) {
+					const handled = await this.host.execExtensionCommand(name, args);
+					if (handled) return true;
+				}
 				if (this.host.execExtraCommand) {
 					const handled = await this.host.execExtraCommand(name, args);
 					if (handled) return true;

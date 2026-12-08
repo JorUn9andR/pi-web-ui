@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { FiCpu, FiRotateCcw } from "react-icons/fi";
 import { useT } from "../i18n";
+import { HintTip } from "./HintTip";
 import type { UiSettingsState } from "../types";
 
 /**
@@ -40,8 +41,8 @@ export function BotDraftSettings({
 			<div className="set-section-title">
 				<FiCpu className="set-section-icon" />
 				{t("settingsBotsTitle")}
+				<HintTip text={t("botDraftSettingsDesc")} />
 			</div>
-			<p className="set-hint">{t("botDraftSettingsDesc")}</p>
 			<label className="set-row-name" htmlFor={id + "-prompt"}>
 				{t("botDraftPrompt")}
 			</label>

@@ -1,12 +1,9 @@
 import { useEffect, useState } from "react";
-import { FiArchive, FiClock, FiTrash2 } from "react-icons/fi";
+import { FiCheck, FiCircle } from "react-icons/fi";
 import { useT } from "../../i18n";
 import { clearPromptHistory, loadPromptHistorySettings, savePromptHistorySettings } from "../../prompt-history";
-import { HintTip } from "../HintTip";
-import { FieldRow } from "./FieldRow";
-import { ToggleRow } from "./ToggleRow";
 
-/** 设置页「输入历史」Tab：管理本地历史条数、字符上限与清空确认。 */
+/** 设置页「输入历史」子视图：无框极简列表，管理本地历史条数、字符上限与清空确认。 */
 export function PromptHistoryTab({ phCount, onRefreshCount }: { phCount: number; onRefreshCount: () => void }) {
 	const t = useT();
 	const [phSettings, setPhSettings] = useState(() => loadPromptHistorySettings());
@@ -19,84 +16,106 @@ export function PromptHistoryTab({ phCount, onRefreshCount }: { phCount: number;
 	}, [phClearConfirm]);
 
 	return (
-		<div className="set-section">
-			<div className="set-section-title">
-				<FiClock className="set-section-icon" />
-				{t("settingsPromptHistory")}
-				<HintTip text={t("settingsPromptHistoryDesc")} />
-				<span className="set-count">{t("promptHistoryCount", { n: String(phCount) })}</span>
-			</div>
-			{phCount === 0 ? (
-				<p className="set-empty">{t("promptHistoryEmpty")}</p>
-			) : (
-				<p className="set-hint">{t("promptHistoryCount", { n: String(phCount) })}</p>
-			)}
-			<FieldRow label={t("promptHistoryMax")} tip={t("promptHistoryMaxHint")} htmlFor="ph-max">
-				<input
-					id="ph-max"
-					className="set-input"
-					type="number"
-					min={1}
-					max={500}
-					step={1}
-					value={String(phSettings.maxEntries)}
-					onChange={(e) => {
-						const v = Math.floor(Number(e.target.value) || 0);
-						setPhSettings({ ...phSettings, maxEntries: v });
-					}}
-					onBlur={() => {
-						const norm = { ...phSettings };
-						if (!Number.isFinite(norm.maxEntries) || norm.maxEntries < 1) norm.maxEntries = 1;
-						if (norm.maxEntries > 500) norm.maxEntries = 500;
-						norm.maxEntries = Math.floor(norm.maxEntries);
-						setPhSettings(norm);
-						savePromptHistorySettings(norm);
-						onRefreshCount();
-					}}
-				/>
-			</FieldRow>
-			<ToggleRow
-				title={t("promptHistoryCharLimit")}
-				tip={t("promptHistoryCharLimitHint")}
-				enabled={phSettings.charLimitEnabled}
-				onToggle={() => {
-					const next = { ...phSettings, charLimitEnabled: !phSettings.charLimitEnabled };
-					setPhSettings(next);
-					savePromptHistorySettings(next);
-					onRefreshCount();
-				}}
-			/>
-			{phSettings.charLimitEnabled && (
-				<FieldRow label={t("promptHistoryCharLimit")} htmlFor="ph-char-limit">
-					<input
-						id="ph-char-limit"
-						className="set-input"
-						type="number"
-						min={100}
-						max={20000}
-						step={100}
-						placeholder={t("promptHistoryCharLimitPlaceholder")}
-						value={String(phSettings.charLimit)}
-						onChange={(e) => {
-							const v = Math.floor(Number(e.target.value) || 0);
-							setPhSettings({ ...phSettings, charLimit: v });
-						}}
-						onBlur={() => {
-							let v = Math.floor(Number(phSettings.charLimit) || 0);
-							if (!Number.isFinite(v) || v < 100) v = 100;
-							if (v > 20000) v = 20000;
-							const norm = { ...phSettings, charLimit: v };
-							setPhSettings(norm);
-							savePromptHistorySettings(norm);
+		<>
+			<div className="prompt-d-list">
+				<div className="prompt-d-item">
+					<div className="prompt-d-row" style={{ cursor: "default" }}>
+						<span className="prompt-d-main">
+							<span className="prompt-d-name">{t("promptHistoryMax")}</span>
+							<span className="prompt-d-desc">{t("promptHistoryMaxHint")}</span>
+						</span>
+						<input
+							id="ph-max"
+							className="prompt-d-tpl-input"
+							style={{ flex: "none", width: 64, textAlign: "center" }}
+							type="number"
+							min={1}
+							max={500}
+							step={1}
+							value={String(phSettings.maxEntries)}
+							onChange={(e) => {
+								const v = Math.floor(Number(e.target.value) || 0);
+								setPhSettings({ ...phSettings, maxEntries: v });
+							}}
+							onBlur={() => {
+								const norm = { ...phSettings };
+								if (!Number.isFinite(norm.maxEntries) || norm.maxEntries < 1) norm.maxEntries = 1;
+								if (norm.maxEntries > 500) norm.maxEntries = 500;
+								norm.maxEntries = Math.floor(norm.maxEntries);
+								setPhSettings(norm);
+								savePromptHistorySettings(norm);
+								onRefreshCount();
+							}}
+						/>
+					</div>
+				</div>
+
+				<div className={`prompt-d-item${phSettings.charLimitEnabled ? "" : " off"}`}>
+					<div
+						className="prompt-d-row"
+						role="switch"
+						aria-checked={phSettings.charLimitEnabled}
+						tabIndex={0}
+						onClick={() => {
+							const next = { ...phSettings, charLimitEnabled: !phSettings.charLimitEnabled };
+							setPhSettings(next);
+							savePromptHistorySettings(next);
 							onRefreshCount();
 						}}
-					/>
-				</FieldRow>
-			)}
-			<div className="set-field" style={{ marginTop: 12 }}>
+						onKeyDown={(e) => {
+							if (e.key === "Enter" || e.key === " ") {
+								e.preventDefault();
+								const next = { ...phSettings, charLimitEnabled: !phSettings.charLimitEnabled };
+								setPhSettings(next);
+								savePromptHistorySettings(next);
+								onRefreshCount();
+							}
+						}}
+					>
+						<span className="prompt-d-state">{phSettings.charLimitEnabled ? <FiCheck /> : <FiCircle />}</span>
+						<span className="prompt-d-main">
+							<span className="prompt-d-name">{t("promptHistoryCharLimit")}</span>
+							<span className="prompt-d-desc">{t("promptHistoryCharLimitHint")}</span>
+						</span>
+						{phSettings.charLimitEnabled && (
+							<input
+								id="ph-char-limit"
+								className="prompt-d-tpl-input"
+								style={{ flex: "none", width: 76, textAlign: "center" }}
+								type="number"
+								min={100}
+								max={20000}
+								step={100}
+								placeholder={t("promptHistoryCharLimitPlaceholder")}
+								value={String(phSettings.charLimit)}
+								onClick={(e) => e.stopPropagation()}
+								onChange={(e) => {
+									const v = Math.floor(Number(e.target.value) || 0);
+									setPhSettings({ ...phSettings, charLimit: v });
+								}}
+								onBlur={() => {
+									let v = Math.floor(Number(phSettings.charLimit) || 0);
+									if (!Number.isFinite(v) || v < 100) v = 100;
+									if (v > 20000) v = 20000;
+									const norm = { ...phSettings, charLimit: v };
+									setPhSettings(norm);
+									savePromptHistorySettings(norm);
+									onRefreshCount();
+								}}
+							/>
+						)}
+					</div>
+				</div>
+			</div>
+
+			<div className="prompt-d-foot" style={{ justifyContent: "space-between", alignItems: "center" }}>
+				<span className="prompt-d-desc">
+					{phCount === 0 ? t("promptHistoryEmpty") : t("promptHistoryCount", { n: String(phCount) })}
+				</span>
 				<button
 					type="button"
-					className={`set-uninstall${phClearConfirm ? " confirm" : ""}`}
+					className="prompt-d-link"
+					style={phClearConfirm ? { color: "var(--red)" } : undefined}
 					disabled={phCount === 0}
 					title={phCount === 0 ? t("promptHistoryEmpty") : t("promptHistoryClear")}
 					onClick={() => {
@@ -109,18 +128,9 @@ export function PromptHistoryTab({ phCount, onRefreshCount }: { phCount: number;
 						onRefreshCount();
 					}}
 				>
-					<FiTrash2 /> {phClearConfirm ? t("promptHistoryClearConfirm") : t("promptHistoryClear")}
+					{phClearConfirm ? t("promptHistoryClearConfirm") : t("promptHistoryClear")}
 				</button>
-				{phCount > 0 && (
-					<span className="set-hint" style={{ marginLeft: 8 }}>
-						{t("promptHistoryCount", { n: String(phCount) })}
-					</span>
-				)}
 			</div>
-			<p className="set-hint">
-				<FiArchive style={{ verticalAlign: "-2px", marginRight: 4 }} />
-				{t("settingsPromptHistoryDesc")}
-			</p>
-		</div>
+		</>
 	);
 }

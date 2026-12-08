@@ -1,5 +1,5 @@
-.tpl-modal {
-	max-width: 640px;
+.modal.tpl-modal {
+	max-width: 680px;
 	height: min(82vh, 720px);
 	max-height: 86vh;
 	overflow: hidden;

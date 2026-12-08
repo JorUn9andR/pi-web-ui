@@ -181,7 +181,15 @@ export function sendClientMessage(deps: SendMessageDeps, msg: ClientMessage, con
 		if (msg.type === "edit_message" && curState?.conversationId) {
 			dispatch({ type: "reask_start", conversationId: curState.conversationId });
 		}
-		ws.send(JSON.stringify(msg));
+		const promptClientId =
+			msg.type === "prompt"
+				? msg.clientId ||
+					(typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+						? crypto.randomUUID()
+						: `cli-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`)
+				: undefined;
+		const wireMsg = msg.type === "prompt" && promptClientId ? { ...msg, clientId: promptClientId } : msg;
+		ws.send(JSON.stringify(wireMsg));
 		if (msg.type === "prompt") {
 			if (context?.userInitiated && (msg.text.trim() || msg.attachments?.length)) {
 				const targetId = msg.targetConversationId || curState?.conversationId;
@@ -202,6 +210,7 @@ export function sendClientMessage(deps: SendMessageDeps, msg: ClientMessage, con
 				text: msg.text,
 				attachments: msg.attachments,
 				queue: msg.queue,
+				clientId: promptClientId,
 			});
 			dispatch({ type: "optimistic_prompt_echo", text: msg.text, attachments: msg.attachments });
 		} else if (msg.type === "terminal_cli_paste") {

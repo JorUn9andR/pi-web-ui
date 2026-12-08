@@ -54,6 +54,12 @@ import { basename, delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { registerTtsRoutes } from "./tts-routes.js";
+import { getSharedMemoryService, makeMemoryTool, registerMemoryRoutes, workspaceScopeForCwd } from "./memory/index.js";
+import {
+	getSharedNotificationService,
+	registerNotificationRoutes,
+	type NotificationSnapshot,
+} from "./notifications.js";
 import { registerConversationImportRoutes } from "./conversation-import-routes.js";
 import { registerCustomCliRoutes } from "./custom-cli-routes.js";
 import { registerModelUsageRoutes } from "./model-usage-routes.js";
@@ -856,6 +862,10 @@ app.post("/__pi/session/revoke", (req, res) => {
 
 mobilePush.registerRoutes(app);
 registerTtsRoutes(app);
+const memoryService = getSharedMemoryService(DATA_DIR);
+registerMemoryRoutes(app, memoryService);
+const notificationService = getSharedNotificationService(DATA_DIR);
+registerNotificationRoutes(app, notificationService);
 registerConversationImportRoutes(app, { dataDir: DATA_DIR });
 registerCustomCliRoutes(app, { dataDir: DATA_DIR });
 registerModelUsageRoutes(app, { dataDir: DATA_DIR });
@@ -2409,6 +2419,20 @@ function ensureEngine(engine: EngineId): EngineService {
 					),
 				// 画布流水线编辑：runtime / broadcaster 已在模块里设好，工具只认 dataDir 与 cwd。
 				canvas: ({ cwd, lang }) => makeCanvasTool({ dataDir: DATA_DIR, getCwd: () => cwd }, lang as () => ServerLang),
+				// 全局持久化记忆：共享进程单例 memoryService，按工作区自动派生 scope，默认联合检索工作区+全局。
+				memory: ({ cwd, conversationId, readOnly }) => {
+					const wsScope = workspaceScopeForCwd(cwd);
+					return makeMemoryTool(memoryService, {
+						defaultScope: wsScope,
+						defaultScopes: [wsScope, "global"],
+						readOnly: Boolean(readOnly),
+						caller: {
+							kind: "agent",
+							id: conversationId,
+							allowedScopes: ["global", wsScope],
+						},
+					});
+				},
 				// Git 工作树：切工作树 = 换工作区；排队复用 wire 层同一条队列（`runWorkspaceCommand`）。
 				worktree: ({ clientId, lang }) => {
 					const cs = piServiceInstance?.get(clientId);
@@ -3014,6 +3038,31 @@ const scheduler = new SchedulerStore(DATA_DIR, {
 				});
 			} catch {}
 		}
+		try {
+			const taskLabel = String(task.name ?? "").trim() || task.id;
+			const targetConvId = result.conversationId || task.conversationId || undefined;
+			const targetSessionFile = result.sessionFile || task.sessionFile || undefined;
+			notificationService.push({
+				title: result.ok ? `定时任务已完成：${taskLabel}` : `定时任务执行失败：${taskLabel}`,
+				body: result.error ? result.error : task.prompt.slice(0, 160),
+				level: result.ok ? "success" : "error",
+				sourceKind: task.botId ? "bot" : "scheduler",
+				sourceId: task.botId || task.id,
+				sourceName: task.botId ? `Bot · ${task.botId}` : "定时任务",
+				target:
+					targetConvId || targetSessionFile
+						? {
+								kind: "conversation",
+								taskId: task.id,
+								...(targetConvId ? { conversationId: targetConvId } : {}),
+								...(targetSessionFile ? { sessionFile: targetSessionFile } : {}),
+								...(task.cwd ? { cwd: task.cwd } : {}),
+							}
+						: task.botId
+							? { kind: "bot", botId: task.botId }
+							: { kind: "view", view: "scheduler" },
+			});
+		} catch {}
 		return result;
 	},
 	onChange: () => pushSchedulerTasks(),
@@ -3039,6 +3088,18 @@ function pushSchedulerTasks(): void {
 		}
 	} catch {}
 }
+
+function pushNotifications(snap: NotificationSnapshot): void {
+	const payload = JSON.stringify({ type: "notifications", items: snap.items, unreadCount: snap.unreadCount });
+	for (const client of wss.clients) {
+		if (client.readyState !== WebSocket.OPEN) continue;
+		if (client.bufferedAmount > BROADCAST_BACKPRESSURE_MAX_BYTES) continue;
+		try {
+			client.send(payload);
+		} catch {}
+	}
+}
+notificationService.subscribe(pushNotifications);
 
 function pushNoticeToAll(level: "info" | "warning" | "error", text: string, textEn: string): void {
 	const payload = JSON.stringify({ type: "notice", level, text, textEn });
@@ -4202,7 +4263,15 @@ wss.on("connection", (ws) => {
 						});
 						break;
 					}
-					void cs.prompt(msg.text, msg.attachments, msg.queue).catch((err: unknown) => {
+					const promptPromise = cs.submitPrompt
+						? cs.submitPrompt({
+								text: msg.text,
+								attachments: msg.attachments,
+								queue: msg.queue,
+								clientId: msg.clientId,
+							})
+						: cs.prompt(msg.text, msg.attachments, msg.queue);
+					void promptPromise.catch((err: unknown) => {
 						// `prompt()` 的前置门禁是直接抛的：不接住就只剩一条 Unhandled Rejection，
 						// 用户那边看起来就是「点了发送什么都没发生」。
 						send({

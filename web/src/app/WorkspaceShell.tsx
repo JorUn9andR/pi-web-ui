@@ -3,6 +3,7 @@ import {
 	Suspense,
 	useCallback,
 	useMemo,
+	useState,
 	type ComponentProps,
 	type CSSProperties,
 	type Dispatch,
@@ -57,6 +58,9 @@ import { RIGHT_TAB_SCM, transitionLabel } from "./panel-utils";
 import type { usePluginHostBridge } from "./use-plugin-host-bridge";
 
 const BottomDock = lazy(() => import("../components/BottomDock").then((m) => ({ default: m.BottomDock })));
+const MemoryExplorerModal = lazy(() =>
+	import("../components/MemoryExplorerModal").then((m) => ({ default: m.MemoryExplorerModal })),
+);
 const NativeCliPanel = lazy(() => import("../components/NativeCliPanel").then((m) => ({ default: m.NativeCliPanel })));
 const DeviceCenter = lazy(() => import("../components/DeviceCenter").then((m) => ({ default: m.DeviceCenter })));
 const CanvasStudio = lazy(() => import("../components/canvas/CanvasStudio").then((m) => ({ default: m.CanvasStudio })));
@@ -355,6 +359,7 @@ export function WorkspaceShell({
 	children,
 }: WorkspaceShellProps) {
 	const t = useT();
+	const [memoryOpen, setMemoryOpen] = useState(false);
 	const openEntryMenu = useUiEntryMenu();
 	const terminalDock = useTerminalDock();
 	const terminalSide = isMobile ? "bottom" : terminalDock.side;
@@ -467,6 +472,7 @@ export function WorkspaceShell({
 				}}
 				onOpenBgTasks={() => setBgTasksOpen(true)}
 				onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+				onOpenMemory={() => setMemoryOpen(true)}
 				onOpenIconEdit={() => setIconEditOpen(true)}
 				onOpenSandboxModal={() => setSandboxModalMode("create")}
 				onOpenProjectPicker={openProjectPicker}
@@ -1377,6 +1383,11 @@ export function WorkspaceShell({
 				onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
 				onOpenBgTasks={() => setBgTasksOpen(true)}
 			/>
+			{memoryOpen && (
+				<Suspense fallback={null}>
+					<MemoryExplorerModal onClose={() => setMemoryOpen(false)} />
+				</Suspense>
+			)}
 			{children}
 		</div>
 	);

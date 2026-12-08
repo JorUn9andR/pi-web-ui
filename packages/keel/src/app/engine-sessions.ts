@@ -512,44 +512,40 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 				if (jitUnsubscribe) jitUnsubscribers.set(conv.id, jitUnsubscribe);
 				// 项目记忆（该项目的 {模型, provider key}）：晚于预设与门禁，失败不影响会话可用。
 				void restoreProjectMemory(conv, opened);
-				unsubscribers.set(
-					conv.id,
-					(() => {
-						const offPlugin = subscribePluginSessionEvents({
-							session: opened.session,
-							conv,
-							clientId: deps.clientId,
-							sessionId: opened.sessionId,
-							onChange: () => {
-								const currentClientId = conv.meta.clientId;
-								const targetRt =
-									typeof currentClientId === "string" && currentClientId.length > 0
-										? deps.findRuntime?.(currentClientId)
-										: undefined;
-								(targetRt ?? runtime).publisher.request();
-							},
-							onToolEvent: (ev) => deps.onToolEvent?.(ev),
-							onRunEvent: (ev) => deps.onRunEvent?.(ev),
-						});
-						// 压缩门态（#1042）：`compaction_start/end` 是横幅与投递门的唯一写者。
-						const offCompaction = opened.session.subscribe?.((event) => {
-							if (applyQueueUpdateEvent(conv, event)) return void runtime.publisher.request();
-							if (!applySessionCompactionEvent(conv, event)) return;
-							const marker = deps.compactionMarker;
-							if (conv.compaction && marker && sessionFile) {
-								void Promise.resolve(marker.mark(sessionFile, conv.compaction)).catch(() => {});
-							} else if (!conv.compaction && marker && sessionFile) {
-								marker.finish(sessionFile);
-							}
-							runtime.publisher.request();
-							if (!conv.compaction) void runtime.drainParkedPrompts(conv.id);
-						});
-						return () => {
-							offPlugin();
-							offCompaction?.();
-						};
-					})(),
-				);
+				const offPlugin = subscribePluginSessionEvents({
+					session: opened.session,
+					conv,
+					clientId: deps.clientId,
+					sessionId: opened.sessionId,
+					onChange: () => {
+						const currentClientId = conv.meta.clientId;
+						const targetRt =
+							typeof currentClientId === "string" && currentClientId.length > 0
+								? deps.findRuntime?.(currentClientId)
+								: undefined;
+						(targetRt ?? runtime).publisher.request();
+					},
+					onToolEvent: (ev) => deps.onToolEvent?.(ev),
+					onRunEvent: (ev) => deps.onRunEvent?.(ev),
+				});
+				// 压缩门态（#1042）：`compaction_start/end` 是横幅与投递门的唯一写者。
+				const offCompaction = opened.session.subscribe?.((event) => {
+					runtime.turns.trackToolEvent(conv.id, event);
+					if (applyQueueUpdateEvent(conv, event)) return void runtime.publisher.request();
+					if (!applySessionCompactionEvent(conv, event)) return;
+					const marker = deps.compactionMarker;
+					if (conv.compaction && marker && sessionFile) {
+						void Promise.resolve(marker.mark(sessionFile, conv.compaction)).catch(() => {});
+					} else if (!conv.compaction && marker && sessionFile) {
+						marker.finish(sessionFile);
+					}
+					runtime.publisher.request();
+					if (!conv.compaction) void runtime.drainParkedPrompts(conv.id);
+				});
+				unsubscribers.set(conv.id, () => {
+					offPlugin();
+					offCompaction?.();
+				});
 			},
 			onClosed: (conversationId) => {
 				for (const m of [mcpReleases, jitUnsubscribers, unsubscribers]) {

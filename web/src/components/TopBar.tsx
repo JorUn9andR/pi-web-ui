@@ -22,6 +22,7 @@ import {
 } from "react-icons/fi";
 import { GoTriangleDown } from "react-icons/go";
 import {
+	LuBrain,
 	LuFlaskConical,
 	LuFolderTree,
 	LuFolders,
@@ -52,6 +53,7 @@ import { focusComposer } from "../composer-bridge";
 import { isDesktopShell } from "../desktop";
 import { UpdateModal } from "./UpdateModal";
 import { BarItem } from "./BarItem";
+import { NotificationPopover } from "./NotificationPopover";
 import { EnginePicker } from "./EnginePicker";
 import { WindowControls } from "./WindowControls";
 import { TopbarOverflowMenu, useIsMobileTopbar } from "../features/topbar/TopbarOverflowMenu";
@@ -104,6 +106,7 @@ interface TopBarProps {
 	onOpenBgTasks: () => void;
 	/** Open the global search panel (sessions / projects / workspace files). */
 	onOpenGlobalSearch: () => void;
+	onOpenMemory?: () => void;
 	themes: {
 		id: string;
 		name: string;
@@ -142,6 +145,7 @@ export function TopBar({
 	onManagePlugins,
 	onOpenBgTasks,
 	onOpenGlobalSearch,
+	onOpenMemory,
 	themes,
 	theme,
 	onThemeChange,
@@ -209,6 +213,8 @@ export function TopBar({
 		"host:canvas",
 		"host:plugins",
 		"host:search",
+		"host:notifications",
+		"host:memory",
 		"host:browser",
 		"host:tasks",
 		"host:quiet-mode",
@@ -276,6 +282,9 @@ export function TopBar({
 				return true;
 			case "host:tasks":
 				onOpenBgTasks();
+				return true;
+			case "host:memory":
+				onOpenMemory?.();
 				return true;
 			case "host:zen-mode":
 				onToggleZenMode?.();
@@ -547,6 +556,20 @@ export function TopBar({
 			<button type="button" className="chip" data-tip={t("settingsTitle")} onClick={onOpenSettings}>
 				<FiSettings />
 				<span className="chip-sub">{t("settings")}</span>
+			</button>
+		),
+		"host:notifications": (
+			<NotificationPopover
+				chat={chat}
+				onViewChange={onViewChange}
+				onOpenMemory={onOpenMemory}
+				onOpenSettings={onOpenSettings}
+			/>
+		),
+		"host:memory": (
+			<button type="button" className="chip" data-tip={t("memoryModalTitle")} onClick={onOpenMemory}>
+				<LuBrain />
+				<span className="chip-sub">{t("memoryTopbarTitle")}</span>
 			</button>
 		),
 		"host:language": (
@@ -849,6 +872,7 @@ export function TopBar({
 					onOpenSettings={onOpenSettings}
 					onOpenGlobalSearch={onOpenGlobalSearch}
 					onOpenBgTasks={onOpenBgTasks}
+					onOpenMemory={onOpenMemory}
 					onOpenProjectPicker={onOpenProjectPicker}
 					isProjectPickerOpen={isProjectPickerOpen}
 					onOpenPluginMenu={(el) =>

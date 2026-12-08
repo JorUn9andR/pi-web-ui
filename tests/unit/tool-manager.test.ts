@@ -133,6 +133,7 @@ describe("catalog", () => {
 		expect(off.has(SANDBOX_TOOL_NAME)).toBe(true);
 		expect(off.has(WORKTREE_TOOL_NAME)).toBe(true);
 		expect(off.has(CANVAS_TOOL_NAME)).toBe(true);
+		expect(off.has("memory")).toBe(true);
 		expect(off.has("conversation")).toBe(false);
 		expect(off.has(ASK_USER_QUESTION_TOOL_NAME)).toBe(false);
 		expect(off.has(CONVERSATION_READ_TOOL_NAME)).toBe(false);

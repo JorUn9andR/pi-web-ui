@@ -64,6 +64,12 @@ export function hostOwnedToolsOf(mounts: HostToolMounts): unknown[] {
 		// 取回被外置的工具输出：只读且与会话绑定，子代理的打包外置同样需要这个入口。
 		const obsRecall = mounts.hostTools?.obsRecall?.(ctx);
 		if (obsRecall) tools.push(obsRecall);
+		// 全局持久化记忆：主对话可读写工作区+全局，子代理默认只读检索（Bot 会话走 botFaceOf 的统一工具面）。
+		const memory = mounts.hostTools?.memory?.({
+			...ctx,
+			...(conv.meta.kind === "subagent" ? { readOnly: true } : {}),
+		});
+		if (memory) tools.push(memory);
 	}
 
 	// Bot 私聊（有固定私聊会话，非群/设备任务）若在能力范围中勾选了 `schedule`，允许挂载并投回该私聊。

@@ -6,11 +6,25 @@ import {
 	createBotMemory,
 	MEMORY_ENTRY_MAX_CHARS,
 	MEMORY_KINDS,
+	resolveBotUniversalMemoryTarget,
 	type MemoryConfidence,
 	type MemoryKind,
 	type MemoryRecord,
 	type MemorySource,
 } from "./device-center/bot-memory.js";
+import {
+	getSharedMemoryService,
+	isUniversalMemoryScope,
+	type MemoryCaller,
+	type MemoryService,
+	type MemoryWriteMode,
+} from "./memory/index.js";
+
+export interface BotMemoryUniversalHost {
+	service: MemoryService;
+	botScope: string;
+	allowedScopes: readonly string[];
+}
 
 export interface BotMemoryToolHost {
 	/** `<dataDir>/bot-agents/<botId>/memory`，由 runtime 派生，工具不接受路径参数。 */
@@ -22,9 +36,11 @@ export interface BotMemoryToolHost {
 	quota?: MemoryWriteQuota;
 	/** 记忆发生变更后的回调（如刷新私聊会话的记忆注入缓存）。 */
 	onChanged?: () => void;
+	/** 可选显式注入全局记忆底座；省略且 `root` 符合标准布局时自动接入共享 `MemoryService`。 */
+	universal?: BotMemoryUniversalHost | false;
 }
 
-const MEMORY_OPS = ["search", "read", "write", "list", "promote", "forget"] as const;
+const MEMORY_OPS = ["search", "read", "write", "list", "promote", "forget", "delete"] as const;
 
 export const BOT_MEMORY_DESCRIPTION =
 	"Read, search, write, and maintain this Bot's persistent memory across sessions. Startup injects only resident facts plus an index overview; call op=search or op=list first, save durable facts/preferences/lessons with op=write (use key + replace=true to update), never store secrets.";
@@ -43,8 +59,17 @@ export const BOT_MEMORY_PROMPT_GUIDELINES = [
 
 const parameters = Type.Object({
 	op: Type.Union(MEMORY_OPS.map((op) => Type.Literal(op))),
-	/** 记忆分区，如 env / user-pref / project:<repo> / person:<id> / topic:<slug>。 */
-	scope: Type.Optional(Type.String({ description: "env, user-pref, project:<repo>, person:<id> or topic:<slug>" })),
+	/** 记忆分区，如 env / user-pref / project:<repo> / person:<id> / topic:<slug> / global / bot/<id>。 */
+	scope: Type.Optional(
+		Type.String({ description: "env, user-pref, project:<repo>, person:<id>, topic:<slug>, or global" }),
+	),
+	scopes: Type.Optional(Type.Array(Type.String())),
+	path: Type.Optional(Type.String()),
+	content: Type.Optional(Type.String()),
+	mode: Type.Optional(Type.String()),
+	section: Type.Optional(Type.String()),
+	startLine: Type.Optional(Type.Number()),
+	endLine: Type.Optional(Type.Number()),
 	text: Type.Optional(Type.String({ description: `One durable fact, at most ${MEMORY_ENTRY_MAX_CHARS} chars` })),
 	kind: Type.Optional(Type.Union(MEMORY_KINDS.map((kind) => Type.Literal(kind)))),
 	confidence: Type.Optional(Type.Union([Type.Literal("unverified"), Type.Literal("confirmed")])),
@@ -59,6 +84,13 @@ const parameters = Type.Object({
 type MemoryToolInput = {
 	op: (typeof MEMORY_OPS)[number];
 	scope?: string;
+	scopes?: string[];
+	path?: string;
+	content?: string;
+	mode?: string;
+	section?: string;
+	startLine?: number;
+	endLine?: number;
 	text?: string;
 	kind?: MemoryKind;
 	confidence?: MemoryConfidence;
@@ -71,7 +103,28 @@ type MemoryToolInput = {
 };
 
 export function makeBotMemoryTool(host: BotMemoryToolHost) {
-	const memory = createBotMemory({ root: host.root });
+	const universalHost: BotMemoryUniversalHost | null = (() => {
+		if (host.universal === false) return null;
+		if (host.universal) return host.universal;
+		const inferred = resolveBotUniversalMemoryTarget(host.root);
+		if (!inferred) return null;
+		return {
+			service: getSharedMemoryService(inferred.dataDir),
+			botScope: inferred.scope,
+			allowedScopes: [inferred.scope, "global"],
+		};
+	})();
+	const universalCaller: MemoryCaller | null = universalHost
+		? { kind: "bot", id: host.botId, allowedScopes: universalHost.allowedScopes }
+		: null;
+	const memory = createBotMemory({
+		root: host.root,
+		...(universalHost
+			? { universal: { service: universalHost.service, scope: universalHost.botScope, botId: host.botId } }
+			: host.universal === false
+				? { universal: false }
+				: {}),
+	});
 	const source = () => host.source?.() ?? { type: "bot" as const, id: host.botId, at: Date.now() };
 	return defineTool({
 		name: BOT_MEMORY_TOOL_NAME,
@@ -82,41 +135,118 @@ export function makeBotMemoryTool(host: BotMemoryToolHost) {
 		parameters,
 		execute: async (_toolCallId, rawInput) => {
 			const input = rawInput as MemoryToolInput;
+			const useUniversalScope = Boolean(
+				universalHost &&
+				universalCaller &&
+				((input.scope && isUniversalMemoryScope(input.scope)) ||
+					(input.scopes && input.scopes.some((s) => isUniversalMemoryScope(s)))),
+			);
 			let payload: unknown;
 			switch (input.op) {
-				case "search":
+				case "search": {
+					if (useUniversalScope && universalHost && universalCaller) {
+						const scopes =
+							input.scopes && input.scopes.length > 0
+								? input.scopes
+								: input.scope
+									? [input.scope]
+									: [universalHost.botScope, "global"];
+						const res = await universalHost.service.search(
+							{ scopes, query: input.query ?? "", topK: input.limit },
+							universalCaller,
+						);
+						payload = { op: "search", modeUsed: res.modeUsed, hits: res.hits };
+						break;
+					}
+					const entries = (
+						await memory.search(input.query ?? "", {
+							scope: input.scope,
+							kind: input.kind,
+							limit: input.limit,
+						})
+					).map((entry) => ({
+						id: entry.id,
+						scope: entry.scope,
+						kind: entry.kind,
+						...(entry.key ? { key: entry.key } : {}),
+						summary: entry.summary,
+						text: entry.text.slice(0, 200),
+						confidence: entry.confidence,
+						...(entry.resident ? { resident: true } : {}),
+						hits: entry.hits,
+						createdAt: entry.createdAt,
+					}));
+					let universalHits: unknown[] | undefined;
+					if (universalHost && universalCaller && !input.scope && (input.query ?? "").trim()) {
+						try {
+							const res = await universalHost.service.search(
+								{ scopes: [universalHost.botScope, "global"], query: input.query ?? "", topK: input.limit ?? 6 },
+								universalCaller,
+							);
+							if (res.hits.length > 0) universalHits = res.hits;
+						} catch {}
+					}
 					payload = {
 						op: "search",
-						entries: (
-							await memory.search(input.query ?? "", {
-								scope: input.scope,
-								kind: input.kind,
-								limit: input.limit,
-							})
-						).map((entry) => ({
-							id: entry.id,
-							scope: entry.scope,
-							kind: entry.kind,
-							...(entry.key ? { key: entry.key } : {}),
-							summary: entry.summary,
-							text: entry.text.slice(0, 200),
-							confidence: entry.confidence,
-							...(entry.resident ? { resident: true } : {}),
-							hits: entry.hits,
-							createdAt: entry.createdAt,
-						})),
+						entries,
+						...(universalHits ? { universalHits } : {}),
 					};
 					break;
+				}
 				case "read":
+					if (useUniversalScope && universalHost && universalCaller) {
+						const docPath = String(input.path ?? "").trim() || "MEMORY.md";
+						const res = await universalHost.service.read(
+							{
+								scope: input.scope ?? universalHost.botScope,
+								path: docPath,
+								startLine: input.startLine,
+								endLine: input.endLine,
+							},
+							universalCaller,
+						);
+						payload = { op: "read", ...res };
+						break;
+					}
 					payload = {
 						op: "read",
 						...(await memory.read(input.scope ?? "", { offset: input.offset, limit: input.limit })),
 					};
 					break;
 				case "list":
+					if (useUniversalScope && universalHost && universalCaller) {
+						const scope = input.scope ?? universalHost.botScope;
+						const docs = await universalHost.service.list(scope, universalCaller);
+						payload = { op: "list", scope, docs };
+						break;
+					}
 					payload = { op: "list", scopes: await memory.list() };
 					break;
 				case "write": {
+					if (useUniversalScope && universalHost && universalCaller) {
+						const permit = host.quota?.consume();
+						if (permit && !permit.ok) throw new Error(permit.reason);
+						try {
+							const docPath = String(input.path ?? "").trim() || "MEMORY.md";
+							const content = typeof input.content === "string" ? input.content : String(input.text ?? "");
+							const res = await universalHost.service.write(
+								{
+									scope: input.scope ?? universalHost.botScope,
+									path: docPath,
+									content,
+									mode: (input.mode as MemoryWriteMode | undefined) ?? "append",
+									section: input.section,
+								},
+								universalCaller,
+							);
+							payload = { op: "write", ...res };
+							host.onChanged?.();
+						} catch (error) {
+							if (permit?.ok) host.quota?.release();
+							throw error;
+						}
+						break;
+					}
 					// 配额在服务端执行：模型只能拿到可操作的拒绝原因，无法绕过。
 					const permit = host.quota?.consume();
 					if (permit && !permit.ok) throw new Error(permit.reason);
@@ -141,6 +271,18 @@ export function makeBotMemoryTool(host: BotMemoryToolHost) {
 						op: "write",
 						entry: { id: written.id, scope: written.scope, summary: written.summary, confidence: written.confidence },
 					};
+					host.onChanged?.();
+					break;
+				}
+				case "delete": {
+					if (!universalHost || !universalCaller) {
+						throw new Error("op=delete requires universal memory backing");
+					}
+					const docPath = String(input.path ?? "").trim();
+					if (!docPath) throw new Error("op=delete requires path");
+					const scope = input.scope ?? universalHost.botScope;
+					await universalHost.service.delete({ scope, path: docPath }, universalCaller);
+					payload = { op: "delete", ok: true, scope, path: docPath };
 					host.onChanged?.();
 					break;
 				}

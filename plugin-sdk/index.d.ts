@@ -398,6 +398,77 @@ export interface PluginDeliveryApi {
 	dead(): PluginDeliveryItem[];
 }
 
+export interface PluginHostMemory {
+	list(
+		scope?: string,
+		prefix?: string,
+	): Promise<
+		Array<{
+			scope: string;
+			path: string;
+			name: string;
+			title?: string;
+			tags: string[];
+			mtimeMs: number;
+			sizeBytes: number;
+			vectorSynced: boolean;
+		}>
+	>;
+	read(input: { scope?: string; path: string; startLine?: number; endLine?: number }): Promise<{
+		scope: string;
+		path: string;
+		content: string;
+		totalLines: number;
+		startLine: number;
+		endLine: number;
+		frontmatter: Record<string, unknown>;
+		mtimeMs: number;
+	}>;
+	write(input: {
+		scope?: string;
+		path: string;
+		content: string;
+		mode?: "overwrite" | "append" | "section";
+		section?: string;
+	}): Promise<{
+		ok: true;
+		scope: string;
+		path: string;
+		bytes: number;
+		totalLines: number;
+		vectorStatus: "synced" | "fts_only";
+		chunksIndexed: number;
+		chunksReused: number;
+		chunksEmbedded: number;
+	}>;
+	delete(input: { scope?: string; path: string }): Promise<{ ok: true }>;
+	search(input: {
+		scopes?: string | readonly string[];
+		query: string;
+		topK?: number;
+		mode?: "hybrid" | "vector" | "fts";
+		minScore?: number;
+	}): Promise<{
+		query: string;
+		modeUsed: "hybrid" | "vector" | "fts";
+		totalChunks: number;
+		hits: Array<{
+			scope: string;
+			path: string;
+			heading: string;
+			startLine: number;
+			endLine: number;
+			snippet: string;
+			score: number;
+			vectorScore?: number;
+			ftsScore?: number;
+		}>;
+	}>;
+	reindex(scope?: string): Promise<{ synced: number; skipped: number }>;
+	createTool(options?: { defaultScope?: string }): PluginAgentTool;
+	createTools(options?: { defaultScope?: string }): PluginAgentTool[];
+}
+
 export interface PluginHost {
 	workItems: PluginWorkItems;
 	/**
@@ -412,6 +483,24 @@ export interface PluginHost {
 	delivery: PluginDeliveryApi;
 	broadcast(payload: unknown): void;
 	notify(level: "info" | "warning" | "error", text: string, textEn?: string): void;
+	/** Push a persistent notification to the global notification center (with optional click-to-navigate target). */
+	notifications?: {
+		push(input: {
+			title: string;
+			body?: string;
+			level?: "info" | "success" | "warning" | "error";
+			sourceKind?: "scheduler" | "bot" | "agent" | "plugin" | "channel" | "system";
+			sourceId?: string;
+			sourceName?: string;
+			target?:
+				| { kind: "conversation"; conversationId?: string; sessionFile?: string; taskId?: string; cwd?: string }
+				| { kind: "bot"; botId: string }
+				| { kind: "view"; view: "scheduler" | "devices" | "canvas" | "files" | "chat" }
+				| { kind: "memory"; scope?: string; path?: string }
+				| { kind: "settings"; tab?: string }
+				| { kind: "url"; url: string };
+		}): unknown;
+	};
 	onMessage(handler: (payload: unknown, from?: string) => void): () => void;
 	onClientMessage(handler: (msg: unknown, reply: (payload: unknown) => void) => void | Promise<void>): () => void;
 	sendTo(clientId: string, payload: unknown): void;
@@ -496,6 +585,7 @@ export interface PluginHost {
 	};
 	tts: TtsClient & { registerEngine(engine: TtsEngine): () => void };
 	stt: SttClient & { registerEngine(engine: SttEngine): () => void };
+	memory: PluginHostMemory;
 	ensureDeps(specs: string[], opts?: { onProgress?: (msg: string) => void }): Promise<boolean>;
 	fs: PluginHostFs;
 	schedule(spec: string | number, fn: () => void, opts?: PluginHostScheduleOptions): () => void;

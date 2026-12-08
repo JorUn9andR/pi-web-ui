@@ -37,7 +37,16 @@ function writeRecord(loader: object | undefined, record: { system?: unknown; sou
 
 export function readPromptBase(loader: object | undefined): PromptBaseRecord {
 	if (!loader) return EMPTY;
-	return store.get(loader) ?? EMPTY;
+	const recorded = store.get(loader);
+	if (recorded) return recorded;
+	// SDK loader 是文件提示词的事实源：未挂载 observer 时直接从 loader 读取 SYSTEM.md / APPEND_SYSTEM.md。
+	const source = loader as {
+		getSystemPrompt?: () => string | undefined;
+		getAppendSystemPrompt?: () => string[];
+	};
+	const system = source.getSystemPrompt?.() ?? "";
+	const append = source.getAppendSystemPrompt?.() ?? [];
+	return { system, soul: system, append: append.slice() };
 }
 
 export function recordPromptBaseLoader(loader: object | undefined, record: PromptBaseRecord): void {

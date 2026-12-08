@@ -9,8 +9,7 @@ import type {
 	TurnStartOptions,
 } from "../../contracts/session.js";
 import type { Conversation } from "../../kernel/conversation/index.js";
-import { SessionRetiredError } from "../../session-turns.js";
-import { feedSteer, feedTurn } from "./feed.js";
+import { feedSteer, feedTurn, isSessionRetiredError } from "./feed.js";
 
 export type TurnDeliveryState = "delivered" | "queued" | "started" | "missed";
 
@@ -49,11 +48,42 @@ type SettledOutcome = "done" | "failed";
 export class TurnRunner {
 	private readonly streaming = new Set<string>();
 	private readonly idleWaiters = new Map<string, Array<() => void>>();
+	private readonly activeTools = new Map<string, Set<string>>();
 
 	constructor(private readonly deps: TurnRunnerDeps) {}
 
 	isStreaming(conversationId: string): boolean {
 		return this.streaming.has(conversationId);
+	}
+
+	/** 追踪当前正在执行中的工具调用，供插队时区分“纯流式吐字”与“工具执行中”。 */
+	trackToolEvent(conversationId: string, event: unknown): void {
+		if (!event || typeof event !== "object") return;
+		const ev = event as { type?: unknown; toolCallId?: unknown };
+		if (ev.type === "tool_execution_start" && typeof ev.toolCallId === "string" && ev.toolCallId) {
+			let set = this.activeTools.get(conversationId);
+			if (!set) {
+				set = new Set<string>();
+				this.activeTools.set(conversationId, set);
+			}
+			set.add(ev.toolCallId);
+			return;
+		}
+		if (ev.type === "tool_execution_end" && typeof ev.toolCallId === "string" && ev.toolCallId) {
+			const set = this.activeTools.get(conversationId);
+			if (set) {
+				set.delete(ev.toolCallId);
+				if (set.size === 0) this.activeTools.delete(conversationId);
+			}
+			return;
+		}
+		if (ev.type === "agent_end") {
+			this.activeTools.delete(conversationId);
+		}
+	}
+
+	hasActiveTool(conversationId: string): boolean {
+		return (this.activeTools.get(conversationId)?.size ?? 0) > 0;
 	}
 
 	/**
@@ -122,7 +152,7 @@ export class TurnRunner {
 		if (conv.phase !== "running") {
 			throw new TurnRejectedError(conv.id, `steer needs a running turn, phase is ${conv.phase}`);
 		}
-		await feedSteer(session, input, opts);
+		await (opts ? feedSteer(session, input, opts) : feedSteer(session, input));
 	}
 
 	/**
@@ -157,7 +187,7 @@ export class TurnRunner {
 				},
 			});
 		} catch (error) {
-			if (error instanceof SessionRetiredError) return { state: "missed" };
+			if (isSessionRetiredError(error)) return { state: "missed" };
 			throw error;
 		}
 		return { state: conv.compaction || disposition === "queued" ? "queued" : "delivered" };
@@ -183,6 +213,7 @@ export class TurnRunner {
 
 	private settle(conv: Conversation, outcome: SettledOutcome): void {
 		const at = this.deps.clock.now();
+		this.activeTools.delete(conv.id);
 		// 相位可能已被退役路径带走（running → retiring）：跳过 endTurn，别让它掩盖原始错误。
 		if (conv.phase === "running") conv.endTurn(at);
 		this.setStreaming(conv.id, false, at);

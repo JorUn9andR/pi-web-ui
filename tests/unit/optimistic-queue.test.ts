@@ -466,4 +466,43 @@ describe("前端排队与插队消息乐观更新与快照对账 (optimistic-que
 		expect(after.state.messages.map((m) => m.id)).toEqual(["u-1"]);
 		expect(after.tracker.echoes).toHaveLength(0);
 	});
+
+	it("携带 clientId 时按 clientId 精确对账，不依赖文本计数猜测", () => {
+		const tracker0 = createOptimisticQueueTracker();
+		const state0 = makeBaseState({
+			queue: {
+				steering: ["sad"],
+				followUp: [],
+				entries: { steering: [{ id: "q-0", text: "sad" }], followUp: [] },
+			},
+		});
+
+		const added = recordOptimisticQueueAdd(tracker0, state0, {
+			text: "sad",
+			clientId: "cli-2",
+			queue: false,
+			now: 2000,
+		});
+		expect(added.state?.queue.entries?.steering).toHaveLength(2);
+		expect(added.tracker.adds[0]?.clientId).toBe("cli-2");
+
+		// 服务端确认快照带回 clientId: "cli-2"，前端立即精确消解乐观项，只保留服务端两条
+		const confirmedSnap = makeBaseState({
+			rev: 2,
+			queue: {
+				steering: ["sad", "sad"],
+				followUp: [],
+				entries: {
+					steering: [
+						{ id: "q-0", text: "sad" },
+						{ id: "q-1", clientId: "cli-2", text: "sad" },
+					],
+					followUp: [],
+				},
+			},
+		});
+		const reconciled = reconcileOptimisticQueue(added.tracker, confirmedSnap, 2100);
+		expect(reconciled.state.queue.entries?.steering.map((e) => e.id)).toEqual(["q-0", "q-1"]);
+		expect(reconciled.tracker.adds).toHaveLength(0);
+	});
 });

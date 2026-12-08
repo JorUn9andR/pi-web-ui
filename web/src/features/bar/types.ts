@@ -30,6 +30,7 @@ export interface BarItemProps {
 	onOpenSettings?: (initialSection?: string) => void;
 	onOpenGlobalSearch?: () => void;
 	onOpenBgTasks?: () => void;
+	onOpenMemory?: () => void;
 	onOpenProjectPicker?: () => void;
 	onOpenPluginMenu?: (el: HTMLElement) => void;
 	isPluginMenuOpen?: boolean;

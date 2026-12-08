@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FiCheck, FiFileText, FiPlus, FiRefreshCw, FiTrash2 } from "react-icons/fi";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { FiCheck, FiEye, FiFileText, FiFolder, FiPlus, FiRefreshCw, FiTrash2 } from "react-icons/fi";
 import { requestJson } from "../api-client";
 import { useT } from "../i18n";
-import { HintTip } from "./HintTip";
 
 type GlobalPromptAgent = "pi" | "claude" | "codex" | "cursor" | "windsurf" | "gemini" | "opencode" | "qwen" | "custom";
 type GlobalPromptKind = "system" | "append" | "context" | "rules";
@@ -61,6 +60,8 @@ export function GlobalPromptFiles({ onApplied }: { onApplied: () => void }) {
 	const [drafts, setDrafts] = useState<Record<string, string>>({});
 	const dirtyIdsRef = useRef(new Set<string>());
 	const [openId, setOpenId] = useState<string | null>(null);
+	const [editingId, setEditingId] = useState<string | null>(null);
+	const [showAddCustom, setShowAddCustom] = useState(false);
 	const [loading, setLoading] = useState(true);
 	const [savingId, setSavingId] = useState<string | null>(null);
 	const [savedId, setSavedId] = useState<string | null>(null);
@@ -92,8 +93,6 @@ export function GlobalPromptFiles({ onApplied }: { onApplied: () => void }) {
 	useEffect(() => {
 		void load();
 	}, [load]);
-
-	const existingCount = useMemo(() => catalog?.files.filter((file) => file.exists).length ?? 0, [catalog]);
 
 	const save = async (file: GlobalPromptFile) => {
 		if (savingId || file.truncated || file.error) return;
@@ -171,160 +170,207 @@ export function GlobalPromptFiles({ onApplied }: { onApplied: () => void }) {
 	};
 
 	return (
-		<details className="set-field global-prompts set-fold">
-			<summary className="prompt-templates-head global-prompts-head">
-				<span className="set-field-label">{t("globalPromptFilesTitle")}</span>
-				<HintTip text={t("globalPromptFilesDesc")} />
-				<span className="set-count">{existingCount}</span>
-				<span className="set-fold-chev" aria-hidden="true">
-					▾
-				</span>
-			</summary>
-			<div className="global-prompts-body">
-				<div className="global-prompts-toolbar">
-					<p className="set-hint">{t("globalPromptFilesHint")}</p>
-					<button type="button" className="set-btn-mini" onClick={() => void load()} disabled={loading}>
-						<FiRefreshCw className={loading ? "spin" : ""} /> {t("globalPromptRefresh")}
+		<div className="prompt-d-files">
+			<div className="prompt-d-files-bar">
+				<span className="prompt-d-desc">{t("globalPromptFilesHint")}</span>
+				<span className="prompt-d-files-actions">
+					<button
+						type="button"
+						className={`prompt-d-ico${showAddCustom ? " active" : ""}`}
+						title={t("globalPromptCustomAdd")}
+						onClick={() => setShowAddCustom((v) => !v)}
+					>
+						<FiPlus />
 					</button>
-				</div>
-				{error && <p className="global-prompts-error">{error}</p>}
-				{catalog?.customStorageBlocked && (
-					<p className="global-prompts-error">{t("globalPromptCustomStorageBlocked")}</p>
-				)}
-				{loading && !catalog ? (
-					<p className="set-empty">{t("globalPromptLoading")}</p>
-				) : catalog && catalog.files.length === 0 ? (
-					<p className="set-empty">{t("globalPromptEmpty")}</p>
-				) : null}
-				{catalog && catalog.directories.length > 0 && (
-					<div className="global-prompt-dirs">
-						{catalog.directories.map((directory) => (
-							<div className="global-prompt-dir" key={directory.id}>
-								<span>
-									{t(AGENT_LABEL_KEYS[directory.agent])} · {t("globalPromptRulesDir")}
+					<button
+						type="button"
+						className="prompt-d-ico"
+						title={t("globalPromptRefresh")}
+						onClick={() => void load()}
+						disabled={loading}
+					>
+						<FiRefreshCw className={loading ? "spin" : ""} />
+					</button>
+				</span>
+			</div>
+
+			{error && <p className="global-prompts-error">{error}</p>}
+			{catalog?.customStorageBlocked && <p className="global-prompts-error">{t("globalPromptCustomStorageBlocked")}</p>}
+
+			{showAddCustom && (
+				<form
+					className="prompt-d-global-fold"
+					onSubmit={(event) => {
+						event.preventDefault();
+						void addCustom();
+					}}
+				>
+					<div className="prompt-d-global-head">
+						<span>{t("globalPromptCustomAdd")}</span>
+						<span className="prompt-d-desc">{t("globalPromptCustomAddHint")}</span>
+					</div>
+					<div className="prompt-d-tpl-save">
+						<input
+							className="prompt-d-tpl-input"
+							value={customPath}
+							placeholder={t("globalPromptCustomPath")}
+							onChange={(event) => setCustomPath(event.target.value)}
+						/>
+						<input
+							className="prompt-d-tpl-input"
+							value={customLabel}
+							placeholder={t("globalPromptCustomLabel")}
+							onChange={(event) => setCustomLabel(event.target.value)}
+						/>
+						<button
+							type="submit"
+							className="prompt-d-ico"
+							title={t("globalPromptAdd")}
+							disabled={!customPath.trim() || addingCustom}
+						>
+							<FiPlus />
+						</button>
+					</div>
+				</form>
+			)}
+
+			{loading && !catalog ? (
+				<p className="set-empty">{t("globalPromptLoading")}</p>
+			) : catalog && catalog.files.length === 0 ? (
+				<p className="set-empty">{t("globalPromptEmpty")}</p>
+			) : (
+				<div className="prompt-d-list">
+					{catalog?.directories.map((directory) => (
+						<div className="prompt-d-item off" key={directory.id}>
+							<div className="prompt-d-row" style={{ cursor: "default" }}>
+								<span className="prompt-d-state">
+									<FiFolder />
 								</span>
-								<code title={directory.path}>{directory.path}</code>
-								<span className="set-muted">
+								<span className="prompt-d-main">
+									<span className="prompt-d-name">
+										{t(AGENT_LABEL_KEYS[directory.agent])} · {t("globalPromptRulesDir")}
+									</span>
+									<span className="prompt-d-desc" title={directory.path}>
+										{directory.path}
+									</span>
+								</span>
+								<span className="prompt-d-tok">
 									{directory.error
 										? t("globalPromptDirUnavailable")
 										: t("globalPromptRuleCount", { n: directory.fileCount })}
 								</span>
 							</div>
-						))}
-					</div>
-				)}
-				<div className="global-prompt-list">
+						</div>
+					))}
+
 					{catalog?.files.map((file) => {
 						const open = openId === file.id;
 						const editable = !file.truncated && !file.error;
+						const isEditing = editingId === file.id && editable;
+						const val = drafts[file.id] ?? file.content;
+
 						return (
-							<div className={`global-prompt-file${open ? " open" : ""}`} key={file.id}>
-								<button
-									type="button"
-									className="global-prompt-file-head"
-									aria-expanded={open}
-									onClick={() => setOpenId(open ? null : file.id)}
+							<div className={`prompt-d-item${file.exists ? "" : " off"}${open ? " expanded" : ""}`} key={file.id}>
+								<div
+									className="prompt-d-row"
+									onClick={() => {
+										setOpenId(open ? null : file.id);
+										setEditingId(null);
+									}}
 								>
-									<FiFileText className="global-prompt-file-icon" />
-									<span className="global-prompt-file-title">
-										<span>
+									<span className="prompt-d-state">{file.exists ? <FiCheck /> : <FiFileText />}</span>
+									<span className="prompt-d-main">
+										<span className="prompt-d-name">
 											{t(AGENT_LABEL_KEYS[file.agent])} · {t(KIND_LABEL_KEYS[file.kind])}
+											{file.label ? ` · ${file.label}` : ""}
 										</span>
-										{file.label && <em>{file.label}</em>}
+										<span className="prompt-d-desc" title={file.path}>
+											{file.path}
+										</span>
 									</span>
-									<span className="global-prompt-file-path" title={file.path}>
-										{file.path}
-									</span>
-									<span className={`global-prompt-file-status${file.exists ? " exists" : ""}`}>
-										{file.exists ? t("globalPromptExists") : t("globalPromptMissing")}
-									</span>
-									<span className={`global-prompt-file-chev${open ? " open" : ""}`} aria-hidden="true">
-										▾
-									</span>
-								</button>
-								{open && (
-									<div className="global-prompt-file-body">
-										<p className="set-hint">
-											{file.agent === "pi" ? t("globalPromptPiHint") : t("globalPromptOtherAgentHint")}
-										</p>
-										{file.error && <p className="global-prompts-error">{file.error}</p>}
-										{file.truncated && <p className="global-prompts-error">{t("globalPromptTruncated")}</p>}
-										<textarea
-											className="set-prompt-input global-prompt-editor"
-											rows={14}
-											value={drafts[file.id] ?? file.content}
-											disabled={!editable}
-											placeholder={t("globalPromptEditorPlaceholder")}
-											onChange={(event) => {
-												dirtyIdsRef.current.add(file.id);
-												if (savedId === file.id) setSavedId(null);
-												setDrafts((previous) => ({ ...previous, [file.id]: event.target.value }));
-											}}
-											onKeyDown={(event) => {
-												if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
-													event.preventDefault();
-													void save(file);
-												}
-											}}
-										/>
-										<div className="global-prompt-file-foot">
-											<span className="set-muted">
-												{savedId === file.id ? t("globalPromptSaved") : t("globalPromptRevisionHint")}
-											</span>
-											<span className="global-prompt-foot-spacer" />
-											{file.custom && (
-												<button type="button" className="set-btn-mini danger" onClick={() => void removeCustom(file)}>
-													<FiTrash2 /> {t("globalPromptRemove")}
-												</button>
-											)}
+									{savedId === file.id ? (
+										<span className="prompt-d-flag" style={{ color: "var(--green)" }}>
+											{t("globalPromptSaved")}
+										</span>
+									) : !file.exists ? (
+										<span className="prompt-d-tok">{t("globalPromptMissing")}</span>
+									) : null}
+									<span className="prompt-d-row-actions" onClick={(e) => e.stopPropagation()}>
+										{file.custom && (
 											<button
 												type="button"
-												className="set-save-btn"
-												disabled={!editable || savingId !== null}
-												onClick={() => void save(file)}
+												className="prompt-d-ico danger"
+												title={t("globalPromptRemove")}
+												onClick={() => void removeCustom(file)}
 											>
-												{savingId === file.id ? (
-													<FiRefreshCw className="spin" />
-												) : savedId === file.id ? (
-													<FiCheck />
-												) : null}
-												{savingId === file.id ? t("globalPromptSaving") : t("globalPromptSave")}
+												<FiTrash2 />
 											</button>
-										</div>
+										)}
+										<button
+											type="button"
+											className={`prompt-d-ico${open ? " active" : ""}`}
+											aria-expanded={open}
+											title={file.path}
+											onClick={() => {
+												setOpenId(open ? null : file.id);
+												setEditingId(null);
+											}}
+										>
+											<FiEye />
+										</button>
+									</span>
+								</div>
+
+								{open && (
+									<div className="prompt-d-fold">
+										{file.error && <p className="global-prompts-error">{file.error}</p>}
+										{file.truncated && <p className="global-prompts-error">{t("globalPromptTruncated")}</p>}
+										{isEditing ? (
+											<textarea
+												className="prompt-d-textarea"
+												rows={Math.min(16, Math.max(6, val.split("\n").length + 1))}
+												autoFocus
+												value={val}
+												placeholder={t("globalPromptEditorPlaceholder")}
+												onChange={(event) => {
+													dirtyIdsRef.current.add(file.id);
+													if (savedId === file.id) setSavedId(null);
+													setDrafts((previous) => ({ ...previous, [file.id]: event.target.value }));
+												}}
+												onBlur={() => {
+													setEditingId(null);
+													if (dirtyIdsRef.current.has(file.id)) {
+														void save(file);
+													}
+												}}
+												onKeyDown={(event) => {
+													if (
+														(event.metaKey || event.ctrlKey) &&
+														(event.key.toLowerCase() === "s" || event.key === "Enter")
+													) {
+														event.preventDefault();
+														event.currentTarget.blur();
+													}
+												}}
+											/>
+										) : (
+											<pre
+												className={`prompt-d-content${editable ? " editable" : ""}${val.trim() ? "" : " empty"}`}
+												title={editable ? t("globalPromptEditorPlaceholder") : undefined}
+												onClick={() => {
+													if (editable) setEditingId(file.id);
+												}}
+											>
+												{val.trim() ? val : t("globalPromptEditorPlaceholder")}
+											</pre>
+										)}
 									</div>
 								)}
 							</div>
 						);
 					})}
 				</div>
-				<form
-					className="global-prompt-custom"
-					onSubmit={(event) => {
-						event.preventDefault();
-						void addCustom();
-					}}
-				>
-					<div className="set-field-label">{t("globalPromptCustomAdd")}</div>
-					<p className="set-hint">{t("globalPromptCustomAddHint")}</p>
-					<div className="global-prompt-custom-row">
-						<input
-							className="set-input"
-							value={customPath}
-							placeholder={t("globalPromptCustomPath")}
-							onChange={(event) => setCustomPath(event.target.value)}
-						/>
-						<input
-							className="set-input"
-							value={customLabel}
-							placeholder={t("globalPromptCustomLabel")}
-							onChange={(event) => setCustomLabel(event.target.value)}
-						/>
-						<button type="submit" className="set-save-btn" disabled={!customPath.trim() || addingCustom}>
-							<FiPlus /> {addingCustom ? t("globalPromptAdding") : t("globalPromptAdd")}
-						</button>
-					</div>
-				</form>
-			</div>
-		</details>
+			)}
+		</div>
 	);
 }

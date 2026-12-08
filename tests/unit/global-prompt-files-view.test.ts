@@ -73,16 +73,18 @@ describe("global prompt files settings view", () => {
 		expect(document.body.textContent).toContain("/tmp/agent/SYSTEM.md");
 		expect(document.body.textContent).toContain("/tmp/home/.claude/CLAUDE.md");
 
-		const head = document.querySelector<HTMLButtonElement>(".global-prompt-file-head")!;
-		act(() => head.click());
-		const input = document.querySelector<HTMLTextAreaElement>(".global-prompt-editor")!;
+		const row = document.querySelector<HTMLDivElement>(".prompt-d-row")!;
+		act(() => row.click());
+		act(() => document.querySelector<HTMLElement>(".prompt-d-content")!.click());
+		const input = document.querySelector<HTMLTextAreaElement>(".prompt-d-textarea")!;
 		expect(input.value).toBe("global soul");
-		edit(".global-prompt-editor", "updated soul");
+		edit(".prompt-d-textarea", "updated soul");
 		vi.mocked(requestJson).mockResolvedValueOnce({
 			file: { ...catalog.files[0], content: "updated soul", revision: "2:13" },
 		});
-		const save = Array.from(document.querySelectorAll<HTMLButtonElement>(".global-prompt-file-foot button")).at(-1)!;
-		await act(async () => save.click());
+		await act(async () => {
+			document.querySelector<HTMLTextAreaElement>(".prompt-d-textarea")!.blur();
+		});
 
 		expect(requestJson).toHaveBeenLastCalledWith("/api/global-prompts", {
 			method: "PUT",
@@ -93,41 +95,49 @@ describe("global prompt files settings view", () => {
 
 	it("keeps dirty drafts on rescan and clears the saved badge after a new edit", async () => {
 		await mount();
-		act(() => document.querySelector<HTMLButtonElement>(".global-prompt-file-head")!.click());
-		edit(".global-prompt-editor", "dirty draft");
+		act(() => document.querySelector<HTMLDivElement>(".prompt-d-row")!.click());
+		act(() => document.querySelector<HTMLElement>(".prompt-d-content")!.click());
+		edit(".prompt-d-textarea", "dirty draft");
 		vi.mocked(requestJson).mockResolvedValueOnce({
 			...catalog,
 			files: [{ ...catalog.files[0], content: "external change", revision: "9:16" }, catalog.files[1]],
 		});
-		const refresh = Array.from(document.querySelectorAll<HTMLButtonElement>(".global-prompts-toolbar button"))[0]!;
+		const refresh = document.querySelector<HTMLButtonElement>(
+			'.prompt-d-files-actions button[title="globalPromptRefresh"]',
+		)!;
 		await act(async () => refresh.click());
-		expect(document.querySelector<HTMLTextAreaElement>(".global-prompt-editor")!.value).toBe("dirty draft");
+		expect(document.querySelector<HTMLTextAreaElement>(".prompt-d-textarea")!.value).toBe("dirty draft");
 
 		vi.mocked(requestJson).mockResolvedValueOnce({
 			file: { ...catalog.files[0], content: "dirty draft", revision: "10:11" },
 		});
-		const save = Array.from(document.querySelectorAll<HTMLButtonElement>(".global-prompt-file-foot button")).at(-1)!;
-		await act(async () => save.click());
+		await act(async () => {
+			document.querySelector<HTMLTextAreaElement>(".prompt-d-textarea")!.blur();
+		});
 		expect(document.body.textContent).toContain("globalPromptSaved");
-		edit(".global-prompt-editor", "another edit");
+		act(() => document.querySelector<HTMLElement>(".prompt-d-content")!.click());
+		edit(".prompt-d-textarea", "another edit");
 		expect(document.body.textContent).not.toContain("globalPromptSaved");
 	});
 
 	it("allows creating a missing built-in file", async () => {
 		await mount();
-		const heads = document.querySelectorAll<HTMLButtonElement>(".global-prompt-file-head");
-		act(() => heads[1]!.click());
-		const input = document.querySelector<HTMLTextAreaElement>(".global-prompt-editor")!;
+		const rows = document.querySelectorAll<HTMLDivElement>(".prompt-d-row");
+		act(() => rows[1]!.click());
+		act(() => document.querySelector<HTMLElement>(".prompt-d-content")!.click());
+		const input = document.querySelector<HTMLTextAreaElement>(".prompt-d-textarea")!;
 		expect(input.value).toBe("");
 		expect(input.disabled).toBe(false);
+		edit(".prompt-d-textarea", "claude global");
 		vi.mocked(requestJson).mockResolvedValueOnce({
 			file: { ...catalog.files[1], exists: true, content: "claude global", revision: "3:14" },
 		});
-		const save = Array.from(document.querySelectorAll<HTMLButtonElement>(".global-prompt-file-foot button")).at(-1)!;
-		await act(async () => save.click());
+		await act(async () => {
+			document.querySelector<HTMLTextAreaElement>(".prompt-d-textarea")!.blur();
+		});
 		expect(requestJson).toHaveBeenLastCalledWith("/api/global-prompts", {
 			method: "PUT",
-			body: { id: "claude:context", content: "", expectedRevision: "missing" },
+			body: { id: "claude:context", content: "claude global", expectedRevision: "missing" },
 		});
 	});
 });

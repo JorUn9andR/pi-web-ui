@@ -10,6 +10,20 @@ import {
 } from "./plugin-assets.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ttsService, type TtsClient, type TtsEngine } from "./tts-service.js";
+import {
+	createMemoryToolDefinitions,
+	getSharedMemoryService,
+	makeMemoryTool,
+	type MemoryCaller,
+	type MemoryDocMeta,
+	type MemoryReadResult,
+	type MemorySearchMode,
+	type MemorySearchResult,
+	type MemoryService,
+	type MemoryWriteMode,
+	type MemoryWriteResult,
+} from "./memory/index.js";
+import { getSharedNotificationService, type NotificationItem, type NotificationPushInput } from "./notifications.js";
 import { sttService, type SttClient, type SttEngine } from "./stt-service.js";
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { cpSync, existsSync, lstatSync, readFileSync, readdirSync, watch as fsWatch } from "node:fs";
@@ -319,6 +333,10 @@ export function isPluginLogsRequest(p: unknown): p is PluginLogsWireUp {
 export interface PluginHost {
 	broadcast(payload: unknown): void;
 	notify(level: "info" | "warning" | "error", text: string, textEn?: string): void;
+	/** 写入持久化全局通知中心（支持点击跳转来源，离线不丢）。 */
+	notifications?: {
+		push(input: NotificationPushInput): NotificationItem | null;
+	};
 	onMessage(handler: (payload: unknown, from?: string) => void): () => void;
 	onClientMessage(handler: (msg: unknown, reply: (payload: unknown) => void) => void | Promise<void>): () => void;
 	sendTo(clientId: string, payload: unknown): void;
@@ -430,6 +448,28 @@ export interface PluginHost {
 	};
 	tts: TtsClient & { registerEngine(engine: TtsEngine): () => void };
 	stt: SttClient & { registerEngine(engine: SttEngine): () => void };
+	memory: {
+		list(scope?: string, prefix?: string): Promise<MemoryDocMeta[]>;
+		read(input: { scope?: string; path: string; startLine?: number; endLine?: number }): Promise<MemoryReadResult>;
+		write(input: {
+			scope?: string;
+			path: string;
+			content: string;
+			mode?: MemoryWriteMode;
+			section?: string;
+		}): Promise<MemoryWriteResult>;
+		delete(input: { scope?: string; path: string }): Promise<{ ok: true }>;
+		search(input: {
+			scopes?: string | readonly string[];
+			query: string;
+			topK?: number;
+			mode?: MemorySearchMode;
+			minScore?: number;
+		}): Promise<MemorySearchResult>;
+		reindex(scope?: string): Promise<{ synced: number; skipped: number }>;
+		createTool(options?: { defaultScope?: string }): PluginAgentTool;
+		createTools(options?: { defaultScope?: string }): PluginAgentTool[];
+	};
 	ensureDeps(specs: string[], opts?: { onProgress?: (msg: string) => void }): Promise<boolean>;
 	route(
 		method: "GET" | "POST" | "PUT" | "DELETE" | "OPTIONS",
@@ -1497,6 +1537,9 @@ export class PluginManager {
 	private runtimeDiags = new Map<string, string[]>();
 	private pluginLogs = new Map<string, PluginLogEntry[]>();
 	private pluginServices = new Map<string, { pluginId: string; service: unknown }>();
+	private getMemoryService(): MemoryService {
+		return getSharedMemoryService(this.dataDir);
+	}
 	private serviceListeners = new Map<string, Set<(service: unknown | undefined) => void>>();
 
 	constructor(
@@ -3705,6 +3748,15 @@ export class PluginManager {
 		const host: PluginHost = {
 			broadcast: (payload) => this.broadcast(info.id, payload),
 			notify: (level, text, textEn) => this.notifyAll(level, text, textEn),
+			notifications: {
+				push: (input) =>
+					getSharedNotificationService(this.dataDir).push({
+						sourceKind: "plugin",
+						sourceId: info.id,
+						sourceName: info.name || info.id,
+						...input,
+					}),
+			},
 			sendTo: (clientId, payload) => this.sendTo(clientId, info.id, payload),
 			isCurrent: () => isCurrent(),
 			onMessage: (h) => {
@@ -4014,6 +4066,29 @@ export class PluginManager {
 				listModels: (engine, options) => sttService.listModels(engine, options),
 				transcribe: (request) => sttService.transcribe(request),
 			},
+			memory: (() => {
+				const defaultScope = `plugin/${info.id}`;
+				const caller: MemoryCaller = { kind: "plugin", id: info.id };
+				const svc = this.getMemoryService();
+				return {
+					list: (scope, prefix) => svc.list(scope ?? defaultScope, caller, prefix),
+					read: (input) => svc.read({ ...input, scope: input.scope ?? defaultScope }, caller),
+					write: (input) => svc.write({ ...input, scope: input.scope ?? defaultScope }, caller),
+					delete: (input) => svc.delete({ scope: input.scope ?? defaultScope, path: input.path }, caller),
+					search: (input) => svc.search({ ...input, scopes: input.scopes ?? [defaultScope] }, caller),
+					reindex: (scope) => svc.reindexScope(scope ?? defaultScope, caller),
+					createTool: (opts) =>
+						makeMemoryTool(svc, {
+							defaultScope: opts?.defaultScope ?? defaultScope,
+							caller,
+						}) as unknown as PluginAgentTool,
+					createTools: (opts) =>
+						createMemoryToolDefinitions(svc, {
+							defaultScope: opts?.defaultScope ?? defaultScope,
+							caller,
+						}) as unknown as PluginAgentTool[],
+				};
+			})(),
 			provide: (name, service) => host.services.provide(name, service),
 			get: (name) => host.services.get(name),
 			onService: (name, handler) => host.services.on(name, handler),

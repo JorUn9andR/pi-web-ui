@@ -205,6 +205,14 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 		descKey: "canvasToolEnabledDesc",
 		offHintKey: "canvasToolOffHint",
 	},
+	{
+		// 全局持久化记忆（工作区 + 全局 + Bot 统一底座）：普通对话默认关闭，按需在设置中开启；Bot 默认必开（bot-catalog.ts）。
+		name: toolNames.MEMORY_TOOL_NAME,
+		group: "other",
+		defaultOn: false,
+		descKey: "memoryToolEnabledDesc",
+		offHintKey: "memoryToolOffHint",
+	},
 ];
 
 export const GROUP_BOT_TOOL_CATALOG: readonly AgentToolEntry[] = [
@@ -215,13 +223,6 @@ export const GROUP_BOT_TOOL_CATALOG: readonly AgentToolEntry[] = [
 		allowAgentToggle: false,
 		descKey: "toolsDeviceCollabDesc",
 		offHintKey: "toolsDeviceCollabOffHint",
-	},
-	{
-		// 记忆是 Bot 私产：开关由 Bot 的工具白名单决定，不在用户 Web 设置里出现。
-		name: toolNames.BOT_MEMORY_TOOL_NAME,
-		group: "other",
-		defaultOn: false,
-		allowAgentToggle: false,
 	},
 ] as const;
 

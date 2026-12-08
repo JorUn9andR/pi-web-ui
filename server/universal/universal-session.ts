@@ -94,6 +94,7 @@ import type { PageCallRequest, PageCallResult } from "../../packages/keel/src/br
 import type { PhoneCallRequest, PhoneCallResult } from "../../packages/keel/src/contracts/phone.js";
 import { normalizePhoneBridgeTimeoutMs } from "../../packages/keel/src/domains/ui-bridge/timeout.js";
 import { bridgeToolContext, buildKeelHostTools } from "../tool-bridge-host.js";
+import { getSharedMemoryService } from "../memory/index.js";
 import type { AskUserPort } from "../../packages/keel/src/adapters/tools/ask-question.js";
 import {
 	InteractionInbox,
@@ -351,6 +352,7 @@ interface ActiveUniversalTurn {
 	streamingText: string;
 	streamingBlockRaw: string;
 	pendingToolResults: UiMessage[];
+	steeringQueue: QueuedMessageEntry[];
 	followUpQueue: QueuedMessageEntry[];
 	pendingToolCalls: number;
 	runId: string;
@@ -1268,10 +1270,10 @@ export class UniversalSession implements DispatchSession {
 					? this.driver.getSupportedThinkingLevels(this.currentModel)
 					: [...THINKING_LEVELS],
 			queue: {
-				steering: [],
+				steering: activeTurn?.steeringQueue.map((q) => q.text) ?? [],
 				followUp: activeTurn?.followUpQueue.map((q) => q.text) ?? [],
 				entries: {
-					steering: [],
+					steering: toQueuedPromptItems(activeTurn?.steeringQueue ?? []),
 					followUp: toQueuedPromptItems(activeTurn?.followUpQueue ?? []),
 				},
 			},
@@ -1427,12 +1429,22 @@ export class UniversalSession implements DispatchSession {
 		return pending && pending.length > 0 ? [...conv.messages, ...pending] : [...conv.messages];
 	}
 
+	async submitPrompt(req: {
+		text: string;
+		attachments?: PromptAttachment[];
+		queue?: boolean;
+		clientId?: string;
+	}): Promise<void> {
+		await this.prompt(req.text, req.attachments, req.queue, this.activeConv, "", req.clientId);
+	}
+
 	async prompt(
 		text: string,
 		attachments?: PromptAttachment[],
 		_queue?: boolean,
 		targetConv = this.activeConv,
 		rebuiltContext = "",
+		clientId?: string,
 	): Promise<void> {
 		const targetCwd = targetConv.cwd ?? this.cwd;
 		if (targetConv.subagentReadOnly) {
@@ -1448,13 +1460,29 @@ export class UniversalSession implements DispatchSession {
 		const activeTurn = this.activeTurns.get(targetConv.id);
 		if (activeTurn) {
 			if (_queue === true) {
-				const entry = createQueuedEntry(text, { attachments });
+				const entry = createQueuedEntry(text, { clientId, attachments });
 				activeTurn.followUpQueue.push(entry);
 				this.flushSnapshot();
 				this.emitNotice(
 					"info",
 					"已加入排队，将在当前回复生成完成后自动发送",
 					"Queued — will send after current response settles",
+				);
+				return;
+			}
+			// 智能混合打断：工具执行期或已有排队积压时走 steer（不掐断工具）；纯流式吐字期直接 abort 立即重发。
+			if (
+				activeTurn.pendingToolCalls > 0 ||
+				activeTurn.steeringQueue.length > 0 ||
+				activeTurn.followUpQueue.length > 0
+			) {
+				const entry = createQueuedEntry(text, { clientId, attachments });
+				activeTurn.steeringQueue.push(entry);
+				this.flushSnapshot();
+				this.emitNotice(
+					"info",
+					"工具执行中：已插队，将在当前工具结束后立即处理",
+					"Tool running: steered — will run right after current tool finishes",
 				);
 				return;
 			}
@@ -1558,6 +1586,7 @@ export class UniversalSession implements DispatchSession {
 			streamingText: "",
 			streamingBlockRaw: "",
 			pendingToolResults: [],
+			steeringQueue: [],
 			followUpQueue: [],
 			pendingToolCalls: 0,
 			runId,
@@ -2008,10 +2037,15 @@ export class UniversalSession implements DispatchSession {
 		this.flushSnapshot();
 		void this.refreshSessions();
 
-		if (!this.disposed && turn.followUpQueue.length > 0) {
-			const next = turn.followUpQueue.shift()!;
+		const next =
+			turn.steeringQueue.length > 0
+				? turn.steeringQueue.shift()!
+				: turn.followUpQueue.length > 0
+					? turn.followUpQueue.shift()!
+					: undefined;
+		if (!this.disposed && next) {
 			this.flushSnapshot();
-			void this.prompt(next.text, next.payloadAttachments ?? next.attachments, undefined, conv);
+			void this.prompt(next.text, next.payloadAttachments ?? next.attachments, undefined, conv, "", next.clientId);
 		}
 	}
 
@@ -2170,6 +2204,7 @@ export class UniversalSession implements DispatchSession {
 		turn.abortController.abort();
 		this.askWaiter.cancelConversation(conversationId, "Generation stopped");
 		const aborting = Promise.resolve().then(async () => {
+			turn.steeringQueue.length = 0;
 			turn.followUpQueue.length = 0;
 			this.finalizeTurn(turn);
 			await turn.driver.abort();
@@ -2228,14 +2263,13 @@ export class UniversalSession implements DispatchSession {
 	}
 
 	removeQueued(kind: "steer" | "followUp", text: string, index?: number, id?: string): void {
-		if (kind === "followUp") {
-			const queue = this.activeTurns.get(this.activeConvId)?.followUpQueue;
-			if (!queue) return;
-			const next = removeQueuedEntry(queue, { id, text, index });
-			if (next.length !== queue.length) {
-				queue.splice(0, queue.length, ...next);
-				this.flushSnapshot();
-			}
+		const turn = this.activeTurns.get(this.activeConvId);
+		const queue = kind === "steer" ? turn?.steeringQueue : turn?.followUpQueue;
+		if (!queue) return;
+		const next = removeQueuedEntry(queue, { id, text, index });
+		if (next.length !== queue.length) {
+			queue.splice(0, queue.length, ...next);
+			this.flushSnapshot();
 		}
 	}
 
@@ -2711,7 +2745,10 @@ export class UniversalSession implements DispatchSession {
 		const context = buildRebuiltContext(conv.messages);
 		conv.updatedAt = Date.now();
 		const activeTurn = this.activeTurns.get(conv.id);
-		if (activeTurn) activeTurn.followUpQueue.length = 0;
+		if (activeTurn) {
+			activeTurn.steeringQueue.length = 0;
+			activeTurn.followUpQueue.length = 0;
+		}
 		if (!conv.isEphemeral) {
 			await this.store.saveConversation(conv.cwd ?? this.cwd, conv);
 		}
@@ -3414,6 +3451,8 @@ export class UniversalSession implements DispatchSession {
 			...(this.agentDir ? { obsRecall: { sessionsDir: join(this.agentDir, "sessions") } } : {}),
 			// 画布：runtime/broadcaster 是服务端单源，工具只认 dataDir 与 cwd。
 			canvas: { dataDir: this.dataDir },
+			// 全局记忆：共享进程单例，外部引擎经 Tool Bridge/MCP 复用同一份工作区+全局记忆。
+			...(this.dataDir ? { memory: { service: getSharedMemoryService(this.dataDir) } } : {}),
 			skills: () => this.bridgeSkills(cwd),
 			// 工作树 / 沙盒：引擎无关，切工作区由本会话的 `setCwd` 落地。
 			worktree: {

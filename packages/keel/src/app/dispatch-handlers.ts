@@ -470,6 +470,8 @@ export function createDispatchHandlers(runtime: DispatchRuntime): DispatchAssemb
 		},
 		prompt: (text: string, attachments?: PromptAttachment[], queue?: boolean) =>
 			promptEntry.submit(text, attachments, queue),
+		submitPrompt: (req: { text: string; attachments?: PromptAttachment[]; queue?: boolean; clientId?: string }) =>
+			promptEntry.submit(req.text, req.attachments, req.queue, req.clientId),
 		resolveToolApproval: (id, decision, editedParams, reason, scope) =>
 			runtime.options.resolveToolApproval?.(id, decision, editedParams, reason, scope) ?? false,
 		resolveQuestion: (id, answers, cancelled, cancelReason) =>

@@ -1,5 +1,5 @@
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import { promptSession, steerSession } from "../../session-turns.js";
+import { promptSession, SessionRetiredError } from "../../session-turns.js";
 import type {
 	TurnCapableSession,
 	TurnImageContent,
@@ -31,6 +31,7 @@ export function feedTurn(
 	options: FeedTurnOptions = {},
 ): Promise<void> {
 	return promptSession(session as unknown as AgentSession, textOf(input), {
+		expandPromptTemplates: true,
 		...(options.deliverAs ? { deliverAs: options.deliverAs } : {}),
 		...(imagesOf(input)?.length ? { images: imagesOf(input) } : {}),
 		...(options.onDisposition ? { onDisposition: options.onDisposition } : {}),
@@ -48,4 +49,9 @@ export function feedSteer(
 		...(images?.length ? { images } : {}),
 		...(options.onDisposition ? { onDisposition: options.onDisposition } : {}),
 	});
+}
+
+/** 唯一喂轮出口之外的边界只通过此守卫识别会话退役错误，不直接引用 `session-turns.js`。 */
+export function isSessionRetiredError(error: unknown): boolean {
+	return error instanceof SessionRetiredError || (error instanceof Error && error.name === "SessionRetiredError");
 }

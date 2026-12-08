@@ -9,6 +9,18 @@ describe("prompt-base-store — base 归属 loader", () => {
 		expect(readPromptBase(loader)).toEqual(EMPTY_RECORD);
 	});
 
+	it("未登记 observer 时回退到 SDK loader 的 SYSTEM.md / APPEND_SYSTEM.md", () => {
+		const loader = {
+			getSystemPrompt: () => "file system prompt",
+			getAppendSystemPrompt: () => ["file append prompt"],
+		};
+		expect(readPromptBase(loader)).toEqual({
+			system: "file system prompt",
+			soul: "file system prompt",
+			append: ["file append prompt"],
+		});
+	});
+
 	it("两个 loader 互不可见：A 有 SYSTEM.md 不影响 B", () => {
 		const loaderA = {};
 		const loaderB = {};

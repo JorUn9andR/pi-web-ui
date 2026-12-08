@@ -20,8 +20,15 @@ function createQueueDispositionRecorder(
 	turn: TurnInput,
 	changed: () => void,
 ): QueueDispositionRecorder {
+	const entryOpts = {
+		...(turn.clientId ? { clientId: turn.clientId } : {}),
+		...(turn.queuedImages?.length ? { images: turn.queuedImages } : {}),
+		...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
+	};
+	const pendingToken = conv.queues.registerPending(kind, turn.text, entryOpts);
 	let queued: { id: string } | undefined;
 	const clearPending = (): void => {
+		conv.queues.discardPending(pendingToken);
 		if (!queued) return;
 		conv.queues.remove(kind, { id: queued.id });
 		queued = undefined;
@@ -29,10 +36,7 @@ function createQueueDispositionRecorder(
 	return {
 		onDisposition(disposition) {
 			if (disposition === "queued") {
-				queued = conv.queues.enqueue(kind, turn.text, {
-					...(turn.queuedImages?.length ? { images: turn.queuedImages } : {}),
-					...(turn.attachments?.length ? { attachments: turn.attachments } : {}),
-				});
+				queued = conv.queues.confirmQueued(kind, turn.text, entryOpts, pendingToken);
 			} else {
 				clearPending();
 			}
@@ -57,9 +61,10 @@ export interface TurnSubmissionOptions {
 	onTurnError?(conversationId: string, error: unknown): void;
 }
 
-/** 用户输入的提交面：当前轮、SDK 实际入队回执与撤回后的队列重建都收在这里。 */
+/** 用户输入的提交面：当前轮、SDK 实际入队回执、智能混合打断与撤回后的队列重建都收在这里。 */
 export class TurnSubmission {
 	private readonly parking = new PromptParking();
+	private readonly interrupting = new Set<string>();
 
 	constructor(private readonly options: TurnSubmissionOptions) {}
 
@@ -75,17 +80,34 @@ export class TurnSubmission {
 		applyPromptAutoTitle(conv, turn.visibleText ?? turn.text);
 		this.options.pushConversations();
 		const kind: QueueKind = queue ? "followUp" : "steer";
-		const recorder = createQueueDispositionRecorder(conv, kind, turn, () => this.request());
+		let recorder: QueueDispositionRecorder | undefined;
 		try {
 			const sessions = this.options.sessions;
 			if (!sessions) throw new Error("core: session registry is not wired");
 			const opened = await sessions.ensure(conv);
+			const shouldHybridAbort =
+				!queue &&
+				conv.phase === "running" &&
+				conv.queues.total() === 0 &&
+				!this.options.turns.hasActiveTool(conv.id) &&
+				!this.interrupting.has(conv.id) &&
+				typeof opened.session.abort === "function";
+			if (shouldHybridAbort) {
+				this.interrupting.add(conv.id);
+				try {
+					await opened.session.abort!();
+					await this.options.turns.whenIdle(conv.id);
+				} finally {
+					this.interrupting.delete(conv.id);
+				}
+			}
+			recorder = createQueueDispositionRecorder(conv, kind, turn, () => this.request());
 			await this.options.turns.start(conv, opened.session, turn, {
 				deliverAs: kind,
 				onDisposition: recorder.onDisposition,
 			});
 		} catch (error) {
-			recorder.clearPending();
+			recorder?.clearPending();
 			if (isCompactionRejection(error)) this.parking.park(conv.id, turn, this.options.transport);
 			else if (this.options.onTurnError) this.options.onTurnError(conv.id, error);
 			else console.error("[core] turn failed:", error);

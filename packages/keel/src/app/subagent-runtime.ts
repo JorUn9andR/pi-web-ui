@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { SubagentSnapshot, SubagentSteerReceipt } from "../subagents.js";
 import type { TurnPromptDisposition } from "../contracts/session.js";
-import { SessionRetiredError } from "../session-turns.js";
+import { isSessionRetiredError } from "../domains/turns/feed.js";
 import { SubagentRegistry, type SubagentRecord } from "../domains/subagents/registry.js";
 import {
 	createSubagentToolHost,
@@ -367,7 +367,7 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 					},
 				});
 			} catch (error) {
-				if (error instanceof SessionRetiredError) return { state: "missed" };
+				if (isSessionRetiredError(error)) return { state: "missed" };
 				throw error;
 			}
 			return { state: conv.compaction || disposition === "queued" ? "queued" : "delivered" };

@@ -68,7 +68,7 @@ export interface PromptEntryDeps {
 
 export interface PromptEntry {
 	/** `prompt` handler：先斜杠命令、再附件、最后喂轮。 */
-	submit(text: string, attachments?: PromptAttachment[], queue?: boolean): Promise<void>;
+	submit(text: string, attachments?: PromptAttachment[], queue?: boolean, clientId?: string): Promise<void>;
 	/**
 	 * `new_chat`：空白对话复用，否则真建一条；两边都出帧。返回收尾后的活动对话。
 	 * `allowReuse: false` = 临时对话（老实现 `ephemeral` 分支**不**复用空白对话：它要的是一条新记录）。
@@ -162,7 +162,12 @@ export function createPromptEntry(deps: PromptEntryDeps): PromptEntry {
 	};
 
 	// 两个入口互引（`/new <提示>` 的首条提示要再走一遍斜杠解析）：用函数声明把顺序交给提升。
-	async function submit(text: string, attachments?: PromptAttachment[], queue?: boolean): Promise<void> {
+	async function submit(
+		text: string,
+		attachments?: PromptAttachment[],
+		queue?: boolean,
+		clientId?: string,
+	): Promise<void> {
 		if (deps.currentCwd && !deps.currentCwd()) {
 			notice("error", "请先打开一个项目再开始对话。", "Please open a project before starting a conversation.");
 			return;
@@ -191,7 +196,8 @@ export function createPromptEntry(deps: PromptEntryDeps): PromptEntry {
 		// 换对话时据此保留（否则��过的对话一切走就被退役）。
 		if (active) deps.markPrompted?.(active.id);
 		deps.checkParallelWork?.(active);
-		await deps.feedTurn(prepared, queue);
+		const turnInput = clientId ? { ...prepared, clientId } : prepared;
+		await deps.feedTurn(turnInput, queue);
 	}
 
 	async function execSlash(text: string): Promise<boolean> {
@@ -256,6 +262,11 @@ export function createPromptEntry(deps: PromptEntryDeps): PromptEntry {
 			refreshSessions: () => deps.refreshSessions(),
 			setPlanMode: (enabled) => deps.setPlanMode(enabled),
 			getPlanMode: () => deps.planModeOf(),
+			ensureSession: async () => {
+				const conv = deps.registry.activeConv() ?? deps.createConversation();
+				const opened = deps.sessions ? await deps.sessions.ensure(conv) : undefined;
+				return opened?.session;
+			},
 		};
 		const handled = await slash.exec(text, actions);
 		// 命令的回执/帧照发：内容没变时 publisher 自己会跳过（issue #965）。

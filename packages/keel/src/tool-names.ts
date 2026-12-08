@@ -56,8 +56,10 @@ export const MCP_MANAGE_TOOL_NAME = "mcp_manage";
 export const SANDBOX_TOOL_NAME = "sandbox";
 export const WORKTREE_TOOL_NAME = "worktree";
 export const DEVICE_COLLAB_TOOL_NAME = "device_collab";
-/** Bot 个人记忆（独立 memory 目录）。只对"有记忆目录的 Bot 执行"注册，不进普通设置目录。 */
-export const BOT_MEMORY_TOOL_NAME = "memory";
+/** 全局持久化记忆工具（统一底座：主对话、子代理、Bot 与外部引擎共用）。 */
+export const MEMORY_TOOL_NAME = "memory";
+/** 向后兼容别名：Bot 工具白名单与既有单测共用同一个 `memory` 工具名。 */
+export const BOT_MEMORY_TOOL_NAME = MEMORY_TOOL_NAME;
 /** 一句话创建 Bot：只写待确认草案，不直接建 Bot。 */
 export const AGENT_BOT_TOOL_NAME = "agent_bot";
 export const CODEMODE_TOOL_NAME = "codemode";
