@@ -1,4 +1,5 @@
 import type { ClockPort, TransportPort } from "../contracts/ports.js";
+import { isUnattendedClientId } from "../client-id-utils.js";
 import type { ModelAdminPort } from "../contracts/model-admin.js";
 import type { SettingsStorePort } from "../contracts/settings-store.js";
 import type { PluginAgentToolFilter } from "../adapters/tools/plugin-agent-tools.js";
@@ -95,6 +96,7 @@ export interface ClientAssemblyContext {
 	/** 别处开着且没在跑 → 过户到本客户端（issue #567 的单写者保护）。 */
 	takeOverElsewhere?: (targetClientId: string, owner: { clientId: string; conversationId: string }) => Promise<boolean>;
 	checkParallelWork?: (clientId: string, conv: Conversation | undefined) => void;
+	fallbackPageCall?: import("../contracts/page.js").PageCallFn;
 }
 
 export function assembleClient(ctx: ClientAssemblyContext): {
@@ -200,6 +202,8 @@ export function assembleClient(ctx: ClientAssemblyContext): {
 		findAskWaiter: (cid) => ctx.askWaiters.get(cid),
 		findApprovalWaiter: (cid) => ctx.approvalWaiters?.get(cid),
 		findRuntime: (cid) => ctx.runtimes.get(cid),
+		hasClientSocket: (cid) => !isUnattendedClientId(cid) && (ctx.sockets.get(cid)?.size ?? 0) > 0,
+		fallbackPageCall: ctx.fallbackPageCall,
 		approvalWaiter,
 		transport,
 		pluginTools: ctx.pluginTools,

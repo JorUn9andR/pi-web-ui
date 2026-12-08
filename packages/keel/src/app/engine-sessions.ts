@@ -21,7 +21,7 @@ import { LOAD_TOOLS_TOOL_NAME } from "../tool-names.js";
 import type { BashKills } from "../domains/background/index.js";
 import { gateConversationPreset } from "./preset-handlers.js";
 import { subscribePluginSessionEvents } from "./plugin-engine-hooks.js";
-import { applyQueueUpdateEvent, applySessionCompactionEvent } from "./session-compaction.js";
+import { bindSessionFileWithNotice, subscribeSessionCompactionAndRetry } from "./session-compaction.js";
 import { createToolGating } from "./tool-gating.js";
 import { SessionRegistry } from "./session-registry.js";
 import { resolveWorkspaceSessionDir } from "../remote-workspace.js";
@@ -61,6 +61,8 @@ export interface EngineSessionDeps {
 		clientId: string,
 	) => ReturnType<typeof import("../domains/interactions/index.js").createAskUserWaiter> | undefined;
 	findRuntime?: (clientId: string) => ClientRuntime | undefined;
+	hasClientSocket?: (clientId: string) => boolean;
+	fallbackPageCall?: PageCallFn;
 	approvalWaiter: ReturnType<typeof import("../domains/interactions/index.js").createApprovalWaiter>;
 	findApprovalWaiter?: (
 		clientId: string,
@@ -226,7 +228,12 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 	};
 
 	/** 页内操作 / 手机操控：跨客户端的运行时优先（后台执行 / 手机侧发起时也找得到那个连接）。 */
-	const routing = { findRuntime: deps.findRuntime, runtime: () => deps.getRuntime() };
+	const routing = {
+		findRuntime: deps.findRuntime,
+		hasClientSocket: deps.hasClientSocket,
+		fallbackPageCall: deps.fallbackPageCall,
+		runtime: () => deps.getRuntime(),
+	};
 	const pageCallOf = (conv: Conversation): PageCallFn => routePageCall(conv, routing);
 
 	const hostOwnedTools = (conv: Conversation): unknown[] =>
@@ -468,6 +475,10 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 				const release = deps.mcpProjects?.()?.retain(conv.meta.cwd);
 				if (release) mcpReleases.set(conv.id, release);
 				await deps.mcpProjects?.()?.prepare(conv.meta.cwd);
+				if (conv.meta.kind !== "bot" && conv.meta.sessionFile) {
+					const bound = deps.bots?.()?.resolveTranscriptBot?.(conv.meta.sessionFile);
+					if (bound?.id) conv.setBot(bound.id);
+				}
 				if (conv.meta.kind === "bot" && conv.meta.botId) {
 					await deps.bots?.()?.prepareChat?.(conv.meta.botId);
 				}
@@ -512,35 +523,32 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 				if (jitUnsubscribe) jitUnsubscribers.set(conv.id, jitUnsubscribe);
 				// 项目记忆（该项目的 {模型, provider key}）：晚于预设与门禁，失败不影响会话可用。
 				void restoreProjectMemory(conv, opened);
+				const requestOwnerPublish = () => {
+					const cid = conv.meta.clientId;
+					(typeof cid === "string" && cid.length > 0
+						? (deps.findRuntime?.(cid) ?? runtime)
+						: runtime
+					).publisher.request();
+				};
 				const offPlugin = subscribePluginSessionEvents({
 					session: opened.session,
 					conv,
 					clientId: deps.clientId,
 					sessionId: opened.sessionId,
-					onChange: () => {
-						const currentClientId = conv.meta.clientId;
-						const targetRt =
-							typeof currentClientId === "string" && currentClientId.length > 0
-								? deps.findRuntime?.(currentClientId)
-								: undefined;
-						(targetRt ?? runtime).publisher.request();
-					},
+					onChange: requestOwnerPublish,
 					onToolEvent: (ev) => deps.onToolEvent?.(ev),
 					onRunEvent: (ev) => deps.onRunEvent?.(ev),
 				});
 				// 压缩门态（#1042）：`compaction_start/end` 是横幅与投递门的唯一写者。
-				const offCompaction = opened.session.subscribe?.((event) => {
-					runtime.turns.trackToolEvent(conv.id, event);
-					if (applyQueueUpdateEvent(conv, event)) return void runtime.publisher.request();
-					if (!applySessionCompactionEvent(conv, event)) return;
-					const marker = deps.compactionMarker;
-					if (conv.compaction && marker && sessionFile) {
-						void Promise.resolve(marker.mark(sessionFile, conv.compaction)).catch(() => {});
-					} else if (!conv.compaction && marker && sessionFile) {
-						marker.finish(sessionFile);
-					}
-					runtime.publisher.request();
-					if (!conv.compaction) void runtime.drainParkedPrompts(conv.id);
+				const offCompaction = subscribeSessionCompactionAndRetry({
+					session: opened.session,
+					conv,
+					sessionFile,
+					compactionMarker: deps.compactionMarker,
+					trackToolEvent: (event) => runtime.turns.trackToolEvent(conv.id, event),
+					requestPublish: () => runtime.publisher.request(),
+					requestOwnerPublish,
+					drainParkedPrompts: () => void runtime.drainParkedPrompts(conv.id),
 				});
 				unsubscribers.set(conv.id, () => {
 					offPlugin();
@@ -570,18 +578,8 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 				}
 				src.forgetPluginTools(sourceId);
 			},
-			onSessionFile: (conv, sessionFile) => {
-				// `bindSessionFile` 返回被顶掉的对话（#1040）：同转录换主人时摘掉旧 sessionFile 并通知用户。
-				const displaced = deps.getRuntime().registry.bindSessionFile(conv.id, sessionFile);
-				const previous = displaced ? deps.getRuntime().registry.get(displaced) : null;
-				if (!previous || deps.transport.isClosed()) return;
-				deps.transport.send({
-					type: "notice",
-					level: "warning",
-					text: `对话「${previous.meta.title}」的转录已交给「${conv.meta.title}」持有（同一份转录只允许一个持有者）`,
-					textEn: `The transcript of "${previous.meta.title}" is now held by "${conv.meta.title}" (one holder per transcript)`,
-				});
-			},
+			onSessionFile: (conv, sessionFile) =>
+				bindSessionFileWithNotice(deps.getRuntime().registry, deps.transport, conv, sessionFile),
 		}));
 		registryResources.set(created, {
 			clientId: deps.clientId,

@@ -183,6 +183,7 @@ import { discoverDiskSkills } from "./skill-discovery.js";
 import { SchedulerStore } from "./scheduler-tasks.js";
 import { deliverScheduledRun, type SchedulerWakeReceipt } from "./scheduler-delivery.js";
 import { BackgroundExecutorRegistry } from "./background-executors.js";
+import { HeadlessBrowserFallback } from "./headless-browser.js";
 import { initHttpProxy } from "./http-proxy.js";
 import { getLiveLspDiagnostics, globalLspPool, makeLspTool } from "./lsp-tool.js";
 import {
@@ -2237,6 +2238,7 @@ function ensureEngine(engine: EngineId): EngineService {
 			// 与通用引擎（`UniversalService` 的 `getAppVersion()`）同一语义；SDK 版本另有 `piVersion`。
 			version: appVersion(),
 			agentDir: getAgentDir(),
+			headlessPageCall: (req, signal) => headlessBrowser.handle(req, signal),
 			onClientAdopted: (oldId, newId) => backgroundTasks.rebindClient(oldId, newId),
 			// 设置/项目/模型记忆的唯一写者：进程里共用这一份（两套实例写同一个文件会互相覆盖）。
 			stateStore: sharedStateStore,
@@ -2673,6 +2675,20 @@ const service: EngineService = {
 			ensureEngine("pi") as unknown as { scheduledConversationFile?: (o: string, c: string) => string | undefined }
 		).scheduledConversationFile?.(ownerId, convId);
 	},
+	releaseScheduledConversation(sessionFile) {
+		return (
+			(
+				ensureEngine("pi") as unknown as {
+					releaseScheduledConversation?: (f: string) => {
+						status: "idle" | "released" | "running";
+						title?: string;
+						ownerId?: string;
+						conversationId?: string;
+					};
+				}
+			).releaseScheduledConversation?.(sessionFile) ?? { status: "idle" }
+		);
+	},
 	sharedConversationTarget(viewerId) {
 		return ensureEngine(resolveClientEngine(viewerId)).sharedConversationTarget?.(viewerId);
 	},
@@ -2970,6 +2986,7 @@ interface SchedulerWakeEngine {
 }
 
 const clientTerminals = new ClientTerminalRegistry(CWD);
+const headlessBrowser = new HeadlessBrowserFallback();
 const scheduler = new SchedulerStore(DATA_DIR, {
 	validateTask: (task) => validateScheduledCanvas(DATA_DIR, task),
 	executor: async (task) => {
@@ -4200,6 +4217,15 @@ wss.on("connection", (ws) => {
 				})
 			)
 				return;
+			if (
+				clientId &&
+				(msg.type === "switch_conversation" ||
+					msg.type === "switch_session" ||
+					msg.type === "new_chat" ||
+					msg.type === "set_cwd")
+			) {
+				service.closeSharedConversation?.(clientId);
+			}
 			if (handleSessionLifecycleMessage(msg, cs, send, effectiveService, clientId)) return;
 			if (handlePlanAndGoalMessage(msg, cs)) return;
 			if (handleScheduleMessage(msg, scheduler, send)) return;
@@ -4366,16 +4392,50 @@ wss.on("connection", (ws) => {
 						}
 						if (task.sessionFile) recorded.add(resolve(task.sessionFile));
 					}
-					// sessionFile 只认该任务运行记录里真的记过的那个（不让这条消息变成任意会话打开器）；
-					// 老记录没有 sessionFile 时，才拿活会话反查文件。
+					const convId = String(msg.conversationId ?? "").trim();
+					const live = convId ? service.scheduledConversationFile?.(owner, convId) : undefined;
+					// sessionFile 只认该任务运行记录或该任务后台活会话里真的记过的那个（不让这条消息变成任意会话打开器）。
 					let sessionFile = String(msg.sessionFile ?? "").trim();
-					if (sessionFile && !recorded.has(resolve(sessionFile))) sessionFile = "";
-					if (!sessionFile) {
-						const convId = String(msg.conversationId ?? "").trim();
-						const live = convId ? service.scheduledConversationFile?.(owner, convId) : undefined;
-						if (live && recorded.has(resolve(live))) sessionFile = live;
+					if (sessionFile) {
+						const resolved = resolve(sessionFile);
+						const matchesLive = Boolean(live && resolve(live) === resolved);
+						if (!recorded.has(resolved) && !matchesLive) sessionFile = "";
+					}
+					if (!sessionFile && live) {
+						sessionFile = live;
+					}
+					if (!sessionFile && task && convId) {
+						for (const h of [task.lastRun, ...task.history]) {
+							if (h?.conversationId === convId && h.sessionFile) {
+								sessionFile = h.sessionFile;
+								break;
+							}
+						}
+						if (!sessionFile && task.conversationId === convId && task.sessionFile) {
+							sessionFile = task.sessionFile;
+						}
 					}
 					if (sessionFile) {
+						const rel = service.releaseScheduledConversation?.(sessionFile);
+						if (rel?.status === "running") {
+							if (
+								rel.ownerId &&
+								rel.conversationId &&
+								service.openSharedConversation?.(clientId, rel.ownerId, rel.conversationId, sendShared, {
+									readOnly: true,
+								})
+							) {
+								return;
+							}
+							const label = rel.title || task?.name || taskId;
+							send({
+								type: "notice",
+								level: "warning",
+								text: `该定时任务正在运行中（「${label}」），请等这一轮结束后再打开`,
+								textEn: `This scheduled task is currently running ("${label}"). Wait for the current run to finish before opening.`,
+							});
+							return;
+						}
 						handleSessionLifecycleMessage({ type: "switch_session", path: sessionFile }, cs, send, service, clientId);
 						return;
 					}
@@ -4657,6 +4717,7 @@ wss.on("connection", (ws) => {
 				.catch((err: unknown) => {
 					clearTimeout(slowTimer);
 					if (closed) {
+						service.closeSharedConversation?.(cid);
 						service.detach(cid, send);
 					}
 					clearTimeout(slowTimer);
@@ -4710,6 +4771,7 @@ wss.on("connection", (ws) => {
 			broker.dispose();
 			broker = null;
 		} else if (clientId) {
+			service.closeSharedConversation?.(clientId);
 			service.detach(clientId, send);
 		}
 	});
@@ -4898,6 +4960,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM" = "SIGINT"): Promise<void> 
 		clearInterval(heartbeatTimer);
 		await deviceCenter.close();
 		await deviceDesktop.close();
+		await headlessBrowser.close();
 		stopControl();
 		scheduler.stop();
 		canvasTriggerPoller.stop();

@@ -6,7 +6,6 @@ import {
 	botMemoryRoot,
 	buildBotMemoryInjection,
 	createBotMemory,
-	MEMORY_ENTRY_MAX_CHARS,
 	MEMORY_FILE_MAX_ENTRIES,
 	MEMORY_RESIDENT_MAX_BYTES,
 	MEMORY_UNVERIFIED_TTL_MS,
@@ -42,12 +41,9 @@ describe("记忆写入闸：结构、容量、机密、来源", () => {
 		await expect(memory.write({ scope: "../../etc", text: "x", source: botSource })).rejects.toThrow();
 	});
 
-	it("超长、机密、指令式内容一律拒写且不动文件", async () => {
+	it("机密、指令式内容一律拒写且不动文件", async () => {
 		const { memory, dir } = await memoryAt();
 		const before = await readFile(join(dir, "index.jsonl"), "utf8").catch(() => "");
-		await expect(
-			memory.write({ scope: "env", text: "x".repeat(MEMORY_ENTRY_MAX_CHARS + 1), source: botSource }),
-		).rejects.toThrow(/limit 500/);
 		await expect(
 			memory.write({ scope: "env", text: "key sk-abcdefghijklmnopqrstu", source: botSource }),
 		).rejects.toThrow(/vault/);
@@ -59,6 +55,16 @@ describe("记忆写入闸：结构、容量、机密、来源", () => {
 		).rejects.toThrow(/instructions/);
 		const after = await readFile(join(dir, "index.jsonl"), "utf8").catch(() => "");
 		expect(after).toBe(before);
+	});
+
+	it("长文本记忆不限制字数，可完整写入与读取", async () => {
+		const { memory } = await memoryAt();
+		const longText = "这是一条很长的记忆笔记，用于验证不限制字数。".repeat(500);
+		const written = await memory.write({ scope: "topic:long-note", text: longText, source: botSource });
+		expect(written.id).toBeTruthy();
+		const page = await memory.read("topic:long-note", { limit: 5 });
+		expect(page.entries).toHaveLength(1);
+		expect(page.entries[0]?.text).toBe(longText);
 	});
 
 	it("Bot 不能自称用户已确认；重复写入不新增，冲突需显式 replace", async () => {

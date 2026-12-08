@@ -1,4 +1,10 @@
-export { Conversation, normalizeTitle, type ConversationCompaction, type ConversationInit } from "./conversation.js";
+export {
+	Conversation,
+	normalizeTitle,
+	type ConversationCompaction,
+	type ConversationInit,
+	type ConversationRetry,
+} from "./conversation.js";
 export { acceptsTurns, canTransition, ConversationPhaseError, isTerminal, transition } from "./phase.js";
 export { ConversationQueues, type PendingQueueToken, type QueueEntryOptions, type QueueKind } from "./queues.js";
 export { ConversationRegistry, ConversationRegistryError, type ConversationRegistryOptions } from "./registry.js";

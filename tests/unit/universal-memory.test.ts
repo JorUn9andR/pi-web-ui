@@ -430,4 +430,63 @@ describe("universal memory layer", () => {
 		expect(Buffer.byteLength(small, "utf8")).toBeLessThanOrEqual(160);
 		expect(small).toContain("(truncated)");
 	});
+
+	it("accepts common write text aliases (content/text/value/fact/note) without bloating tool schema", async () => {
+		service = new MemoryService({ dataDir, embedder: null });
+		const universalTool = makeMemoryTool(service, {
+			defaultScope: "global",
+			caller: { kind: "agent", id: "conv-alias", allowedScopes: ["global"] },
+		});
+		const botTool = makeBotMemoryTool({
+			root: join(dataDir, "bot-agents", "bot-alias", "memory"),
+			botId: "bot-alias",
+			universal: { service, botScope: "bot/bot-alias", allowedScopes: ["bot/bot-alias", "global"] },
+		});
+
+		// schema 不把所有别名键塞进提示词
+		const universalProps = Object.keys(
+			(universalTool.parameters as { properties: Record<string, unknown> }).properties,
+		);
+		expect(universalProps).not.toContain("value");
+		expect(universalProps).not.toContain("fact");
+		const botProps = Object.keys((botTool.parameters as { properties: Record<string, unknown> }).properties);
+		expect(botProps).not.toContain("value");
+		expect(botProps).not.toContain("fact");
+
+		const uRes = await universalTool.execute(
+			"call-u-text",
+			{ op: "write", scope: "global", path: "notes.md", text: "via text key" } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect((uRes.details as { ok: boolean }).ok).toBe(true);
+
+		const bContentRes = await botTool.execute(
+			"call-b-content",
+			{ op: "write", scope: "env", content: "Node >= 22.19" } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect((bContentRes.details as { entry: { summary: string } }).entry.summary).toContain("Node >= 22.19");
+
+		const bFactRes = await botTool.execute(
+			"call-b-fact",
+			{ op: "write", scope: "env", fact: "Port 8000 is portal" } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect((bFactRes.details as { entry: { summary: string } }).entry.summary).toContain("Port 8000 is portal");
+
+		const bUniversalRes = await botTool.execute(
+			"call-b-uni-note",
+			{ op: "write", scope: "global", path: "alias.md", note: "via note key" } as never,
+			undefined,
+			undefined,
+			undefined as never,
+		);
+		expect((bUniversalRes.details as { op: string; path: string }).path).toBe("alias.md");
+	});
 });

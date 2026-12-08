@@ -169,6 +169,37 @@ function sameCwd(a: unknown, b: string): boolean {
 	}
 }
 
+/** 从会话转录文件头里读取 `webui/bot-chat` 锚点，供重开历史/定时任务对话时在开会话前恢复 Bot 身份。 */
+export function readTranscriptBotIdentity(path: string): { id: string } | undefined {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, "r");
+		const buffer = Buffer.allocUnsafe(BOT_CHAT_HEAD_BYTES);
+		const read = readSync(fd, buffer, 0, BOT_CHAT_HEAD_BYTES, 0);
+		const head = buffer.subarray(0, read).toString("utf8");
+		if (!head.includes(`"${BOT_CHAT_ENTRY}"`)) return undefined;
+		const entries: SessionEntryLike[] = [];
+		for (const line of head.split("\n")) {
+			const trimmed = line.trim();
+			if (!trimmed) continue;
+			try {
+				entries.push(JSON.parse(trimmed) as SessionEntryLike);
+			} catch {}
+		}
+		const binding = readBotChatBinding(entries);
+		if (!binding) return undefined;
+		return { id: binding.botId };
+	} catch {
+		return undefined;
+	} finally {
+		if (fd !== undefined) {
+			try {
+				closeSync(fd);
+			} catch {}
+		}
+	}
+}
+
 /**
  * 这份转录是不是「这个 Bot 的私聊」：带 `webui/bot-chat`、botId 对得上，且 cwd 就是 Bot 现在的 cwd。
  *

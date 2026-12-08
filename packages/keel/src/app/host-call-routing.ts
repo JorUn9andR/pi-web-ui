@@ -12,6 +12,8 @@ import type { ClientRuntime } from "./client-runtime.js";
 
 export interface HostCallRouting {
 	findRuntime?: (clientId: string) => ClientRuntime | undefined;
+	hasClientSocket?: (clientId: string) => boolean;
+	fallbackPageCall?: PageCallFn;
 	runtime(): ClientRuntime;
 }
 
@@ -22,9 +24,15 @@ function ownerRuntime(conv: Conversation, routing: HostCallRouting): ClientRunti
 }
 
 export function routePageCall(conv: Conversation, routing: HostCallRouting): PageCallFn {
-	return (req, signal) =>
-		ownerRuntime(conv, routing).handlers().pageCall?.(req, signal, conv.id) ??
-		Promise.resolve({ ok: false, error: "pageCall not ready" });
+	return (req, signal) => {
+		const target = ownerRuntime(conv, routing);
+		if (routing.fallbackPageCall && routing.hasClientSocket && !routing.hasClientSocket(target.clientId)) {
+			return routing.fallbackPageCall(req, signal);
+		}
+		return (
+			target.handlers().pageCall?.(req, signal, conv.id) ?? Promise.resolve({ ok: false, error: "pageCall not ready" })
+		);
+	};
 }
 
 export function routePhoneCall(conv: Conversation, routing: HostCallRouting): PhoneCallFn {

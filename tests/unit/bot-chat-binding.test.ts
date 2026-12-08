@@ -6,6 +6,9 @@
  * 2. 同一条目出现多次时取最后一条（换绑要覆盖旧值）；
  * 3. Bot 不存在或已停用时不建能力——上层据此降级成普通对话并给提示，而不是建半个会话。
  */
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, afterEach } from "vitest";
 import type { LocalBot } from "../../server/device-center/bots.js";
 import {
@@ -15,6 +18,7 @@ import {
 	decideTranscriptBotBinding,
 	readBotChatBinding,
 	readBotExecutionAnchor,
+	readTranscriptBotIdentity,
 	resolveBotChatBot,
 	setBotChatHost,
 } from "../../server/device-center/bot-chat.js";
@@ -146,5 +150,30 @@ describe("私聊能力解析", () => {
 		expect(made?.capability.allowsTool("read")).toBe(true);
 		// 私聊会话要一直能接着聊：register 的能力不能像设备任务那样一轮就 release。
 		expect(made?.capability.allowsTool("bash")).toBe(false);
+	});
+
+	it("readTranscriptBotIdentity 能从磁盘转录头恢复 Bot 身份（供重开定时任务/历史对话）", () => {
+		const dir = mkdtempSync(join(tmpdir(), "bot-transcript-id-"));
+		try {
+			const botFile = join(dir, "bot.jsonl");
+			writeFileSync(
+				botFile,
+				[
+					JSON.stringify({ type: "session", version: 3, id: "s1", cwd: "/tmp" }),
+					JSON.stringify({
+						type: "custom",
+						customType: BOT_CHAT_ENTRY,
+						data: { botId: "bot-news", name: "AI 新闻助手" },
+					}),
+				].join("\n") + "\n",
+			);
+			expect(readTranscriptBotIdentity(botFile)).toEqual({ id: "bot-news" });
+
+			const plainFile = join(dir, "plain.jsonl");
+			writeFileSync(plainFile, JSON.stringify({ type: "session", version: 3, id: "s2", cwd: "/tmp" }) + "\n");
+			expect(readTranscriptBotIdentity(plainFile)).toBeUndefined();
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

@@ -478,6 +478,13 @@ export interface EngineService {
 	closeSharedConversation?(viewerId: string): void;
 	/** 定时任务持有方那份对话的转录文件（活会话在内存里时可解析）。 */
 	scheduledConversationFile?(ownerId: string, convId: string): string | undefined;
+	/** 打开定时任务对话前让空闲的 `scheduler:` 后台持有方放手；若正在跑则返回 running 及其持有者信息。 */
+	releaseScheduledConversation?(sessionFile: string): {
+		status: "idle" | "released" | "running";
+		title?: string;
+		ownerId?: string;
+		conversationId?: string;
+	};
 	sharedConversationTarget?(
 		viewerId: string,
 	): { conversationId: string; owner: DispatchSession; ownerClientId: string } | undefined;

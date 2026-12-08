@@ -28,10 +28,8 @@ export const MEMORY_RESIDENT_MAX_BYTES = 2 * 1024;
 export const MEMORY_INDEX_INJECTION_MAX_BYTES = 1024;
 export const MEMORY_PREFETCH_MAX_BYTES = 1024;
 export const MEMORY_INJECTION_MAX_BYTES = 4096;
-export const MEMORY_FILE_MAX_BYTES = 8 * 1024;
 export const MEMORY_FILE_MAX_ENTRIES = 40;
 export const MEMORY_TOTAL_MAX_ENTRIES = 400;
-export const MEMORY_ENTRY_MAX_CHARS = 500;
 export const MEMORY_SUMMARY_MAX_CHARS = 120;
 export const MEMORY_READ_MAX_BYTES = 4096;
 export const MEMORY_SEARCH_LIMIT = 10;
@@ -475,11 +473,6 @@ export function createBotMemory(options: BotMemoryOptions) {
 		parseMemoryScope(input.scope);
 		const text = typeof input.text === "string" ? input.text.trim() : "";
 		if (!text) throw new MemoryError("MEMORY_EMPTY", "Memory text is required");
-		if (text.length > MEMORY_ENTRY_MAX_CHARS)
-			throw new MemoryError(
-				"MEMORY_TOO_LONG",
-				`Memory entry is ${text.length} chars (limit ${MEMORY_ENTRY_MAX_CHARS}): store a short fact, or a note with one bullet per line`,
-			);
 		const secret = findSecret(text);
 		if (secret)
 			throw new MemoryError("MEMORY_SECRET", "Looks like a secret; credentials belong in the vault, not memory");
@@ -557,19 +550,10 @@ export function createBotMemory(options: BotMemoryOptions) {
 			if (entries.filter((candidate) => !candidate.archived).length >= MEMORY_TOTAL_MAX_ENTRIES)
 				throw new MemoryError("MEMORY_TOTAL_FULL", "Memory is full (400 entries): forget or merge entries first");
 			const fileEntries = active.length + 1;
-			const projected = Buffer.byteLength(
-				active.map((candidate) => candidate.text).join("\n") + "\n" + entry.text,
-				"utf8",
-			);
 			if (fileEntries > MEMORY_FILE_MAX_ENTRIES)
 				throw new MemoryError(
 					"MEMORY_FILE_FULL",
 					`${memoryScopePath(entry.scope)} already holds ${active.length} entries (limit ${MEMORY_FILE_MAX_ENTRIES}): use a narrower scope or forget stale entries`,
-				);
-			if (projected > MEMORY_FILE_MAX_BYTES)
-				throw new MemoryError(
-					"MEMORY_FILE_FULL",
-					`${memoryScopePath(entry.scope)} would exceed 8KB: use a narrower scope, e.g. ${entry.scope}-2, or forget stale entries`,
 				);
 			entries.push(entry);
 			await commit(entries, { op: "write", id: entry.id, hash: hashOf(entry) }, [entry.scope]);
@@ -696,8 +680,6 @@ export function createBotMemory(options: BotMemoryOptions) {
 			parseMemoryScope(nextScope);
 			const nextText = patch.text !== undefined ? patch.text.trim() : entry.text;
 			if (!nextText) throw new MemoryError("MEMORY_TEXT", "Memory text is required");
-			if (nextText.length > MEMORY_ENTRY_MAX_CHARS)
-				throw new MemoryError("MEMORY_TOO_LONG", `Memory entry must be at most ${MEMORY_ENTRY_MAX_CHARS} characters`);
 			if (findSecret(nextText))
 				throw new MemoryError("MEMORY_SECRET", "Looks like a secret; credentials belong in the vault, not memory");
 			if (/\b(?:system prompt|tool list|you are authorized|grant (?:me|yourself) )\b/i.test(nextText))
@@ -726,9 +708,6 @@ export function createBotMemory(options: BotMemoryOptions) {
 						"MEMORY_FILE_FULL",
 						`${memoryScopePath(nextScope)} already holds ${targetActive.length} entries`,
 					);
-				const projected = Buffer.byteLength(targetActive.map((c) => c.text).join("\n") + "\n" + nextText, "utf8");
-				if (projected > MEMORY_FILE_MAX_BYTES)
-					throw new MemoryError("MEMORY_FILE_FULL", `${memoryScopePath(nextScope)} would exceed 8KB`);
 			}
 			if (nextResident) {
 				const residentBytes = entries
@@ -934,8 +913,7 @@ export function createBotMemory(options: BotMemoryOptions) {
 					const scope = String(candidate.scope ?? "");
 					parseMemoryScope(scope);
 					const text = typeof candidate.text === "string" ? candidate.text.trim() : "";
-					if (!text || text.length > MEMORY_ENTRY_MAX_CHARS || findSecret(text))
-						throw new MemoryError("MEMORY_IMPORT", "invalid text");
+					if (!text || findSecret(text)) throw new MemoryError("MEMORY_IMPORT", "invalid text");
 					const dedupeKey = `${scope}\u0000${normalizeText(text)}`;
 					if (seen.has(dedupeKey)) {
 						skipped += 1;

@@ -31,6 +31,10 @@ export interface ConversationCompaction {
 	startedAt: number;
 }
 
+import type { ConversationRetry } from "../../contracts/snapshot-view.js";
+
+export type { ConversationRetry };
+
 /**
  * 对话聚合：身份 + 内存相位 + 两条排队。SDK 会话、UI 缓存、终端的持有者不在这里，
  * 它们各自是域；聚合只保证「相位与排队的语义」不被外部随手改写。
@@ -41,6 +45,8 @@ export class Conversation {
 	private phaseState: ConversationPhase = "idle";
 	/** 压缩门态（#1042）：`compaction_start..compaction_end` 之间非空。 */
 	private compactionState: ConversationCompaction | null = null;
+	/** 自动重试态：`auto_retry_start..auto_retry_end` 之间非空。 */
+	private retryState: ConversationRetry | null = null;
 	/** 本回合计时（#1054）：`beginTurn` 写 `startedAt`，`endTurn` 写 `finishedAt`；状态栏的每秒计时读它。 */
 	private turnTimingState: { startedAt: number; finishedAt?: number } | null = null;
 	/** 本对话的审批策略；空策略归一为 `undefined`，判空只认 `isApprovalPolicyEmpty`。 */
@@ -189,6 +195,26 @@ export class Conversation {
 				: before.reason === next.reason && before.startedAt === next.startedAt;
 		if (same) return false;
 		this.compactionState = next;
+		return true;
+	}
+
+	/** 自动重试态：`null` = 未在自动重试。 */
+	get retry(): ConversationRetry | null {
+		return this.retryState;
+	}
+
+	/** 置/清自动重试态，返回「是不是真的变了」。 */
+	setRetry(next: ConversationRetry | null): boolean {
+		const before = this.retryState;
+		const same =
+			before === null || next === null
+				? before === next
+				: before.attempt === next.attempt &&
+					before.maxAttempts === next.maxAttempts &&
+					before.delayMs === next.delayMs &&
+					before.errorMessage === next.errorMessage;
+		if (same) return false;
+		this.retryState = next;
 		return true;
 	}
 }

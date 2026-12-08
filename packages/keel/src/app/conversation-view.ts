@@ -42,5 +42,6 @@ export function projectConversationView(input: ConversationViewInputs): Snapshot
 		plan: input.plan,
 		...(stats ? { stats } : {}),
 		...(nativeCli ? { nativeCli } : {}),
+		...(conv.retry ? { retry: conv.retry } : {}),
 	};
 }

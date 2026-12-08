@@ -27,6 +27,13 @@ export interface SnapshotEnvView {
 	worktree?: WorktreeInfo | null;
 }
 
+export interface ConversationRetry {
+	attempt: number;
+	maxAttempts: number;
+	delayMs: number;
+	errorMessage: string;
+}
+
 /** 出帧时「当前对话」的可见面。域逐步接上，缺省项由构建器补安全值。 */
 export interface SnapshotConversationView {
 	conversationId: string;
@@ -50,6 +57,8 @@ export interface SnapshotConversationView {
 	followUp: readonly string[];
 	queueEntries?: { steering: QueuedPromptItem[]; followUp: QueuedPromptItem[] };
 	errorMessage?: string;
+	/** 自动重试中：`auto_retry_start..auto_retry_end` 之间非空。 */
+	retry?: ConversationRetry | null;
 	/** 当前会话的 agent 预设（id / 本地化名 / 是否已锁）；缺省不出键。 */
 	agentPreset?: SnapshotAgentPresetView | null;
 	permission?: string | null;

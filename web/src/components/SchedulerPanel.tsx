@@ -24,10 +24,11 @@ import type {
 } from "../types";
 import { searchCanvasMentions } from "../canvas-mentions";
 import { useT } from "../i18n";
-import { appSend } from "../app-globals";
+import { appSend, useAppField } from "../app-globals";
 import { requestJson } from "../api-client";
 import { THINKING_VALUES } from "../thinking-levels";
 import { useEscapeKey } from "../shortcut-stack";
+import { UniversalPathPicker } from "./UniversalPathPicker";
 import { useOverlayZIndex } from "../overlay-stack";
 import { HintTip } from "./HintTip";
 
@@ -237,7 +238,9 @@ export function runOpenMessage(taskId: string, run: SchedulerRunInfo) {
 
 export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 	const t = useT();
+	const projects = useAppField("projects") ?? [];
 	const [draft, setDraft] = useState<Draft | null>(null);
+	const [pathPickerOpen, setPathPickerOpen] = useState(false);
 	const [isNew, setIsNew] = useState(false);
 	const [graphs, setGraphs] = useState<CanvasGraphSummary[]>([]);
 	const [graphsLoading, setGraphsLoading] = useState(false);
@@ -274,7 +277,7 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 	}, [draftTarget, cwd]);
 	const [openHistory, setOpenHistory] = useState<Set<string>>(new Set());
 
-	useEscapeKey(() => setDraft(null), Boolean(draft));
+	useEscapeKey(() => setDraft(null), Boolean(draft && !pathPickerOpen));
 
 	useEffect(() => {
 		appSend({ type: "schedule_list" });
@@ -516,11 +519,14 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 												{t(draft.target === "canvas" ? "schedulerRunBaseLabel" : "schedulerCwdLabel")}
 											</label>
 											<div className="scheduler-cwd-row">
-												<input
-													className="set-input"
+												<UniversalPathPicker
+													commitOnBlur
+													cwd={draft.cwd}
+													baseCwd={cwd}
+													projects={projects}
 													placeholder={t("schedulerCwdPlaceholder")}
-													value={draft.cwd}
-													onChange={(e) => setDraft({ ...draft, cwd: e.target.value })}
+													onPickerOpenChange={setPathPickerOpen}
+													onSelectCwd={(nextCwd) => setDraft((prev) => (prev ? { ...prev, cwd: nextCwd } : prev))}
 												/>
 												<button type="button" className="btn sm" onClick={() => setDraft({ ...draft, cwd })}>
 													{t("schedulerUseCurrentCwd")}
@@ -777,6 +783,9 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 														onChange={(e) => setDraft({ ...draft, model: e.target.value })}
 													>
 														<option value="">{t("subagentFollowMain")}</option>
+														{draft.model && !models.some((m) => `${m.provider}/${m.id}` === draft.model) && (
+															<option value={draft.model}>{draft.model}</option>
+														)}
 														{models.map((m) => (
 															<option key={`${m.provider}/${m.id}`} value={`${m.provider}/${m.id}`}>
 																{m.label}

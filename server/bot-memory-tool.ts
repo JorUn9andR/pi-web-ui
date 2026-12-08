@@ -4,7 +4,6 @@ import { BOT_MEMORY_TOOL_NAME } from "./tool-manager.js";
 import type { MemoryWriteQuota } from "./device-center/bot-memory-quota.js";
 import {
 	createBotMemory,
-	MEMORY_ENTRY_MAX_CHARS,
 	MEMORY_KINDS,
 	resolveBotUniversalMemoryTarget,
 	type MemoryConfidence,
@@ -15,6 +14,7 @@ import {
 import {
 	getSharedMemoryService,
 	isUniversalMemoryScope,
+	pickMemoryWriteText,
 	type MemoryCaller,
 	type MemoryService,
 	type MemoryWriteMode,
@@ -70,7 +70,7 @@ const parameters = Type.Object({
 	section: Type.Optional(Type.String()),
 	startLine: Type.Optional(Type.Number()),
 	endLine: Type.Optional(Type.Number()),
-	text: Type.Optional(Type.String({ description: `One durable fact, at most ${MEMORY_ENTRY_MAX_CHARS} chars` })),
+	text: Type.Optional(Type.String({ description: "Memory entry text" })),
 	kind: Type.Optional(Type.Union(MEMORY_KINDS.map((kind) => Type.Literal(kind)))),
 	confidence: Type.Optional(Type.Union([Type.Literal("unverified"), Type.Literal("confirmed")])),
 	key: Type.Optional(Type.String({ description: "Stable key for conflict detection, e.g. dev-port" })),
@@ -228,7 +228,7 @@ export function makeBotMemoryTool(host: BotMemoryToolHost) {
 						if (permit && !permit.ok) throw new Error(permit.reason);
 						try {
 							const docPath = String(input.path ?? "").trim() || "MEMORY.md";
-							const content = typeof input.content === "string" ? input.content : String(input.text ?? "");
+							const content = pickMemoryWriteText(rawInput as Record<string, unknown>, ["content", "text"]) ?? "";
 							const res = await universalHost.service.write(
 								{
 									scope: input.scope ?? universalHost.botScope,
@@ -254,7 +254,7 @@ export function makeBotMemoryTool(host: BotMemoryToolHost) {
 					try {
 						written = await memory.write({
 							scope: input.scope ?? "",
-							text: input.text ?? "",
+							text: pickMemoryWriteText(rawInput as Record<string, unknown>, ["text", "content"]) ?? "",
 							...(input.kind ? { kind: input.kind } : {}),
 							...(input.confidence ? { confidence: input.confidence } : {}),
 							...(input.key ? { key: input.key } : {}),

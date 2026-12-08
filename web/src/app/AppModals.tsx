@@ -284,7 +284,7 @@ export function AppModals({
 						/>
 					</Suspense>
 				)}
-			{manageModelsOpen && !sharedReadOnly && (
+			{manageModelsOpen && (
 				<Suspense fallback={null}>
 					<ModelConfigModal
 						providers={chat.modelsConfig}
@@ -305,7 +305,7 @@ export function AppModals({
 					/>
 				</Suspense>
 			)}
-			{settingsOpen && !sharedReadOnly && (
+			{settingsOpen && (
 				<Suspense fallback={null}>
 					<SettingsModal
 						chat={chat}

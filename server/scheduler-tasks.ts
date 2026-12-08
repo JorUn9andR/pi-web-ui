@@ -983,6 +983,7 @@ export class SchedulerStore {
 					catchUp: t.catchUp,
 					conversationId: t.conversationId,
 					sessionFile: t.sessionFile ?? "",
+					...(t.botId ? { botId: t.botId } : {}),
 					oneShot: t.oneShot,
 					...(t.origin ? { origin: { ...t.origin } } : {}),
 					...(t.startedAt !== undefined ? { startedAt: t.startedAt } : {}),
@@ -1012,11 +1013,16 @@ export class SchedulerStore {
 			task.startedAt = prev.startedAt;
 			task.createdAt = prev.createdAt;
 			task.updatedAt = Date.now();
+			// 表单未显式传入的字段保留原值，避免编辑名称/提示词时把暂停态、时区或一次性标记静默重置。
+			if (input.enabled === undefined) task.enabled = prev.enabled;
+			if (input.timezone === undefined && prev.timezone) task.timezone = prev.timezone;
+			if (input.oneShot === undefined) task.oneShot = prev.oneShot;
 			// 面板编辑不会重发 materials（它是 AI 侧输入）：省略 = 保持原值；显式 [] = 清空。
 			if (input.materials === undefined && prev.materials?.length) task.materials = [...prev.materials];
 			if (
 				task.target !== "canvas" &&
 				prev.target !== "canvas" &&
+				(prev.botId ?? "") === (task.botId ?? "") &&
 				input.conversationId === undefined &&
 				input.sessionFile === undefined
 			) {

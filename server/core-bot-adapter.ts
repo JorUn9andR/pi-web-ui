@@ -10,6 +10,7 @@ import {
 	latestBotChatTranscript,
 	readBotChatBinding,
 	readBotExecutionAnchor,
+	readTranscriptBotIdentity,
 	resolveBotChatBot,
 } from "./device-center/bot-chat.js";
 
@@ -32,6 +33,7 @@ export function createCoreBotChat(input: { agentDir: string }): BotChatPort {
 		},
 		latestTranscript: (botId: string, cwd: string) => latestBotChatTranscript(input.agentDir, botId, cwd),
 		sessionDir: (botId: string) => botChatSessionDir(input.agentDir, botId),
+		resolveTranscriptBot: (sessionFile: string) => readTranscriptBotIdentity(sessionFile),
 		// 设备任务与 Bot 私聊共用的工具面（白名单 + memory；仅设备任务带 device_collab）。
 		toolFace: (toolInput) => deviceTaskToolFace(toolInput),
 		// 打开私聊会话前预热能力，保证 customToolsFor 阶段即可拿到 toolFace。

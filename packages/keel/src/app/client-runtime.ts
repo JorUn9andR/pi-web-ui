@@ -20,7 +20,7 @@ import { NativeCliConversations, nativeCliConversationOf } from "../domains/nati
 import { ComposerDraftsStore } from "../composer-drafts.js";
 import { isCompactionRejection } from "./prompt-parking.js";
 import { Conversation, ConversationRegistry, type ConversationInit } from "../kernel/conversation/index.js";
-import { createSnapshotBuilders, SnapshotPublisher } from "../domains/snapshots/index.js";
+import { buildSnapshotState, createSnapshotBuilders, SnapshotPublisher } from "../domains/snapshots/index.js";
 import { statsOfSession } from "../adapters/sdk/session-stats.js";
 import { TurnRunner } from "../domains/turns/index.js";
 import type { SessionListScanState } from "../session-list-scan.js";
@@ -363,6 +363,13 @@ export class ClientRuntime {
 			},
 			conversation: conv ? this.conversationView(conv) : null,
 		};
+	}
+
+	snapshotStateFor(convId: string): ReturnType<typeof buildSnapshotState> | undefined {
+		const conv = this.registry.get(convId);
+		if (!conv) return undefined;
+		const view = this.snapshotView();
+		return buildSnapshotState(0, view.env, this.conversationView(conv));
 	}
 
 	/**

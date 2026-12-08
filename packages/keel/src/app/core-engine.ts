@@ -1,4 +1,11 @@
 import type { DispatchSession, EngineService } from "../engine-service.js";
+import {
+	SharedViewerRegistry,
+	dispatchBackgroundPageCall,
+	disposeAllCoreResources,
+	findScheduledConversationFile,
+	releaseScheduledConversation,
+} from "./shared-conversation.js";
 import type { ElsewhereRunning, ServerMessage } from "../protocol.js";
 import { toServiceInfo, launchOrigin } from "../launch-origin.js";
 import type { ModelAdminPort } from "../contracts/model-admin.js";
@@ -114,6 +121,7 @@ export class CoreEngine implements EngineService {
 	private readonly claims = new TranscriptClaims();
 	private readonly offlineSince = new Map<string, number>();
 	private readonly offlineTimers = new Map<string, ReturnType<typeof setTimeout>>();
+	private readonly sharedViewers = new SharedViewerRegistry();
 	private readonly takeoverFlights = new Map<string, Promise<void>>();
 	private readonly askWaiters = new Map<string, AskUserWaiter>();
 	private readonly approvalWaiters = new Map<string, ApprovalWaiter>();
@@ -185,6 +193,9 @@ export class CoreEngine implements EngineService {
 			? null
 			: findAdoptableOrphan(this.runtimes, this.sockets, clientId);
 		if (orphan) {
+			const onAdopted = this.options.onClientAdopted ? { onClientAdopted: this.options.onClientAdopted } : {};
+			const clearOffline = (id: string) => this.clearOffline(id);
+			const bindSender = (id: string, s: FrameSender) => this.bindSender(id, s);
 			adoptOrphanRuntime({
 				orphan,
 				clientId,
@@ -193,9 +204,9 @@ export class CoreEngine implements EngineService {
 				askWaiters: this.askWaiters,
 				approvalWaiters: this.approvalWaiters,
 				connectFrames: this.connectFrames,
-				clearOffline: (id) => this.clearOffline(id),
-				bindSender: (id, s) => this.bindSender(id, s),
-				...(this.options.onClientAdopted ? { onClientAdopted: this.options.onClientAdopted } : {}),
+				clearOffline,
+				bindSender,
+				...onAdopted,
 			});
 			this.notifyExternalRunning();
 			sendGlobalInteractionsTo(this.globalInteractionsDeps(), clientId);
@@ -250,6 +261,7 @@ export class CoreEngine implements EngineService {
 			takeOverElsewhere: (targetClientId, owner) =>
 				this.takeOverConversation(targetClientId, owner.clientId, owner.conversationId),
 			checkParallelWork: (clientId, conv) => this.checkParallelWork(clientId, conv),
+			fallbackPageCall: (req, signal) => this.dispatchBackgroundPageCall(req, signal),
 		});
 		this.runtimes.set(clientId, runtime);
 		// A + K + B：连接期建首条空白对话、挂 quiesce 门、推初始态帧（重连时同一份重推）。
@@ -286,6 +298,7 @@ export class CoreEngine implements EngineService {
 		if (isUnattendedClientId(clientId)) {
 			relayUnattendedInteractionFrame(this.globalInteractionsDeps(), clientId, msg);
 		}
+		this.sharedViewers.forward(clientId, msg, this.runtimes);
 	}
 
 	/** 记一个活着的帧出口：最新的记进 `senders`（进程级广播用），全部留账（拆连接要看还有没有活 socket）。 */
@@ -320,69 +333,55 @@ export class CoreEngine implements EngineService {
 	}
 
 	private cleanupClientRuntime(clientId: string, runtime: ClientRuntime): void {
+		this.sharedViewers.cleanupClient(clientId, this.runtimes);
 		const askWaiter = this.askWaiters.get(clientId);
 		const approvalWaiter = this.approvalWaiters.get(clientId);
 		this.runtimes.delete(clientId);
-		// 重推初始态的口子跟着**运行时**走：运行时拆了才丢。留宽限期时不能丢——
-		// 刷新页面就是「detach → 同 clientId 重连」，重连分支只调这个闭包；丢了它，
-		// 新 socket 只能收到一帧快照，`settings_state` / `dsh_presets` / `default_model` 全缺。
 		this.connectFrames.delete(clientId);
 		this.askWaiters.delete(clientId);
 		this.approvalWaiters.delete(clientId);
 		this.clearOffline(clientId);
 		runtime.dispose();
 		settleClientWaiters(askWaiter, approvalWaiter);
-		if (isUnattendedClientId(clientId)) {
-			broadcastGlobalInteractions(this.globalInteractionsDeps(), clientId);
-		}
+		if (isUnattendedClientId(clientId)) broadcastGlobalInteractions(this.globalInteractionsDeps(), clientId);
 	}
 
-	get(clientId: string): DispatchSession | undefined {
-		return this.runtimes.get(clientId)?.handlers();
-	}
-	holdsConversation(clientId: string, convId: string): boolean {
-		return Boolean(this.runtimes.get(clientId)?.registry.has(convId));
-	}
+	get = (clientId: string): DispatchSession | undefined => this.runtimes.get(clientId)?.handlers();
+	holdsConversation = (clientId: string, convId: string): boolean =>
+		Boolean(this.runtimes.get(clientId)?.registry.has(convId));
 
 	async disposeAll(): Promise<void> {
-		// 先记账再拆：老实现同口径（`disposeAll()` 里第一件事就是 `recordInterruptedRuns()`），
-		// 否则正在跑的对话在拆的时候还「跑着」，记录却已经写不进了。
-		this.recordInterruptedRuns();
-		for (const timer of this.offlineTimers.values()) clearTimeout(timer);
-		this.offlineTimers.clear();
-		this.offlineSince.clear();
-		this.askWaiters.clear();
-		this.approvalWaiters.clear();
-		for (const runtime of this.runtimes.values()) runtime.dispose();
-		this.runtimes.clear();
-		this.claims.clear();
-		this.senders.clear();
-		this.sockets.clear();
-		this.connectFrames.clear();
-		this.projectSource.close();
+		disposeAllCoreResources({
+			recordInterruptedRuns: () => this.recordInterruptedRuns(),
+			offlineTimers: this.offlineTimers,
+			offlineSince: this.offlineSince,
+			askWaiters: this.askWaiters,
+			approvalWaiters: this.approvalWaiters,
+			runtimes: this.runtimes,
+			claims: this.claims,
+			senders: this.senders,
+			sockets: this.sockets,
+			connectFrames: this.connectFrames,
+			projectSource: this.projectSource,
+		});
 		this.socketCount = 0;
 		this.quiescedSince = undefined;
 	}
 
-	/** 中断记账：把「此刻还在跑」的对话写进 `client-state.json` 的 `interrupted`（口径见 `interrupted-runs.ts`）。 */
-	recordInterruptedRuns(): void {
-		saveInterruptedRuns(this.stateStore, this.runtimes);
-	}
-	noteSocketOpen(): void {
+	recordInterruptedRuns = (): void => saveInterruptedRuns(this.stateStore, this.runtimes);
+	noteSocketOpen = (): void => {
 		this.socketCount += 1;
-	}
-	noteSocketClose(): void {
+	};
+	noteSocketClose = (): void => {
 		this.socketCount = Math.max(0, this.socketCount - 1);
-	}
-	isQuiesced(): boolean {
-		return this.quiescedSince !== undefined;
-	}
-	quiesce(): void {
+	};
+	isQuiesced = (): boolean => this.quiescedSince !== undefined;
+	quiesce = (): void => {
 		this.quiescedSince ??= Date.now();
-	}
-	unquiesce(): void {
+	};
+	unquiesce = (): void => {
 		this.quiescedSince = undefined;
-	}
+	};
 	quiesceInfo(): { quiesced: boolean; quiescedSince?: number } {
 		const at = this.quiescedSince;
 		return at === undefined ? { quiesced: false } : { quiesced: true, quiescedSince: at };
@@ -413,19 +412,11 @@ export class CoreEngine implements EngineService {
 		};
 	}
 
-	/** 插件目录变了：把新一批同步进**已开的**会话（细目见 `plugin-refresh.ts`）。 */
-	applyPluginAgentTools(): void {
-		applyPluginAgentTools(this.pluginHost);
-	}
-	applyPluginCommandCatalog(): void {
-		applyPluginCommandCatalog(this.pluginHost);
-	}
-	refreshBackgroundServers(): void {
-		refreshBackgroundServers(this.pluginHost);
-	}
-	private pluginToolFilter(clientId: string, conv: Conversation): PluginAgentToolFilter {
-		return pluginToolFilter(this.pluginHost, clientId, conv);
-	}
+	applyPluginAgentTools = (): void => applyPluginAgentTools(this.pluginHost);
+	applyPluginCommandCatalog = (): void => applyPluginCommandCatalog(this.pluginHost);
+	refreshBackgroundServers = (): void => refreshBackgroundServers(this.pluginHost);
+	private pluginToolFilter = (clientId: string, conv: Conversation): PluginAgentToolFilter =>
+		pluginToolFilter(this.pluginHost, clientId, conv);
 
 	/**
 	 * 换语言：整件事归这一条连接的设置面（老 `ClientSession.setLocale()`）——落盘 locale，
@@ -503,17 +494,16 @@ export class CoreEngine implements EngineService {
 	private clearOffline(clientId: string): void {
 		clearOfflineRows(clientId, this.offlineSince, this.offlineTimers);
 	}
-	async takeOverConversation(targetId: string, ownerId: string, convId: string): Promise<boolean> {
-		return executeTakeOverConversation(this.takeoverDeps, targetId, ownerId, convId);
-	}
+	takeOverConversation = (targetId: string, ownerId: string, convId: string): Promise<boolean> =>
+		executeTakeOverConversation(this.takeoverDeps, targetId, ownerId, convId);
 	async dismissConversation(clientId: string, msg: Parameters<typeof executeDismissConversation>[2]): Promise<boolean> {
 		return executeDismissConversation(
 			{
 				runtimes: this.runtimes,
 				sockets: this.sockets,
-				deliverTo: (id, payload) => this.deliverTo(id, payload),
-				cleanupOfflineRuntime: (ownerId, ownerRuntime) => this.cleanupClientRuntime(ownerId, ownerRuntime),
-				notifyExternalRunning: (ownerId) => this.notifyExternalRunning(ownerId),
+				deliverTo: (id, p) => this.deliverTo(id, p),
+				cleanupOfflineRuntime: (oid, ort) => this.cleanupClientRuntime(oid, ort),
+				notifyExternalRunning: (oid) => this.notifyExternalRunning(oid),
 			},
 			clientId,
 			msg,
@@ -525,16 +515,9 @@ export class CoreEngine implements EngineService {
 	async navigateQuestion(targetId: string, id: string): Promise<void> {
 		await navigateQuestion(this.takeoverDeps, targetId, id);
 	}
-	async answerElsewhereQuestion(
-		targetId: string,
-		ownerId: string,
-		id: string,
-		answers: Parameters<typeof answerElsewhereQuestion>[4],
-		cancelled?: boolean,
-		cancelReason?: string,
-	): Promise<void> {
-		answerElsewhereQuestion(this.takeoverDeps, targetId, ownerId, id, answers, cancelled, cancelReason);
-	}
+	answerElsewhereQuestion = (
+		...args: [string, string, string, Parameters<typeof answerElsewhereQuestion>[4], boolean?, string?]
+	) => Promise.resolve(answerElsewhereQuestion(this.takeoverDeps, ...args));
 	private globalInteractionsDeps() {
 		return {
 			runtimes: this.runtimes,
@@ -543,25 +526,17 @@ export class CoreEngine implements EngineService {
 			deliverTo: (cid: string, msg: ServerMessage) => this.deliverTo(cid, msg),
 		};
 	}
-	resolveGlobalQuestion(
-		id: string,
-		answers: Parameters<typeof resolveGlobalQuestion>[2],
-		cancelled?: boolean,
-		cancelReason?: string,
-		owner?: string,
-	): boolean {
-		return resolveGlobalQuestion(this.askWaiters, id, answers, cancelled, cancelReason, owner);
-	}
-	resolveGlobalToolApproval(
+	resolveGlobalQuestion = (
+		...args: [string, Parameters<typeof resolveGlobalQuestion>[2], boolean?, string?, string?]
+	): boolean => resolveGlobalQuestion(this.askWaiters, ...args);
+	resolveGlobalToolApproval = (
 		id: string,
 		decision: "approve" | "deny" | "edit",
 		editedParams?: unknown,
 		reason?: string,
 		_scope?: "once" | "category" | "all",
 		owner?: string,
-	): boolean {
-		return resolveGlobalToolApproval(this.approvalWaiters, id, decision, editedParams, reason, owner);
-	}
+	): boolean => resolveGlobalToolApproval(this.approvalWaiters, id, decision, editedParams, reason, owner);
 	getCapabilities(): AgentEngineCapabilities {
 		return DEFAULT_PI_CAPABILITIES;
 	}
@@ -570,11 +545,7 @@ export class CoreEngine implements EngineService {
 	}
 	private checkParallelWork(clientId: string, conv: Conversation | undefined): void {
 		checkParallelWork(
-			{
-				runtimes: this.runtimes,
-				sockets: this.sockets,
-				deliverTo: (cid, msg) => this.deliverTo(cid, msg),
-			},
+			{ runtimes: this.runtimes, sockets: this.sockets, deliverTo: (cid, msg) => this.deliverTo(cid, msg) },
 			clientId,
 			conv,
 		);
@@ -596,4 +567,26 @@ export class CoreEngine implements EngineService {
 		wakeConversation(this.coordination(), id, text, opts);
 	getConversation = (id: string) => getConversationInfo(this.runtimes, id);
 	releaseSchedulerClient = (taskId: string): void => releaseSchedulerClient(this.coordination(), taskId);
+	scheduledConversationFile = (ownerId: string, convId: string) =>
+		findScheduledConversationFile(this.runtimes, ownerId, convId);
+	private dispatchBackgroundPageCall = (
+		req: import("../contracts/page.js").PageCallRequest,
+		signal: { aborted?: boolean },
+	) => dispatchBackgroundPageCall(this.runtimes, this.sockets, req, signal, this.options.headlessPageCall);
+	openSharedConversation = (
+		viewerId: string,
+		ownerId: string,
+		convId: string,
+		send: FrameSender,
+		options?: { readOnly?: boolean },
+	) => this.sharedViewers.open(viewerId, ownerId, convId, send, this.runtimes, options);
+	closeSharedConversation = (viewerId: string) => this.sharedViewers.close(viewerId, this.runtimes);
+	sharedConversationTarget = (viewerId: string) => this.sharedViewers.target(viewerId, this.runtimes);
+	releaseScheduledConversation = (sessionFile: string) =>
+		releaseScheduledConversation(
+			this.runtimes,
+			this.findSessionOwner(sessionFile),
+			(c, r) => this.cleanupClientRuntime(c, r),
+			() => this.notifyExternalRunning(),
+		);
 }

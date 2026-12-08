@@ -61,6 +61,7 @@ export function buildSnapshotState(rev: number, env: SnapshotEnvView, conv: Snap
 			...(conv.queueEntries ? { entries: conv.queueEntries } : {}),
 		},
 		...(conv.errorMessage ? { errorMessage: conv.errorMessage } : {}),
+		...(conv.retry ? { retry: conv.retry } : {}),
 		// 压缩横幅（#1042）：只在真在压缩时出键；老实现 `compaction: compactionBanner(conv.compaction)` 同一口径。
 		...(conv.compaction ? { compaction: conv.compaction } : {}),
 		...(conv.turnTiming ? { turnTiming: conv.turnTiming } : {}),
@@ -106,5 +107,16 @@ export function createSnapshotBuilders(getView: () => SnapshotView): SnapshotBui
 	return {
 		full,
 		delta: (frame: SnapshotDeltaFrame): ServerMessage => full({ ...frame, reason: frame.reason }),
+	};
+}
+
+/** 旁观只读共享会话的初始快照帧（保持拼帧逻辑收口在快照域）。 */
+export function buildSharedSnapshotFrame(
+	state: UiState,
+	sharedConversation: NonNullable<UiState["sharedConversation"]>,
+): ServerMessage {
+	return {
+		type: "snapshot",
+		state: { ...state, sharedConversation },
 	};
 }

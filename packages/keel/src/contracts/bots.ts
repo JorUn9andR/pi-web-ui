@@ -77,6 +77,9 @@ export interface BotChatPort {
 	/** Bot 会话转录的目录（单源在宿主侧：`<agentDir>/bot-sessions/<botId>`）。 */
 	sessionDir?(botId: string): string;
 
+	/** 开会话前从转录文件头快速读取 Bot 绑定身份（使 `customToolsFor` 阶段即可识别 Bot 会话）。 */
+	resolveTranscriptBot?(sessionFile: string): { id: string } | undefined;
+
 	/**
 	 * 会话打开时绑定 Bot 身份与转录锚点（新建私聊、重开私聊、停用只读、孤儿执行拦截）。
 	 */

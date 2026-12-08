@@ -6,7 +6,18 @@ import {
 	LEGACY_DESKTOP_USER_DATA_NAMES,
 	migrateLegacyDirSync,
 } from "../shared/data-dir.js";
-import { app, BrowserWindow, dialog, ipcMain, session, shell, type IpcMainInvokeEvent } from "electron";
+import {
+	app,
+	BrowserWindow,
+	dialog,
+	ipcMain,
+	Menu,
+	nativeImage,
+	session,
+	shell,
+	Tray,
+	type IpcMainInvokeEvent,
+} from "electron";
 import { ElectronChromeExtensions, setSessionPartitionResolver } from "electron-chrome-extensions";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -341,6 +352,8 @@ let lastServerPort: number | null = null;
 /** 主动停服（重启/更新）期间，退出/错误日志不该再被当成"崩了"。 */
 let stoppingServer = false;
 let mainWin: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let isQuitting = false;
 let browserHost: DesktopBrowserHost | null = null;
 
 /* ── 系统集成：默认浏览器 / 文件关联（注册表细节见 desktop/system-integration.ts） ── */
@@ -1401,11 +1414,59 @@ async function createWindow(): Promise<void> {
 	mainWin.on("always-on-top-changed", (_event, onTop) => {
 		broadcastDesktop("pi-desktop:window-always-on-top-change", onTop);
 	});
+	mainWin.on("close", (event) => {
+		if (!isQuitting) {
+			event.preventDefault();
+			mainWin?.hide();
+		}
+	});
 	mainWin.on("closed", () => {
 		browserHost?.dispose();
 		browserHost = null;
 		mainWin = null;
 	});
+}
+
+function showMainWindow(): void {
+	if (mainWin && !mainWin.isDestroyed()) {
+		if (mainWin.isMinimized()) mainWin.restore();
+		mainWin.show();
+		mainWin.focus();
+		return;
+	}
+	void createWindow();
+}
+
+function resolveTrayIcon(): Electron.NativeImage {
+	for (const rel of [
+		join(here, "..", "web", "dist", "icons", "icon-192.png"),
+		join(here, "..", "web", "public", "icons", "icon-192.png"),
+	]) {
+		if (!existsSync(rel)) continue;
+		const img = nativeImage.createFromPath(rel);
+		if (!img.isEmpty()) return img.resize({ width: 18, height: 18 });
+	}
+	return nativeImage.createEmpty();
+}
+
+function ensureTray(): void {
+	if (tray) return;
+	tray = new Tray(resolveTrayIcon());
+	tray.setToolTip("keel");
+	tray.setContextMenu(
+		Menu.buildFromTemplate([
+			{ label: "打开主窗口 / Show Window", click: () => showMainWindow() },
+			{ type: "separator" },
+			{
+				label: "退出 / Quit",
+				click: () => {
+					isQuitting = true;
+					app.quit();
+				},
+			},
+		]),
+	);
+	tray.on("click", () => showMainWindow());
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -1416,8 +1477,7 @@ if (!app.requestSingleInstanceLock()) {
 } else {
 	app.on("second-instance", (_event, argv, workingDirectory) => {
 		if (mainWin) {
-			if (mainWin.isMinimized()) mainWin.restore();
-			mainWin.focus();
+			showMainWindow();
 		}
 		// 双击关联文件 / 点链接会把目标放在新进程的 argv 里，单实例锁把参数转给这里
 		queueOpenTargets(collectOpenTargets(argv, { cwd: workingDirectory || process.cwd() }));
@@ -1428,6 +1488,7 @@ if (!app.requestSingleInstanceLock()) {
 		try {
 			wireWindowControls();
 			wireSystemIntegration();
+			ensureTray();
 			await createWindow();
 			// 不是从文件/链接启动时这两个数组为空，零成本
 			if (startupOpenTargets.files.length || startupOpenTargets.urls.length) queueOpenTargets(startupOpenTargets);
@@ -1459,13 +1520,18 @@ if (!app.requestSingleInstanceLock()) {
 	});
 }
 
+app.on("before-quit", () => {
+	isQuitting = true;
+});
 app.on("window-all-closed", () => {
-	if (process.platform !== "darwin") app.quit();
+	if (process.platform !== "darwin" && isQuitting) app.quit();
 });
 app.on("activate", () => {
-	if (BrowserWindow.getAllWindows().length === 0) app.quit();
+	showMainWindow();
 });
 app.on("will-quit", () => {
+	tray?.destroy();
+	tray = null;
 	updater?.dispose();
 	updater = null;
 	serverProc?.kill();

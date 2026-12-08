@@ -12,6 +12,18 @@
 
 暂无未发布内容。
 
+## [1.0.0] - 2026-12-08
+
+### Added
+
+- **后台无头浏览器兜底（`HeadlessBrowserFallback`）**：新增 `server/headless-browser.ts`，当后台任务（如定时任务 `scheduler:`）调用 `browser_page` 且当前没有在线桌面端或浏览器桥接连接时，按需懒启动本机 Chrome/Edge/Chromium 并通过原生 CDP 执行页面操作，空闲自动释放。
+- **定时任务会话实时旁观与接管**：内核新增共享旁观会话管理（`packages/keel/src/app/shared-conversation.ts`）与释放接口（`releaseScheduledConversation`），支持在侧栏与定时任务面板直接打开、只读旁观并按需接管定时任务对话；同步将自动重试态（`ConversationRetry` / `auto_retry_start..auto_retry_end`）纳入会话快照。
+
+### Fixed
+
+- **Bot 记忆绑定与通用记忆工具对齐**：修复非 Bot 显式会话在重开转录时的 Bot 绑定解析，统一通用记忆工具与 Bot 记忆工具的目录解析与写入一致性。
+- **桌面端运行态与架构守卫收口**：修复桌面端唤醒与后台页内调用路由，收口 `HeadlessBrowserFallback` 子进程出口至 `spawnChild`、修正 `contracts/snapshot-view.ts` 分层依赖，并将 `core-engine.ts` 与 `engine-sessions.ts` 控制在 600 行边界以内。
+
 ## [0.132.0] - 2026-12-08
 
 ### Added
@@ -2934,7 +2946,8 @@ when?, children?}`，也收 `topbar` / `settings` 这类简写别名）；宿主
 [0.90.1]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.90.1
 [0.90.0]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.90.0
 [0.89.0]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.89.0
-[Unreleased]: https://github.com/xing-shuyin/keel/compare/v0.131.1...main
+[Unreleased]: https://github.com/xing-shuyin/keel/compare/v1.0.0...main
+[1.0.0]: https://github.com/xing-shuyin/keel/releases/tag/v1.0.0
 [0.132.0]: https://github.com/xing-shuyin/keel/releases/tag/v0.132.0
 [0.131.1]: https://github.com/xing-shuyin/keel/releases/tag/v0.131.1
 [0.131.0]: https://github.com/xing-shuyin/keel/releases/tag/v0.131.0

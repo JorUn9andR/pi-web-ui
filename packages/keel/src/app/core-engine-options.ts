@@ -54,6 +54,10 @@ export interface CoreEngineOptions extends HostFaceFactories {
 	 * 实现与判定全在宿主叶子。缺省 = 能力未接，对应工具不注册（不留空壳开关）。
 	 */
 	hostTools?: HostToolPorts;
+	/**
+	 * 无在线桌面端/浏览器连接时，后台会话（如定时任务）调用 `browser_page` 的无头浏览器兜底实现。
+	 */
+	headlessPageCall?: import("../contracts/page.js").PageCallFn;
 	version: string;
 	attach?: boolean;
 	agentDir?: string;

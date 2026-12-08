@@ -188,7 +188,7 @@ export function ConversationRow({
 										// 定时任务的对话不进过户（报告要落回绑定的对话）：走面板那套「查看对话」。
 										panelSend({
 											type: "open_scheduled_conversation",
-											taskId: (elseOwner as string).replace(/^scheduler:/, ""),
+											taskId: (elseOwner as string).replace(/^scheduler:(?:wake-)?/, ""),
 											conversationId: elseConvId as string,
 										});
 										return;

@@ -37,6 +37,27 @@ export interface MemoryToolFactoryOptions {
 	caller: MemoryCaller;
 }
 
+const MEMORY_WRITE_TEXT_KEYS = ["content", "text", "value", "memory", "fact", "note", "body"] as const;
+
+/** 从模型入参中兼容提取写入正文（支持 content / text / value / memory / fact / note / body 等常见键）。 */
+export function pickMemoryWriteText(
+	raw: Record<string, unknown> | null | undefined,
+	preferredKeys: readonly string[] = MEMORY_WRITE_TEXT_KEYS,
+): string | undefined {
+	if (!raw || typeof raw !== "object") return undefined;
+	const seen = new Set<string>();
+	let firstEmpty: string | undefined;
+	for (const key of [...preferredKeys, ...MEMORY_WRITE_TEXT_KEYS]) {
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const val = raw[key];
+		if (typeof val !== "string") continue;
+		if (val.trim().length > 0) return val;
+		if (firstEmpty === undefined) firstEmpty = val;
+	}
+	return firstEmpty;
+}
+
 const VALID_OPS = new Set(["search", "read", "write", "list", "delete"]);
 const VALID_WRITE_MODES = new Set<MemoryWriteMode>(["overwrite", "append", "section"]);
 const VALID_SEARCH_MODES = new Set<MemorySearchMode>(["hybrid", "vector", "fts"]);
@@ -161,7 +182,8 @@ export function makeMemoryTool(service: MemoryService, options: MemoryToolFactor
 					case "write": {
 						const path = String(params.path ?? "").trim();
 						if (!path) return errResult(new Error("op=write requires path."));
-						if (typeof params.content !== "string") return errResult(new Error("op=write requires string content."));
+						const content = pickMemoryWriteText(params as Record<string, unknown>, ["content", "text"]);
+						if (typeof content !== "string") return errResult(new Error("op=write requires string content."));
 						const modeRaw = params.mode ? String(params.mode).trim() : undefined;
 						if (modeRaw && !VALID_WRITE_MODES.has(modeRaw as MemoryWriteMode)) {
 							return errResult(new Error(`Invalid write mode "${modeRaw}". Expected overwrite, append, or section.`));
@@ -170,7 +192,7 @@ export function makeMemoryTool(service: MemoryService, options: MemoryToolFactor
 							{
 								scope: params.scope ?? defaultScope,
 								path,
-								content: params.content,
+								content,
 								mode: modeRaw as MemoryWriteMode | undefined,
 								section: params.section,
 							},

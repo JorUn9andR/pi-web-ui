@@ -63,3 +63,76 @@ export function applyQueueUpdateEvent(conv: Conversation, event: unknown): boole
 	conv.queues.reconcile("followUp", e.followUp ?? []);
 	return true;
 }
+
+/** SDK 的 `auto_retry_start/end` → 对话自动重试态；返回状态是否变化。 */
+export function applySessionRetryEvent(conv: Conversation, event: unknown): boolean {
+	if (!event || typeof event !== "object") return false;
+	const e = event as {
+		type?: unknown;
+		attempt?: unknown;
+		maxAttempts?: unknown;
+		delayMs?: unknown;
+		errorMessage?: unknown;
+	};
+	if (e.type === "auto_retry_start") {
+		return conv.setRetry({
+			attempt: typeof e.attempt === "number" && Number.isFinite(e.attempt) ? e.attempt : 1,
+			maxAttempts: typeof e.maxAttempts === "number" && Number.isFinite(e.maxAttempts) ? e.maxAttempts : 0,
+			delayMs: typeof e.delayMs === "number" && Number.isFinite(e.delayMs) ? e.delayMs : 0,
+			errorMessage: typeof e.errorMessage === "string" ? e.errorMessage : "",
+		});
+	}
+	if (e.type === "auto_retry_end") {
+		return conv.setRetry(null);
+	}
+	return false;
+}
+
+export function subscribeSessionCompactionAndRetry(opts: {
+	session: { subscribe?: (listener: (event: unknown) => void) => () => void };
+	conv: Conversation;
+	sessionFile?: string;
+	compactionMarker?: {
+		mark: (sessionFile: string, state: import("../kernel/conversation/index.js").ConversationCompaction) => unknown;
+		finish: (sessionFile: string) => void;
+	};
+	trackToolEvent: (event: unknown) => void;
+	requestPublish: () => void;
+	requestOwnerPublish: () => void;
+	drainParkedPrompts: () => void;
+}): (() => void) | undefined {
+	return opts.session.subscribe?.((event) => {
+		opts.trackToolEvent(event);
+		if (applyQueueUpdateEvent(opts.conv, event)) return void opts.requestPublish();
+		if (applySessionRetryEvent(opts.conv, event)) return void opts.requestOwnerPublish();
+		if (!applySessionCompactionEvent(opts.conv, event)) return;
+		if (opts.conv.compaction && opts.compactionMarker && opts.sessionFile) {
+			void Promise.resolve(opts.compactionMarker.mark(opts.sessionFile, opts.conv.compaction)).catch(() => {});
+		} else if (!opts.conv.compaction && opts.compactionMarker && opts.sessionFile) {
+			opts.compactionMarker.finish(opts.sessionFile);
+		}
+		opts.requestPublish();
+		if (!opts.conv.compaction) opts.drainParkedPrompts();
+	});
+}
+
+export function bindSessionFileWithNotice(
+	registry: {
+		bindSessionFile: (id: string, file: string) => string | undefined;
+		get: (id: string) => Conversation | undefined;
+	},
+	transport: { isClosed: () => boolean; send: (msg: import("../protocol.js").ServerMessage) => void },
+	conv: Conversation,
+	sessionFile: string,
+): void {
+	// `bindSessionFile` 返回被顶掉的对话（#1040）：同转录换主人时摘掉旧 sessionFile 并通知用户。
+	const displaced = registry.bindSessionFile(conv.id, sessionFile);
+	const previous = displaced ? registry.get(displaced) : undefined;
+	if (!previous || transport.isClosed()) return;
+	transport.send({
+		type: "notice",
+		level: "warning",
+		text: `对话「${previous.meta.title}」的转录已交给「${conv.meta.title}」持有（同一份转录只允许一个持有者）`,
+		textEn: `The transcript of "${previous.meta.title}" is now held by "${conv.meta.title}" (one holder per transcript)`,
+	});
+}
