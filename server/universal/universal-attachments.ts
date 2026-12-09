@@ -5,6 +5,7 @@ import type { PromptAttachment, UiMessage } from "../protocol.js";
 import { readSkillInstruction, type DiscoveredSkill } from "../skill-discovery.js";
 import { isRemoteWorkspaceUri } from "../remote-ssh-service.js";
 import { CLIENT_ID_PATTERN, saveUpload, uploadsRoot } from "../uploads.js";
+import { attachmentCardDetails } from "../../packages/keel/src/contracts/attachment-cards.js";
 
 export function formatUnavailableCanvasReference(att: PromptAttachment): string {
 	const escape = (s: string) =>
@@ -155,16 +156,18 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 			const dataUrl = att.imageData.startsWith("data:")
 				? att.imageData
 				: `data:${att.mimeType || "image/png"};base64,${att.imageData}`;
+			const encoded = dataUrl.slice(dataUrl.indexOf(",") + 1);
 			out.push({
 				id: cardId,
 				role: "custom",
 				customType: "file",
 				timestamp,
 				content: [{ type: "image", dataUrl }],
-				details: {
+				details: attachmentCardDetails({
+					kind: "image",
 					name: att.name || "image.png",
-					mode: "reference",
-				},
+					size: Buffer.byteLength(encoded, "base64"),
+				}),
 			});
 			continue;
 		}
@@ -176,10 +179,7 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 				customType: "file",
 				timestamp,
 				content: [{ type: "text", text: att.quote.text }],
-				details: {
-					mode: "quote",
-					quote: att.quote,
-				},
+				details: attachmentCardDetails({ kind: "quote", quote: att.quote }),
 			});
 			continue;
 		}
@@ -191,28 +191,34 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 				customType: "file",
 				timestamp,
 				content: [{ type: "text", text: `<browser-page url="${att.path}" title="${att.name || att.path}" />` }],
-				details: {
-					name: att.name || att.path,
-					path: att.path,
-					mode: "page",
-				},
+				details: attachmentCardDetails({
+					kind: "page",
+					url: att.path,
+					title: att.name || att.path,
+				}),
 			});
 			continue;
 		}
 
 		if (att.uploadPath) {
+			let size = Number.isFinite(att.size) ? att.size : undefined;
+			if (size === undefined) {
+				try {
+					size = statSync(att.uploadPath).size;
+				} catch {}
+			}
 			out.push({
 				id: cardId,
 				role: "custom",
 				customType: "file",
 				timestamp,
 				content: [{ type: "text", text: `<file path="${att.uploadPath}" />` }],
-				details: {
+				details: attachmentCardDetails({
+					kind: "upload",
 					name: att.name || basename(att.uploadPath),
 					path: att.uploadPath,
-					mode: "reference",
-					isDir: false,
-				},
+					...(size !== undefined ? { size } : {}),
+				}),
 			});
 			continue;
 		}
@@ -224,16 +230,66 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 				customType: "file",
 				timestamp,
 				content: [{ type: "text", text: formatUnavailableCanvasReference(att) }],
-				details: { mode: "canvas", path: att.path, name: att.name || att.path, title: att.name || att.path },
+				details: attachmentCardDetails({
+					kind: "canvas",
+					graphId: att.path,
+					title: att.name || att.path,
+				}),
 			});
+			continue;
+		}
+		if (att.mode === "conversation") {
+			const conversationId =
+				typeof att.conversationId === "string" && att.conversationId.trim() ? att.conversationId.trim() : undefined;
+			const sessionPath =
+				typeof att.sessionPath === "string" && att.sessionPath.trim() ? att.sessionPath.trim() : undefined;
+			if (conversationId || sessionPath) {
+				const name = att.name || conversationId || sessionPath || "conversation";
+				out.push({
+					id: cardId,
+					role: "custom",
+					customType: "file",
+					timestamp,
+					content: [
+						{
+							type: "text",
+							text: `<conversation-ref ${conversationId ? `id="${conversationId}"` : `path="${sessionPath}"`} title="${name}" />`,
+						},
+					],
+					details: attachmentCardDetails({
+						kind: "conversation",
+						name,
+						...(conversationId ? { conversationId } : {}),
+						...(sessionPath ? { sessionPath } : {}),
+					}),
+				});
+			}
+			continue;
+		}
+		if (att.mode === "terminal") {
+			const terminalId = typeof att.terminalId === "string" ? att.terminalId.trim() : "";
+			if (terminalId) {
+				const name = att.name || terminalId;
+				out.push({
+					id: cardId,
+					role: "custom",
+					customType: "file",
+					timestamp,
+					content: [{ type: "text", text: `<terminal-ref id="${terminalId}" title="${name}" />` }],
+					details: attachmentCardDetails({ kind: "terminal", terminalId, title: name }),
+				});
+			}
 			continue;
 		}
 		if (att.path) {
 			const isLines = att.mode === "lines" && att.lines;
 			let isDir = false;
+			let size: number | undefined;
 			try {
 				if (existsSync(att.path)) {
-					isDir = statSync(att.path).isDirectory();
+					const status = statSync(att.path);
+					isDir = status.isDirectory();
+					if (!isDir) size = status.size;
 				}
 			} catch {}
 			const text = isLines
@@ -248,13 +304,15 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 				customType: "file",
 				timestamp,
 				content: [{ type: "text", text }],
-				details: {
-					name: att.name || basename(att.path),
-					path: att.path,
-					mode: isLines ? "lines" : "reference",
-					isDir,
-					...(isLines ? { startLine: att.lines!.start, endLine: att.lines!.end } : {}),
-				},
+				details: isDir
+					? attachmentCardDetails({ kind: "folder", name: att.name || basename(att.path), path: att.path })
+					: attachmentCardDetails({
+							kind: "file",
+							name: att.name || basename(att.path),
+							path: att.path,
+							...(size !== undefined ? { size } : {}),
+							...(isLines ? { lines: att.lines! } : {}),
+						}),
 			});
 		}
 	}

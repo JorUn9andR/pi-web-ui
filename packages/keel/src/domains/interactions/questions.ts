@@ -45,8 +45,9 @@ const SEND_FAILED_REASON = "提问帧发送失败";
 const ABORTED_REASON = "提问已中止";
 
 /** 取消结果：没给理由就不塞 `reason`（协议里它是可选项，不编空串）。 */
-function cancelled(reason?: string): QuestionResult {
-	return reason === undefined || reason === "" ? { cancelled: true } : { cancelled: true, reason };
+function cancelled(reason?: string, userNote = false): QuestionResult {
+	if (reason === undefined || reason === "") return { cancelled: true };
+	return userNote ? { cancelled: true, reason, userNote: true } : { cancelled: true, reason };
 }
 
 function deferred<T>(): { promise: Promise<T>; settle: (value: T) => void } {
@@ -151,7 +152,8 @@ export function createAskUserWaiter(input: {
 		},
 
 		answer(id: string, answers: QuestionAnswer[], cancelledFlag?: boolean, cancelReason?: string): boolean {
-			return settleEntry(id, cancelledFlag ? cancelled(cancelReason) : answers);
+			const note = (cancelReason ?? "").trim();
+			return settleEntry(id, cancelledFlag ? cancelled(cancelReason, note.length > 0) : answers);
 		},
 
 		pendingForSnapshot(conversationId: string): Array<{ id: string; questions: UiQuestion[] }> {

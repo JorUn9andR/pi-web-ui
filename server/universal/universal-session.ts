@@ -40,7 +40,10 @@ import type {
 	PlanState,
 	PlanStep,
 	AgentEngineCapabilities,
+	QueuedPromptAttachment,
 } from "../protocol.js";
+import type { ComposerDraftValue } from "../../packages/keel/src/composer-drafts.js";
+import { normalizeDraftAttachments } from "../../packages/keel/src/composer-drafts.js";
 import { PlanStore } from "../../packages/keel/src/domains/goals/plan-store.js";
 import { FilesService } from "../files-service.js";
 import { uploadLimitBytes } from "../payload-limits.js";
@@ -214,6 +217,13 @@ function buildRebuiltContext(messages: readonly UiMessage[]): string {
 	}
 	return `Previous conversation context:\n${joined}`;
 }
+
+/**
+ * A browser refresh or a short network drop detaches the last sink for a moment. Pending
+ * approvals/questions wait this long for a reattach instead of being denied/cancelled at
+ * once. A session that never had a client (plugin:/scheduler: runs) still fails fast.
+ */
+const DETACHED_CLIENT_GRACE_MS = 30_000;
 
 /**
  * `argumentsText` 字段本身：没有入参时**不写这个键**（`{}` 会让「无参」与「参数没送到」同形，#1136）。
@@ -459,11 +469,20 @@ export class UniversalSession implements DispatchSession {
 	private engineActive = false;
 	private rev = 1;
 	private version = 1;
-	private activeConvId: string;
+	// 只由 `activateConversation()` / 少数建新对话的路径写入（构造器里必然写一次，TS 看不到方法内的赋值）。
+	private activeConvId = "";
 	private conversations = new Map<string, UniversalConversation>();
 	private readonly conversationDrivers = new Map<string, BaseAgentDriver>();
 	private readonly activeTurns = new Map<string, ActiveUniversalTurn>();
 	private readonly conversationAborts = new Map<string, Promise<void>>();
+	/** `session/load` replays in flight / already done, keyed by root conv + driver session. */
+	private readonly acpReplayInFlight = new Set<string>();
+	private readonly acpReplayAttempts = new Set<string>();
+	/** Prompts wait for an in-flight replay so they do not race the transient ACP run. */
+	private readonly acpReplayPromises = new Map<string, Promise<unknown>>();
+	/** Debounce: switching through rows should not spawn a replay per intermediate chat. */
+	private acpReplayTimer: NodeJS.Timeout | null = null;
+	private acpReplayPending: string | null = null;
 
 	public get isStreaming(): boolean {
 		return this.activeTurns.has(this.activeConvId);
@@ -476,8 +495,19 @@ export class UniversalSession implements DispatchSession {
 	/** Engine permission requests awaiting a human answer: approval id -> request info. */
 	private readonly pendingApprovals = new Map<
 		string,
-		{ requestId: string; toolName: string; driver?: BaseAgentDriver; conversationId?: string }
+		{
+			requestId: string;
+			toolName: string;
+			driver?: BaseAgentDriver;
+			conversationId?: string;
+			/** Re-sent to a sink that attaches after a refresh, so the dialog survives the gap. */
+			frame: Extract<ServerMessage, { type: "tool_approval_pending" }>;
+		}
 	>();
+	/** The last browser went away: hold approvals/questions briefly for a reconnect. */
+	private detachGraceTimer: NodeJS.Timeout | null = null;
+	private detachGraceExpired = false;
+	private everAttached = false;
 	/** Auto-deny timers for approvals nobody may answer (unattended runs). */
 	private readonly approvalTimers = new Map<string, NodeJS.Timeout>();
 	private readonly pendingPageCalls = new Map<
@@ -492,7 +522,7 @@ export class UniversalSession implements DispatchSession {
 	private phoneCallSeq = 0;
 	private readonly askWaiter: AskUserWaiter;
 	private readonly questionCreatedAt = new Map<string, number>();
-	private readonly sessionDrafts = new Map<string, { text: string; ts: number }>();
+	private readonly sessionDrafts = new Map<string, ComposerDraftValue>();
 
 	private readonly engine: ToolBridgeEngineId;
 	private readonly planStore: PlanStore;
@@ -594,6 +624,7 @@ export class UniversalSession implements DispatchSession {
 		this.claimStore = opts.claimStore;
 		this.parallelPeersProvider = opts.parallelPeersProvider;
 		this.sinks.add(opts.send);
+		this.everAttached = true;
 		this.store = opts.store;
 		this.planStore = opts.planStore ?? new PlanStore();
 		this.stateStore = opts.stateStore;
@@ -905,22 +936,22 @@ export class UniversalSession implements DispatchSession {
 			// 「另一处」行里能看到被占的那条，需要时再接手。
 			const free = existing.find((c) => !c.isSubagent && !opts.isHeldElsewhere?.(c.id));
 			if (free) {
-				this.activeConvId = free.id;
+				this.conversationDrivers.set(free.id, this.driver);
+				this.activateConversation(free);
 			} else {
 				const initialConv = this.createEmptyConversation("新对话");
-				this.activeConvId = initialConv.id;
-				this.conversations.set(initialConv.id, initialConv);
+				this.conversationDrivers.set(initialConv.id, this.driver);
+				this.activateConversation(initialConv);
 			}
 		} else {
 			const initialConv = this.createEmptyConversation("新对话");
-			this.activeConvId = initialConv.id;
-			this.conversations.set(initialConv.id, initialConv);
+			this.conversationDrivers.set(initialConv.id, this.driver);
+			this.activateConversation(initialConv);
 		}
 
 		if (typeof this.stateStore?.remember === "function" && this.cwd) {
 			this.stateStore.remember(this.clientId, this.cwd, { promote: false, clearTombstone: false });
 		}
-		this.conversationDrivers.set(this.activeConvId, this.driver);
 
 		if (this.driver instanceof CodexDriver) {
 			void probeCodex()
@@ -1136,6 +1167,9 @@ export class UniversalSession implements DispatchSession {
 
 	attachSink(send: (msg: ServerMessage) => void): void {
 		this.sinks.add(send);
+		this.everAttached = true;
+		this.detachGraceExpired = false;
+		this.clearDetachGrace();
 		this.pushClaudePermission();
 		this.pushSettings();
 		void this.pushSlashCommands();
@@ -1152,10 +1186,52 @@ export class UniversalSession implements DispatchSession {
 		this.flushSnapshot();
 		this.pushQuestionQueue();
 		this.uiBridge.syncCurrent(); // 新 sink 没有基线：把当前这一屏的 statuses / widgets 补一遍（纯投影）
+		this.pushPendingApprovals(send);
 	}
 
 	detachSink(send: (msg: ServerMessage) => void): void {
 		this.sinks.delete(send);
+		if (this.sinks.size > 0 || this.disposed) return;
+		// A refresh closes the old socket and reconnects a moment later. Keep pending
+		// interactions answerable for a short grace instead of denying them immediately.
+		this.armDetachGrace();
+	}
+
+	private armDetachGrace(): void {
+		this.clearDetachGrace();
+		this.detachGraceExpired = false;
+		this.detachGraceTimer = setTimeout(() => {
+			this.detachGraceTimer = null;
+			if (this.disposed || this.sinks.size > 0) return;
+			this.detachGraceExpired = true;
+			this.denyPendingApprovals("no attached client");
+			this.cancelPendingQuestions("no attached client");
+		}, DETACHED_CLIENT_GRACE_MS);
+		this.detachGraceTimer.unref?.();
+	}
+
+	private clearDetachGrace(): void {
+		if (this.detachGraceTimer) clearTimeout(this.detachGraceTimer);
+		this.detachGraceTimer = null;
+	}
+
+	/** No sink right now, but this session had one and the gap is still inside the grace. */
+	private canWaitForDetachedClient(): boolean {
+		return this.sinks.size === 0 && this.everAttached && !this.detachGraceExpired && !this.disposed;
+	}
+
+	/** Re-send outstanding approvals to a sink that just (re)attached, e.g. after a refresh. */
+	private pushPendingApprovals(send: (msg: ServerMessage) => void): void {
+		for (const entry of this.pendingApprovals.values()) {
+			try {
+				send(entry.frame);
+			} catch {}
+		}
+	}
+
+	private cancelPendingQuestions(reason: string): void {
+		const conversations = new Set(this.askWaiter.list().map((item) => item.conversationId));
+		for (const conversationId of conversations) this.askWaiter.cancelConversation(conversationId, reason);
 	}
 
 	sinkCount(): number {
@@ -1165,7 +1241,11 @@ export class UniversalSession implements DispatchSession {
 	private askUserForConversation(conversationId: string): AskUserPort {
 		return {
 			askUser: async (questions, signal): Promise<QuestionResult> => {
-				if (this.sinks.size === 0) return { cancelled: true, reason: "No attached client" };
+				// During a refresh gap the question is queued (and re-pushed on attach); only a
+				// session that never had a client fails fast.
+				if (this.sinks.size === 0 && !this.canWaitForDetachedClient()) {
+					return { cancelled: true, reason: "No attached client" };
+				}
 				if (this.stateStore?.getSettingsSnapshot(this.clientId)?.questionnaireEnabled === false)
 					return { cancelled: true, reason: "Questionnaire disabled" };
 				const timeoutSeconds = this.stateStore?.getSettingsSnapshot(this.clientId)?.questionTimeoutSeconds ?? 0;
@@ -1424,8 +1504,7 @@ export class UniversalSession implements DispatchSession {
 		if (!conv) return false;
 		if (normalizePathKey(conv.cwd ?? this.cwd) !== normalizePathKey(this.cwd)) return false;
 		conv.cwd = conv.cwd ?? this.cwd;
-		this.conversations.set(conv.id, conv);
-		this.activeConvId = conv.id;
+		this.activateConversation(conv);
 		this.emitConversations();
 		this.flushSnapshot(true);
 		void this.refreshSessions();
@@ -1560,6 +1639,15 @@ export class UniversalSession implements DispatchSession {
 				);
 				await this.abortConversation(targetConv.id);
 			}
+		}
+		// A historical conversation may still be replaying its native children; the
+		// transient ACP run owns the driver, so wait instead of failing "already running".
+		const pendingReplay = this.acpReplayPromises.get(targetConv.id);
+		if (pendingReplay) {
+			try {
+				await pendingReplay;
+			} catch {}
+			if (this.disposed || this.conversationAborts.has(targetConv.id)) return;
 		}
 
 		const slash = parseSlash(text);
@@ -2366,7 +2454,21 @@ export class UniversalSession implements DispatchSession {
 		},
 	): void {
 		const id = `${opts?.idPrefix ?? ""}${requestId}`;
-		if (this.sinks.size === 0) {
+		const convId = opts?.conversationId;
+		const frame: Extract<ServerMessage, { type: "tool_approval_pending" }> = {
+			type: "tool_approval_pending",
+			id,
+			toolCallId: `tc-${requestId}`,
+			toolName,
+			params,
+			reason: opts?.reason ?? "",
+			reasonEn: opts?.reasonEn ?? "",
+			scopeless: true,
+			...(opts?.conversationTitle ? { conversationTitle: opts.conversationTitle } : {}),
+			...(convId ? { conversationId: convId } : {}),
+			...(opts?.suggestions ? { suggestions: opts.suggestions } : {}),
+		};
+		if (this.sinks.size === 0 && !this.canWaitForDetachedClient()) {
 			void driver.respondApproval(requestId, "deny", undefined, "no attached client");
 			this.emitNotice(
 				"warning",
@@ -2375,7 +2477,13 @@ export class UniversalSession implements DispatchSession {
 			);
 			return;
 		}
-		this.pendingApprovals.set(id, { requestId, toolName, driver, conversationId: opts?.conversationId });
+		this.pendingApprovals.set(id, {
+			requestId,
+			toolName,
+			driver,
+			conversationId: opts?.conversationId,
+			frame,
+		});
 		const timeoutMs = unattendedApprovalTimeoutMs(this.clientId);
 		if (timeoutMs !== null) {
 			const timer = setTimeout(() => {
@@ -2394,20 +2502,7 @@ export class UniversalSession implements DispatchSession {
 			timer.unref?.();
 			this.approvalTimers.set(id, timer);
 		}
-		const convId = opts?.conversationId;
-		this.send({
-			type: "tool_approval_pending",
-			id,
-			toolCallId: `tc-${requestId}`,
-			toolName,
-			params,
-			reason: opts?.reason ?? "",
-			reasonEn: opts?.reasonEn ?? "",
-			scopeless: true,
-			...(opts?.conversationTitle ? { conversationTitle: opts.conversationTitle } : {}),
-			...(convId ? { conversationId: convId } : {}),
-			...(opts?.suggestions ? { suggestions: opts.suggestions } : {}),
-		});
+		this.send(frame);
 	}
 
 	resolveToolApproval(
@@ -2579,8 +2674,7 @@ export class UniversalSession implements DispatchSession {
 			conv = this.conversations.get(id) ?? conv;
 		}
 		if (conv) {
-			this.conversations.set(conv.id, conv);
-			this.activeConvId = conv.id;
+			this.activateConversation(conv);
 		} else {
 			this.emitNotice(
 				"warning",
@@ -2726,11 +2820,9 @@ export class UniversalSession implements DispatchSession {
 				(c) => normalizePathKey(c.cwd ?? this.cwd) === normalizePathKey(this.cwd) && !c.isSubagent,
 			);
 			if (remaining.length > 0) {
-				this.activeConvId = remaining[0].id;
+				this.activateConversation(remaining[0]);
 			} else {
-				const blank = this.createEmptyConversation("新对话", false);
-				this.conversations.set(blank.id, blank);
-				this.activeConvId = blank.id;
+				this.activateConversation(this.createEmptyConversation("新对话", false));
 			}
 		}
 
@@ -2798,9 +2890,9 @@ export class UniversalSession implements DispatchSession {
 			);
 			const nonSubagents = curConvs.filter((c) => !c.isSubagent);
 			if (nonSubagents.length > 0) {
-				this.activeConvId = nonSubagents[0].id;
+				this.activateConversation(nonSubagents[0]);
 			} else if (curConvs.length > 0) {
-				this.activeConvId = curConvs[0].id;
+				this.activateConversation(curConvs[0]);
 			} else {
 				await this.newChat();
 				return;
@@ -2847,11 +2939,12 @@ export class UniversalSession implements DispatchSession {
 		}
 	}
 
-	saveDraft(sessionId: string, text: string, ts: number): void {
-		if (!text) {
+	saveDraft(sessionId: string, text: string, ts: number, attachments?: QueuedPromptAttachment[]): void {
+		const refs = normalizeDraftAttachments(attachments);
+		if (!text && refs.length === 0) {
 			this.sessionDrafts.delete(sessionId);
 		} else {
-			this.sessionDrafts.set(sessionId, { text, ts: ts || Date.now() });
+			this.sessionDrafts.set(sessionId, { text, attachments: refs, ts: ts || Date.now() });
 		}
 	}
 
@@ -3547,17 +3640,15 @@ export class UniversalSession implements DispatchSession {
 						this.conversations.set(conv.id, conv);
 					}
 				}
-				this.activeConvId = existing[0].id;
+				this.activateConversation(this.conversations.get(existing[0].id) ?? existing[0]);
 			} else {
 				const inMemForCwd = Array.from(this.conversations.values()).filter(
 					(c) => normalizePathKey(c.cwd ?? this.cwd) === normalizePathKey(this.cwd),
 				);
 				if (inMemForCwd.length > 0) {
-					this.activeConvId = inMemForCwd[0].id;
+					this.activateConversation(inMemForCwd[0]);
 				} else {
-					const initialConv = this.createEmptyConversation("新对话");
-					this.activeConvId = initialConv.id;
-					this.conversations.set(initialConv.id, initialConv);
+					this.activateConversation(this.createEmptyConversation("新对话"));
 				}
 			}
 
@@ -5063,6 +5154,118 @@ export class UniversalSession implements DispatchSession {
 		};
 	}
 
+	/**
+	 * 让某条（可能来自存储的）对话成为当前对话——**所有会落到历史会话上的路径都走这里**。
+	 *
+	 * 原生子会话不落盘，从存储读回来的对话在内存里没有子行；重放必须在「它变成当前对话」这一处
+	 * 排队，而不是在每个赋值 `activeConvId` 的调用点各补一次（漏一处就是「打开历史对话看不到子代理」）。
+	 * 抖动的 250ms 顺带把「连点几条历史」合并成最后一条。
+	 */
+	private activateConversation(conv: UniversalConversation): void {
+		this.conversations.set(conv.id, conv);
+		this.activeConvId = conv.id;
+		this.scheduleAcpReplay(conv.id);
+	}
+
+	/** Native child conversation ids the saved root transcript's synthesized cards point at. */
+	private expectedAcpChildConvIds(conv: UniversalConversation): Set<string> {
+		const ids = new Set<string>();
+		for (const message of conv.messages) {
+			for (const block of message.content) {
+				if (block.type !== "toolCall" || block.name !== CONVERSATION_TOOL_NAME) continue;
+				const text = block.argumentsText;
+				if (typeof text !== "string" || !text.includes("acp-sa-")) continue;
+				try {
+					const args = JSON.parse(text) as { convId?: unknown };
+					if (typeof args.convId === "string" && args.convId.startsWith("acp-sa-")) ids.add(args.convId);
+				} catch {}
+			}
+		}
+		return ids;
+	}
+
+	private scheduleAcpReplay(convId: string): void {
+		if (this.disposed) return;
+		if (this.acpReplayTimer) clearTimeout(this.acpReplayTimer);
+		this.acpReplayPending = convId;
+		this.acpReplayTimer = setTimeout(() => {
+			this.acpReplayTimer = null;
+			const id = this.acpReplayPending;
+			this.acpReplayPending = null;
+			if (id) this.maybeReplayAcpSubagents(id);
+		}, 250);
+		this.acpReplayTimer.unref?.();
+	}
+
+	/**
+	 * A historical root conversation references native child rows that no longer exist in
+	 * memory (children are ephemeral). Rebuild them once from `session/load` replay, without
+	 * starting a prompt turn. Skipped while the conversation runs, when the rows are still
+	 * live, when the engine is not ACP, and after one successful/failed attempt per session.
+	 */
+	private maybeReplayAcpSubagents(convId: string): void {
+		if (this.disposed) return;
+		const conv = this.conversations.get(convId);
+		if (!conv || conv.isSubagent || !conv.driverSessionId) return;
+		if (this.activeTurns.has(conv.id)) return;
+		const expected = this.expectedAcpChildConvIds(conv);
+		if (expected.size === 0) return;
+		for (const id of expected) {
+			if (this.conversations.has(id)) return; // rows are still live: nothing to rebuild
+		}
+		const key = `${conv.id}:${conv.driverSessionId}`;
+		if (this.acpReplayInFlight.has(key) || this.acpReplayAttempts.has(key)) return;
+		const known = this.conversationDrivers.get(conv.id) ?? this.driver;
+		if (known.capabilities.supportsSubagents !== true) return;
+		const driver = this.conversationDriver(conv);
+		if (driver.capabilities.supportsSubagents !== true) return;
+		const isCurrent = () => !this.disposed && this.conversations.has(conv.id);
+		const sink: AgentEventSink = {
+			onTextDelta: () => {},
+			onThinkingDelta: () => {},
+			onToolStart: () => {},
+			onToolUpdate: () => {},
+			onToolEnd: () => {},
+			onTurnComplete: () => {},
+			onError: () => {},
+			supportsApproval: false,
+			onSubagentReset: () => {
+				if (isCurrent()) this.removeAcpSubagentConversations(conv.id);
+			},
+			onSubagentSpawned: (info) => {
+				if (!isCurrent()) return undefined;
+				const childConv = this.ensureAcpSubagentConversation(conv, info);
+				return this.createAcpSubagentSink(childConv, info, isCurrent, null);
+			},
+			// The root transcript is keel's own store; replay views must not duplicate it.
+			onSubagentMessage: () => {},
+		};
+		const replay = driver.replaySession?.(conv.driverSessionId, sink);
+		if (!replay) return;
+		this.acpReplayAttempts.add(key);
+		this.acpReplayInFlight.add(key);
+		const tracked = replay
+			.then((ok) => {
+				this.acpReplayInFlight.delete(key);
+				if (ok) {
+					this.emitConversations();
+					this.flushSnapshot();
+					return;
+				}
+				this.acpReplayAttempts.delete(key);
+				this.removeAcpSubagentConversations(conv.id);
+			})
+			.catch(() => {
+				this.acpReplayInFlight.delete(key);
+				this.acpReplayAttempts.delete(key);
+				this.removeAcpSubagentConversations(conv.id);
+			})
+			.finally(() => {
+				if (this.acpReplayPromises.get(conv.id) === tracked) this.acpReplayPromises.delete(conv.id);
+			});
+		this.acpReplayPromises.set(conv.id, tracked);
+	}
+
 	/** Discard the in-memory children of a conversation before its history is replayed. */
 	private removeAcpSubagentConversations(rootConvId: string): void {
 		const remove = new Set<string>();
@@ -5082,6 +5285,7 @@ export class UniversalSession implements DispatchSession {
 			this.conversations.delete(id);
 			this.uiBridge.release(id);
 		}
+		// 不走 `activateConversation`：这里是重放/新回合开始前的清场，再排一次重放只会自己打自己。
 		if (remove.has(this.activeConvId)) this.activeConvId = rootConvId;
 		this.emitConversations();
 		this.flushSnapshot();
@@ -5835,6 +6039,12 @@ export class UniversalSession implements DispatchSession {
 
 	dispose(): void {
 		this.disposed = true;
+		this.clearDetachGrace();
+		if (this.acpReplayTimer) {
+			clearTimeout(this.acpReplayTimer);
+			this.acpReplayTimer = null;
+		}
+		this.acpReplayPending = null;
 		for (const item of this.askWaiter.list()) {
 			this.askWaiter.cancelConversation(item.conversationId, "Session disposed");
 		}

@@ -21,7 +21,59 @@ describe("uploads for native CLI engines", () => {
 		expect(att.uploadPath).toContain(join(dataDir, "uploads", "c1"));
 		expect(fs.readFileSync(att.uploadPath!, "utf8")).toBe("hello");
 		const [card] = createAttachmentUiMessages([att], 1);
-		expect(card.details).toMatchObject({ name: "notes.txt", path: att.uploadPath, mode: "reference" });
+		expect(card.details).toMatchObject({
+			name: "notes.txt",
+			path: att.uploadPath,
+			mode: "reference",
+			size: 5,
+			upload: true,
+		});
+	});
+
+	it("carries size for workspace file references so the card does not show an empty size", () => {
+		const cwd = fs.mkdtempSync(join(tmpdir(), "pi-univ-files-"));
+		dirs.push(cwd);
+		const file = join(cwd, "notes.md");
+		fs.writeFileSync(file, "hello");
+		const [card] = createAttachmentUiMessages([{ path: file, name: "notes.md", mode: "reference" }], 2);
+		expect(card.details).toMatchObject({ name: "notes.md", path: file, mode: "reference", size: 5 });
+	});
+
+	it("renders inline images as expandable image cards (not dead reference cards)", () => {
+		const png = Buffer.alloc(10, 7).toString("base64");
+		const [card] = createAttachmentUiMessages(
+			[{ path: "", name: "shot.png", imageData: `data:image/png;base64,${png}` }],
+			1,
+		);
+		expect(card.details).toMatchObject({ name: "shot.png", mode: "image", size: 10 });
+		expect(card.content).toEqual([{ type: "image", dataUrl: `data:image/png;base64,${png}` }]);
+
+		const bare = Buffer.alloc(5, 1).toString("base64");
+		const [bareCard] = createAttachmentUiMessages(
+			[{ path: "", imageData: bare, mimeType: "image/jpeg", name: "a.jpg" }],
+			2,
+		);
+		expect(bareCard.details).toMatchObject({ name: "a.jpg", mode: "image", size: 5 });
+		expect(bareCard.content).toEqual([{ type: "image", dataUrl: `data:image/jpeg;base64,${bare}` }]);
+	});
+
+	it("emits one previewable card per inline image, even with duplicate names", () => {
+		const a = Buffer.alloc(3, 1).toString("base64");
+		const b = Buffer.alloc(4, 2).toString("base64");
+		const cards = createAttachmentUiMessages(
+			[
+				{ path: "", name: "image.png", imageData: `data:image/png;base64,${a}` },
+				{ path: "", name: "image.png", imageData: `data:image/png;base64,${b}` },
+				{ path: "", name: "third.webp", imageData: `data:image/webp;base64,${a}` },
+				// 名字/扩展名不参与判定：有 imageData 就是图片卡。
+				{ path: "", name: "not-an-image.txt", imageData: `data:image/png;base64,${a}` },
+			],
+			7,
+		);
+		expect(cards).toHaveLength(4);
+		expect(new Set(cards.map((card) => card.id)).size).toBe(4);
+		expect(cards.map((card) => (card.details as { mode?: string }).mode)).toEqual(["image", "image", "image", "image"]);
+		expect(cards.map((card) => (card.details as { size?: number }).size)).toEqual([3, 4, 3, 3]);
 	});
 
 	it("keeps small supported images inline, turns oversized/unsupported ones into files", () => {
@@ -93,4 +145,48 @@ describe("canvas attachments in other engines", () => {
 			expect(result.detectedAttachments).toEqual([{ path: "other.txt", name: "other.txt", mode: "reference" }]);
 		},
 	);
+});
+
+describe("conversation and terminal references in other engines", () => {
+	it("renders conversation and terminal references as cards", () => {
+		const cards = createAttachmentUiMessages(
+			[
+				{ path: "", mode: "conversation", name: "Other chat", conversationId: "conv-9" },
+				{ path: "", mode: "conversation", name: "By path", sessionPath: "/tmp/session.jsonl" },
+				{ path: "", mode: "terminal", name: "dev server", terminalId: "term-1" },
+			],
+			5,
+		);
+		expect(cards).toHaveLength(3);
+		expect(cards[0].details).toMatchObject({
+			name: "Other chat",
+			path: "conv-9",
+			mode: "conversation",
+			conversationId: "conv-9",
+		});
+		expect(cards[1].details).toMatchObject({
+			name: "By path",
+			path: "/tmp/session.jsonl",
+			mode: "conversation",
+			sessionPath: "/tmp/session.jsonl",
+		});
+		expect(cards[2].details).toMatchObject({
+			name: "dev server",
+			path: "",
+			mode: "terminal",
+			terminalId: "term-1",
+		});
+	});
+
+	it("skips conversation and terminal references without an id", () => {
+		expect(
+			createAttachmentUiMessages(
+				[
+					{ path: "", mode: "conversation", name: "missing" },
+					{ path: "", mode: "terminal", name: "missing" },
+				],
+				6,
+			),
+		).toEqual([]);
+	});
 });

@@ -544,6 +544,181 @@ describe("Universal Agent 底座体系单测", () => {
 			session.dispose();
 		});
 
+		it("切到历史对话时用 session/load 重放重建原生子代理行，且只重放一次", async () => {
+			const store = new UniversalSessionStore(tempDir);
+			const saved: UniversalConversation = {
+				id: "conv-native-old",
+				cwd: tempDir,
+				title: "Old native",
+				driverSessionId: "root-old",
+				createdAt: 1000,
+				updatedAt: 1000,
+				messages: [
+					{
+						id: "a-old",
+						role: "assistant",
+						timestamp: 1000,
+						content: [
+							{
+								type: "toolCall",
+								id: "sa-child-1",
+								name: "conversation",
+								argumentsText: JSON.stringify({
+									action: "spawn",
+									prompt: "",
+									type: "explore",
+									convId: "acp-sa-child-1",
+								}),
+							},
+						],
+					},
+				],
+			};
+			await store.saveConversation(tempDir, saved);
+
+			class ReplayMockDriver extends MockAgentDriver {
+				readonly replayed: string[] = [];
+				override readonly capabilities = {
+					supportsTreeFork: false,
+					supportsHistoryEdit: false,
+					supportsToolPromptOverride: false,
+					supportsModelSwitch: true,
+					supportsThinkingLevels: true,
+					supportsSubagents: true,
+				};
+
+				override async replaySession(sessionId: string, sink: AgentEventSink): Promise<boolean> {
+					this.replayed.push(sessionId);
+					sink.onSubagentReset?.();
+					const info = {
+						sessionId: "child-1",
+						parentSessionId: sessionId,
+						title: "Old child",
+						description: "explore",
+						capabilities: { cancel: true },
+						replaying: true,
+						state: { state: "idle", stopReason: "end_turn" },
+					};
+					const child = sink.onSubagentSpawned?.(info);
+					child?.onTextDelta("replayed child");
+					child?.onState(info);
+					return true;
+				}
+			}
+
+			const driver = new ReplayMockDriver(tempDir);
+			const sent: ServerMessage[] = [];
+			const session = new UniversalSession({
+				clientId: "test-native-replay",
+				cwd: tempDir,
+				send: (msg) => sent.push(msg),
+				store,
+				driver,
+			});
+
+			await vi.waitFor(() => expect(driver.replayed).toEqual(["root-old"]));
+			const frame = sent.filter((m) => m.type === "conversations").at(-1) as
+				Extract<ServerMessage, { type: "conversations" }> | undefined;
+			const childSummary = frame?.conversations.find((c) => c.id === "acp-sa-child-1");
+			expect(childSummary).toMatchObject({
+				isSubagent: true,
+				parentId: "conv-native-old",
+				readOnly: true,
+				isStreaming: false,
+			});
+			const childMsgs = session.getMessagesOfConversation("acp-sa-child-1") ?? [];
+			expect(
+				childMsgs.some(
+					(m) =>
+						m.role === "assistant" &&
+						m.content.some((b) => b.type === "text" && String(b.text).includes("replayed child")),
+				),
+			).toBe(true);
+
+			// 同一会话再切回不重复 spawn；已有子行时也不重放。
+			await session.switchConversation("conv-native-old");
+			await session.switchConversation("conv-native-old");
+			expect(driver.replayed).toEqual(["root-old"]);
+
+			session.dispose();
+		});
+
+		it("切项目落到一条历史对话时也重建原生子代理行（不只在 switchConversation）", async () => {
+			const projA = join(tempDir, "proj-a");
+			const projB = join(tempDir, "proj-b");
+			mkdirSync(projA, { recursive: true });
+			mkdirSync(projB, { recursive: true });
+
+			const store = new UniversalSessionStore(tempDir);
+			await store.saveConversation(projB, {
+				id: "conv-proj-b",
+				cwd: projB,
+				title: "B 的历史",
+				driverSessionId: "root-b",
+				createdAt: 2000,
+				updatedAt: 2000,
+				messages: [
+					{
+						id: "a-b",
+						role: "assistant",
+						timestamp: 2000,
+						content: [
+							{
+								type: "toolCall",
+								id: "sa-b",
+								name: "conversation",
+								argumentsText: JSON.stringify({ action: "spawn", prompt: "", convId: "acp-sa-b" }),
+							},
+						],
+					},
+				],
+			});
+
+			class ReplayMockDriver extends MockAgentDriver {
+				readonly replayed: string[] = [];
+				override readonly capabilities = {
+					supportsTreeFork: false,
+					supportsHistoryEdit: false,
+					supportsToolPromptOverride: false,
+					supportsModelSwitch: true,
+					supportsThinkingLevels: true,
+					supportsSubagents: true,
+				};
+
+				override async replaySession(sessionId: string, sink: AgentEventSink): Promise<boolean> {
+					this.replayed.push(sessionId);
+					sink.onSubagentReset?.();
+					const info = {
+						sessionId: "b",
+						parentSessionId: sessionId,
+						title: "B 的子代理",
+						replaying: true,
+						state: { state: "idle" },
+					};
+					sink.onSubagentSpawned?.(info)?.onTextDelta("replayed");
+					return true;
+				}
+			}
+
+			const driver = new ReplayMockDriver(projA);
+			const session = new UniversalSession({
+				clientId: "test-replay-on-project-switch",
+				cwd: projA,
+				send: () => {},
+				store,
+				driver,
+				// 切项目后 conversationDriver() 才拿得到同一条驱动，重放才可观测。
+				driverFactory: () => driver,
+			});
+
+			await session.setCwd(projB);
+			expect((session as any).activeConvId).toBe("conv-proj-b");
+			await vi.waitFor(() => expect(driver.replayed).toEqual(["root-b"]));
+			expect(session.getMessagesOfConversation("acp-sa-b")?.length ?? 0).toBeGreaterThan(0);
+
+			session.dispose();
+		});
+
 		it("模型列表保留驱动提供的 reasoning/vision/provider，不再硬编码 true", async () => {
 			class MetadataDriver extends MockAgentDriver {
 				override async listModels() {

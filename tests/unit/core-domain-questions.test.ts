@@ -147,12 +147,12 @@ describe("interactions/questions · 回包结算", () => {
 		expect(settled).toEqual([]);
 	});
 
-	it("取消回包结算成 cancelled，附言原样带进结果", async () => {
+	it("取消回包结算成 cancelled，附言原样带进结果并标记为用户附言", async () => {
 		const { waiter } = makeRig();
 		const waiting = waiter.askUser(questions, signalOf().signal, "c1");
 
 		expect(waiter.answer("q-1", [], true, "换个问法")).toBe(true);
-		await expect(waiting).resolves.toEqual({ cancelled: true, reason: "换个问法" });
+		await expect(waiting).resolves.toEqual({ cancelled: true, reason: "换个问法", userNote: true });
 	});
 
 	it("取消回包没给理由时不编 reason 字段", async () => {

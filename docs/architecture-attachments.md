@@ -34,20 +34,61 @@
 
 图片（`imageData`、指向图片的工作区路径）仍作为 image 内容发送（见下）；目录、网页引用、对话引用各有自己的卡片形态。
 
+### 附件卡（`customType: "file"` 的 `details`）
+
+历史里那张卡片是跨引擎的 **UI 契约**：pi 内核叶子 `server/attachments.ts#buildAttachmentMessages`
+与原生 CLI 引擎 `server/universal/universal-attachments.ts#createAttachmentUiMessages` 都写
+`details`，前端 `AttachmentCard`、`question-attachments.ts`（编辑重发）再读它。所以形状只有
+**一个产出点**：
+
+- `packages/keel/src/contracts/attachment-cards.ts#attachmentCardDetails()`——写者一律调用它，
+  读者只认 `AttachmentCardDetails`。两个引擎各写一套时，「某个引擎漏一个 mode」只会在线上被发现
+  （#1144 / #1147 / #1150 是同一族）。
+- `web/src/attachment-card.ts#attachmentCardView()`——`details` → 图标 / 徽标 / 路径形态 /
+  有没有正文 / refnote 的唯一判据。新增一个 mode = 表里加一行，不再往 `AttachmentCard` 里补
+  `!isX && !isY`。
+
+| kind                       | 徽标                   | 卡头路径                      | 正文（可展开）      | refnote              |
+| -------------------------- | ---------------------- | ----------------------------- | ------------------- | -------------------- |
+| `file` / `upload`          | 仅引用（有 size 才带） | 文件预览                      | 无                  | 「未展开内容」+ 预览 |
+| `lines` / `inline`（遗留） | 行范围 / 行数          | 文件预览                      | 有                  | 无                   |
+| `folder`                   | 文件夹 · 仅引用        | 文本                          | 无                  | 「文件夹，未展开」   |
+| `image` / `bridged`        | 图片 / 已转写          | 有真实路径才可预览            | 有（图 / 转写文字） | 无                   |
+| `page`                     | 网页                   | 外链（非 http 退化为文本）    | 无                  | 无                   |
+| `conversation`             | 对话                   | 文本（对话 id / sessionPath） | 无                  | 无                   |
+| `canvas`                   | 画布协同               | 文本（graph id）              | 无                  | 无                   |
+| `terminal`                 | 终端                   | 无                            | 无                  | 无                   |
+
+两条硬约束：
+
+- **`path` 不都是文件路径**：`canvas` 放 graph id、`conversation` 放对话 id、`page` 放 URL。
+  任何「按文件打开」的入口只能走 `openablePath(details)`，否则会拿 graph id 去开预览（#1150）。
+- **没有正文的卡头不是披露控件**：`CollapsibleHead` 的 `interactive={false}` 时不挂
+  `role="button"` / `aria-expanded`，也不接点击；卡头 tooltip 不再写「展开/收起」。
+  引用类卡片的 `content` 是模型侧提示词片段，不能展开给用户看（对话/画布卡曾经能点开看到伪 XML）。
+
 附件在 `packages/keel/src/domains/turns/attachments.ts` 中一次性转换为当前用户轮次的 `PreparedUserTurn`。文件引用与视觉桥进入模型正文，图片进入同一个 `images` 数组，附件数组只保留无内联字节的结构化引用，供排队、撤回与重投使用。浏览器首次上传仍可携带 base64，`server/core-attachments-adapter.ts` 会立刻把每个图片和文件写入内容寻址附件库，之后队列快照只传播 `attachmentHash` 与 `attachmentUrl`。禁止把交互式附件另送 `sendCustomMessage(deliverAs: "nextTurn")`，否则插话和追问会跨轮缓冲。已发送消息从 `details.attachments` 投影附件 chip。
 
-### 待发附件的生命周期（跟会话走，不跟页面走）
+### 草稿 = 文字 + 附件引用：一条记录、一个落盘口（issue #1129）
 
-输入框里那排待发附件 chips（📎/🔗/💬/🖼/🌐）只活在 `App.tsx` 的 `attachments` state 里
-（不进服务端、不持久化），**发送成功即清空**。它与正文草稿（按 `sessionId` 存、切回旧会话会恢复）
-是同一个「本会话待发送内容」的两半，所以**会话身份一变就一起清空**：
+输入框里那排待发附件 chips（📎/🔗/💬/🖼/🌐）和正文草稿是**同一条草稿**：同一个 `sessionId` 键、
+同一个 `ts`、同一个落盘口。附带前提是「草稿只存引用」：
 
-- 判据是 `UiState.sessionId`（pi/DSH 双引擎都有；`conversationId` 重启即变，不能当会话身份），
-  纯函数在 `web/src/composer-draft.ts` 的 `advanceComposerSession`（单测：`tests/unit/composer-draft.test.ts`）。
-- 触发场景：新建对话、切换对话、手动过户、切项目（切 cwd）——新对话因此是干净开始。
-- 瞬时态（断线重连、快照里 `sessionId` 短暂为空）不动水位也不清，避免误清用户的待发附件。
-- 不做按会话保存：切走再切回来时正文草稿会恢复、附件不会（若要「切回旧对话连引用一起回来」，
-  得把 chips 也按 sessionId 存，属于设计升级）。
+- **进输入框即换引用**。粘贴图片 / 选择本地文件先 `POST /api/attachment`（裸字节，`server/attachment-upload-route.ts`）
+  落内容寻址附件库（`dataDir/attachments`），chip 上换到 `attachmentHash` + `attachmentUrl`；上传失败才保留内联
+  base64，并明说「仍可发送，但不会随草稿保存」（`attachmentDraftNotSaved`）。
+- **落盘**：`toDraftAttachments()`（`web/src/composer-draft.ts`）剥掉内联字节，只留
+  `{path, mode, lines, quote, terminalId, conversationId, sessionPath, attachmentHash, attachmentUrl, mimeType, size, isDir}`；
+  `useComposerDraft` 把文字与附件一起写 localStorage 镜像（`pi-web-ui:composer-draft:<sessionId>`）并 `draft_update`。
+  服务端 `packages/keel/src/composer-drafts.ts` 的 `composer_drafts` 表有 `attachments` 列（JSON），
+  `normalizeDraftAttachments` 会再剥一次内联字节、限条数（64）与体积（32KB）——base64 永远进不了草稿库。
+- **恢复**：切会话 / 刷新都由同一个 `selectDraftToRestore()` 挑「服务端 vs 本地镜像」里较新的那条，
+  一起 `setText()` + 整批放回附件。只有附件没有文字也是一条合法草稿（老实现会把它当空草稿删掉）。
+- **结转开关**：`preserveDraftAcrossConversations` 同时管文字和附件（文案已改口「输入框草稿」）；
+  关掉时每个会话恢复各自的草稿。切走时先按会话落盘，再清空当前输入框——不再有「无条件清空附件」这第二套逻辑
+  （`use-composer-session.ts` / `advanceComposerSession` 已删除，避免两处争谁清）。
+- **发送后**：`handleSent` 清空 chips，`clearDraftAfterConsume` 清空草稿；服务端在同一轮 `sessionDrafts.delete`。
+- 单测：`tests/unit/composer-draft.test.ts`（引用剥离 / 恢复选择）、`tests/unit/composer-drafts.test.ts`（库层 round-trip、重启后仍在）。
 
 ## 聊天文字引用
 
@@ -86,6 +127,10 @@
 `settings_state` 带 `visionModels`（`collectVisionModels()` = `findVisionModels` 结果）供下拉选择；预设（preset）**不包含**视觉桥偏好（`SettingsPreset extends Omit<ClientSettings, "visionBridge…">`，apply 时保留当前值）；`setSettings` 里视觉桥字段变更**不触发** `applyRuntimeSettings()`（无需 reload，下次 prompt 即生效）。
 
 **两个 replace 输入框都会预填"原本的提示词"**（settings_state 带 `defaultSystemPrompt` + `visionBridgeDefaultPrompt`）：切换替换模式时空输入框自动填入内置默认文本供直接修改，内容与默认一致时保存为空（= 使用默认），切回 append 不会出现重复追加。
+
+## 附件卡片的真值是 `content`
+
+历史消息里的附件卡（`customType: "file"`）回放时原样取自会话 JSON，没人替它重算，所以**渲染只能认 `content`**：`web/src/features/messages/blocks/AuxCards.tsx` 的 `isReference` 是「`details.mode === "reference"` 且没有可用 `dataUrl`」——手里有图就按图片卡渲染（可展开、点进灯箱），`mode` 只说明「凭什么打开」（路径引用 / 网页 / 对话 / 画布 / 终端），没有否决权。生产者 `details.mode` 仍要与内容对齐（pi 引擎 `server/attachments.ts`、universal 引擎 `server/universal/universal-attachments.ts` 的内嵌图都是 `mode: "image"` + `size`）；两侧都对齐后，升级前写下的 `reference` + 内嵌图旧卡片也不会退化成不可点的「仅引用」卡（#1144）。
 
 ## 文件对话（无工作区路径）
 

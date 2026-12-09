@@ -26,6 +26,7 @@ function makeDriver() {
 	const driver = {
 		id: "mock-claude",
 		name: "Mock Claude",
+		capabilities: { mcpTransport: "none" as const },
 		createSession: async () => "sess-1",
 		resumeSession: async () => {},
 		getActiveSessionId: () => "sess-1",
@@ -102,14 +103,41 @@ describe("Claude 权限桥：宿主侧审批", () => {
 		session.dispose();
 	});
 
-	it("没有已连接的客户端时直接拒绝，不把 CLI 留在等待里", async () => {
+	it("客户端断开后先保留审批，重连宽限期结束才拒绝", async () => {
 		const { driver, sink, sent, send, session } = build("client-detached");
 		await session.prompt("跑个命令");
-		session.detachSink(send);
-		sink().onApprovalRequest("req-2", "Bash", { command: "rm -rf /" });
+		vi.useFakeTimers();
+		try {
+			session.detachSink(send);
+			sink().onApprovalRequest("req-2", "Bash", { command: "rm -rf /" });
 
-		expect(driver.respondApproval).toHaveBeenCalledWith("req-2", "deny", undefined, "no attached client");
-		expect(pendingOf(sent)).toHaveLength(0);
+			// 刷新/断线的空档里不立刻拒绝：CLI 会等一次重连。
+			expect(driver.respondApproval).not.toHaveBeenCalled();
+			expect(pendingOf(sent)).toHaveLength(0);
+			vi.advanceTimersByTime(29_999);
+			expect(driver.respondApproval).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1);
+			expect(driver.respondApproval).toHaveBeenCalledWith("req-2", "deny", undefined, "no attached client");
+			session.dispose();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("刷新重连后重新下发未决审批，并按原 request id 回执", async () => {
+		const { driver, sink, send, session } = build("client-refresh");
+		await session.prompt("跑个命令");
+		session.detachSink(send);
+		sink().onApprovalRequest("req-refresh", "Bash", { command: "ls" });
+		expect(driver.respondApproval).not.toHaveBeenCalled();
+
+		const restored: ServerMessage[] = [];
+		session.attachSink((msg) => restored.push(msg));
+		const pending = pendingOf(restored);
+		expect(pending).toHaveLength(1);
+		expect(pending[0]).toMatchObject({ toolName: "Bash", params: { command: "ls" }, scopeless: true });
+		expect(session.resolveToolApproval(pending[0].id, "approve")).toBe(true);
+		expect(driver.respondApproval).toHaveBeenCalledWith("req-refresh", "approve", undefined, undefined);
 		session.dispose();
 	});
 

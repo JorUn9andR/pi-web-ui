@@ -246,6 +246,16 @@ export abstract class BaseAgentDriver {
 		return false;
 	}
 
+	/**
+	 * Replay a persisted session's native subagent history without starting a prompt turn.
+	 * The sink receives `onSubagentReset` + `onSubagentSpawned` + the children's transcript
+	 * traffic; the root conversation's own history is owned by the host and is not replayed.
+	 * Returns `false` when the engine cannot load sessions or another run is active.
+	 */
+	async replaySession?(_sessionId: string, _sink: AgentEventSink): Promise<boolean> {
+		return false;
+	}
+
 	abstract createSession(): Promise<string>;
 
 	abstract resumeSession(sessionId: string): Promise<void>;

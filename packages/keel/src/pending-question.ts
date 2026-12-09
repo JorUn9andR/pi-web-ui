@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import type { QuestionAnswer, UiQuestion } from "./protocol.js";
 
 export type QuestionResult =
-	QuestionAnswer[] | { cancelled: true; reason?: string } | { status: "timed_out"; timed_out: true } | null;
+	| QuestionAnswer[]
+	| { cancelled: true; reason?: string; userNote?: true }
+	| { status: "timed_out"; timed_out: true }
+	| null;
 
 export class PendingQuestion {
 	readonly id = `q-${randomUUID()}`;
