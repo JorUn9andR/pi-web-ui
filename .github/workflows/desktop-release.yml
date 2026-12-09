@@ -272,6 +272,7 @@ jobs:
 
       # 分别保存两个架构的更新清单，避免同名覆盖
       - name: Rename macOS update metadata
+        shell: bash
         run: |
           mv release/latest-mac.yml \
              release/latest-mac-${{ matrix.arch }}.yml
@@ -419,7 +420,7 @@ jobs:
           printf 'uploading: %s\n' "${ASSETS[@]}"
           gh release upload "$TAG" "${ASSETS[@]}" --clobber
 
-merge-macos-installer:
+  merge-macos-installer:
     needs: [detect, macos-installer]
     if: needs.detect.outputs.should_build == 'true'
     runs-on: ubuntu-latest
@@ -490,7 +491,7 @@ merge-macos-installer:
 
           gh release upload "$TAG" "${ASSETS[@]}" --clobber
   # 三平台构建全部成功后，把本次桌面壳元数据同步到滚动频道 desktop-latest（供新壳 generic provider 检出）
-    publish-desktop-channel:
+  publish-desktop-channel:
     needs:
       - detect
       - windows-installer
