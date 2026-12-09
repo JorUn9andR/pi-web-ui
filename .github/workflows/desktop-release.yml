@@ -219,10 +219,20 @@ jobs:
           gh release view "$TAG" --json assets --jq '.assets[].name'
 
   macos-installer:
-    needs: detect
-    if: needs.detect.outputs.should_build == 'true'
-    runs-on: macos-latest
-    timeout-minutes: 45
+  needs: detect
+  if: needs.detect.outputs.should_build == 'true'
+
+  strategy:
+    fail-fast: false
+    matrix:
+      include:
+        - arch: x64
+          runner: macos-15-intel
+        - arch: arm64
+          runner: macos-15
+
+  runs-on: ${{ matrix.runner }}
+  timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
@@ -250,8 +260,8 @@ jobs:
       - name: Build desktop shell
         run: npm run build:desktop
 
-      - name: Package macOS Universal app (Intel + Apple Silicon)
-        run: npx electron-builder -c desktop/electron-builder.yml --mac --universal --publish never
+      - name: Package macOS ${{ matrix.arch }}
+        run: npx electron-builder -c desktop/electron-builder.yml --mac --${{ matrix.arch }} --publish never
 
       - name: Build runtime artifacts (shell + runtime)
         shell: bash
