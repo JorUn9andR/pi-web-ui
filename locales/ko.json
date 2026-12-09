@@ -713,6 +713,7 @@
 		"pluginCheckUpdates": "Check plugin updates",
 		"pluginUpdateAvailableBadge": "Updatable",
 		"pluginUpdateAvailableDetail": "Update available: {version}",
+		"pluginStaleCodeHint": "Plugin code updated to v{version} (still running the old build): restart the service to apply",
 		"updatesAllRefresh": "전체 다시 확인",
 		"updateCheckFailed": "확인에 실패했어요",
 		"piEngineName": "pi engine",

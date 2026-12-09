@@ -2065,3 +2065,57 @@ describe("QQ 真实事件形状（无插件侧 runId）", () => {
 		}
 	});
 });
+
+/**
+ * 端到端：**真实**引擎事件发射器（`subscribePluginSessionEvents`）→ **真实** QQ 桥接。
+ *
+ * 这条用例存在的理由：前面那些用例里的"引擎事件"都是手写的，形状一旦写错（多带一个
+ * `runId`、`sessionId` 恰好与 receipt 同形）就会替产品掩盖真 bug —— QQ「一条都不回」
+ * 正是这样活了很久。这里两边都是产品代码，事件形状由发射器说了算。
+ */
+describe("真实发射器 → QQ 桥接（端到端）", () => {
+	it("pi 引擎一轮：agent_start / agent_end 能变成 QQ 回包", async () => {
+		const { subscribePluginSessionEvents } = await import("../../packages/keel/src/app/plugin-engine-hooks.js");
+		const accountId = peerAccountId("dm:u9");
+		const conv = { id: "c-e2e", meta: {} } as any;
+		const chat = vi.fn(async () => ({
+			conversationId: conv.id,
+			clientId: `plugin:qq:${accountId}`,
+			// 真实口味：新会话还没有会话文件时，宿主回的是 conversationId
+			sessionId: conv.id,
+			runId: "pr-e2e",
+		}));
+		const bridge = new QqBotBridge({ host: { chat }, getConfig: () => ({ allowAllSenders: true }) });
+		const reply = vi.fn(async (_target: Record<string, unknown>, _text: string) => {});
+		bridge.replyMessage = reply;
+
+		let emit: ((ev: any) => void) | null = null;
+		const session = {
+			subscribe: (fn: (ev: any) => void) => {
+				emit = fn;
+				return () => {};
+			},
+			getLastAssistantText: () => "你好呀，我是 keel",
+		};
+		const off = subscribePluginSessionEvents({
+			session,
+			conv,
+			clientId: `plugin:qq:${accountId}`,
+			// SDK 侧的会话 id 与上面的 receipt 不同形（真实现就是两套值）
+			sessionId: "sdk-session-xyz",
+			onChange: () => {},
+			onRunEvent: (ev) => void bridge.handleRunEvent(ev),
+		});
+		try {
+			await bridge.driveAuthor("u9", "你好", { userOpenid: "u9" });
+			emit!({ type: "agent_start" });
+			emit!({ type: "agent_end" });
+			expect(reply).toHaveBeenCalledTimes(1);
+			expect(reply.mock.calls[0][1]).toBe("你好呀，我是 keel");
+			expect(bridge.pendingRuns.size).toBe(0);
+		} finally {
+			off();
+			await bridge.stop();
+		}
+	});
+});
