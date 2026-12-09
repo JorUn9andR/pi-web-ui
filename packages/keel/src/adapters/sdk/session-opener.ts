@@ -15,25 +15,28 @@ import { calibrateSessionLeaf } from "../../session-branch.js";
 import { conversationTitle } from "../../agent-formatters.js";
 import { isRemoteWorkspaceUri } from "../../remote-workspace.js";
 import type { TurnCapableSession } from "../../contracts/session.js";
+import type { TranscriptPlacement } from "../../contracts/transcript.js";
 import type { PromptRenderBinding } from "../../contracts/prompt-render.js";
 import { createPromptRenderExtension } from "./prompt-render.js";
 
 export interface OpenSessionOptions {
 	cwd: string;
 	agentDir: string;
-	/** 会话转录目录（Bot 私聊落 `<agentDir>/bot-sessions/<botId>`，普通会话缺省在 cwd/agentDir）。 */
-	sessionDir?: string;
+	/**
+	 * 转录放哪（`domains/sessions/placement` 的单源结果）：
+	 * - `memory`：会话开在内存里（`SessionManager.inMemory()`），一条 `.jsonl` 都不写；
+	 *   转正（`persist_conversation`）时 `persistSessionFile()` 把内存条目整份写成正式转录。
+	 * - `dir`：落目录；`dir` 缺省 = `cwd` 下的项目会话目录，给了就落那里（Bot 私聊）。
+	 *
+	 * 缺省 = 项目会话目录。**别在这里再做 kind 判定**：判定归 `transcriptPlacementOf`。
+	 */
+	placement?: TranscriptPlacement;
 	/** 要接着写的那份转录；缺省 = 在 `cwd` 下新建会话。 */
 	sessionFile?: string;
 	/**
 	 * 本次要注的工具名（由 `domains/tools` 的装载域给出）；缺省 = SDK 自己的默认集。
 	 */
 	tools?: readonly string[];
-	/**
-	 * 临时对话：会话开在内存里（`SessionManager.inMemory()`），一条 `.jsonl` 都不写。
-	 * 转正（`persist_conversation`）时 `persistSessionFile()` 会把内存条目整份写成正式转录。
-	 */
-	ephemeral?: boolean;
 	/**
 	 * 宿主自定义工具（审批、提问、子代理等能力的唯一入口）；缺省 = 不注册。
 	 * 类型故意收成 `unknown`：app 层不许依赖 SDK，形状在这里收回 `ToolDefinition`。
@@ -99,12 +102,13 @@ async function isExistingFile(path: string): Promise<boolean> {
 async function openSessionManager(
 	cwd: string,
 	sessionFile: string | undefined,
-	ephemeral?: boolean,
-	sessionDir?: string,
+	placement?: TranscriptPlacement,
 ): Promise<SessionManager> {
-	// 临时对话：不建转录文件（SDK 只在真正 append 时落盘，`inMemory()` 连这个都关掉）。
-	if (ephemeral && sessionFile === undefined) return SessionManager.inMemory(cwd);
+	// 已有转录：永远按文件打开（放置只决定「新会话写不写、写在哪」）。
 	if (sessionFile === undefined) {
+		// 临时对话：不建转录文件（SDK 只在真正 append 时落盘，`inMemory()` 连这个都关掉）。
+		if (placement?.kind === "memory") return SessionManager.inMemory(cwd);
+		const sessionDir = placement?.kind === "dir" ? placement.dir : undefined;
 		if (sessionDir) {
 			const { mkdirSync } = await import("node:fs");
 			try {
@@ -176,7 +180,7 @@ export async function openTurnSession(opts: OpenSessionOptions): Promise<OpenedS
 
 	let manager: SessionManager;
 	try {
-		manager = await openSessionManager(cwd, sessionFile, opts.ephemeral, opts.sessionDir);
+		manager = await openSessionManager(cwd, sessionFile, opts.placement);
 	} catch (error) {
 		throw new OpenSessionError("open-transcript", cwd, sessionFile, error);
 	}

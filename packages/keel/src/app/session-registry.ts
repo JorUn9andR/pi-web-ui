@@ -2,6 +2,7 @@ import type { Conversation } from "../kernel/conversation/index.js";
 import { openTurnSession, type OpenedSession } from "../adapters/sdk/index.js";
 import type { PromptRenderHost } from "../contracts/prompt-render.js";
 import { resolveWorkspaceSessionDir } from "../remote-workspace.js";
+import { transcriptPlacementOf } from "../domains/sessions/placement.js";
 import type { TranscriptClaims, TranscriptLease, TranscriptOwner } from "./transcript-claims.js";
 
 export interface SessionRegistryOptions {
@@ -190,21 +191,23 @@ export class SessionRegistry {
 			throw new SessionUnavailableError(conv.id, this.disposed ? "disposed" : `phase ${conv.phase}`);
 		}
 		const sessionCwd = resolveWorkspaceSessionDir(this.options.dataDir, options?.cwd ?? conv.meta.cwd);
+		// 转录放哪只问对话自己（单源 `transcriptPlacementOf`）：bot 目录 / 内存 / 项目历史目录都由它裁定。
+		const placement = transcriptPlacementOf(
+			conv,
+			this.options.botSessionDir ? { botSessionDir: this.options.botSessionDir } : {},
+		);
 		const opened = await openTurnSession({
 			// 远程工作区的 SDK 会话目录与 cwd 分离（`cwd` 是 URI，会话落本地镜像目录）。
 			cwd: sessionCwd,
 			agentDir: this.options.agentDir,
-			sessionDir:
-				conv.meta.kind === "bot" && conv.meta.botId ? this.options.botSessionDir?.(conv.meta.botId) : undefined,
+			placement,
 			sessionFile: conv.meta.sessionFile,
-			// 临时对话：会话开在内存里，不产生 `.jsonl`（转正后才由 `persist_conversation` 落盘）。
-			...(conv.ephemeral ? { ephemeral: true } : {}),
 			tools: this.options.toolsFor?.(conv),
 			customTools: this.options.customToolsFor?.(conv),
 			...(this.options.uiContextOf ? { uiContext: this.options.uiContextOf(conv) } : {}),
-			// 模板子代理（`kind: "subagent"`）的提示词完全由 loader 的模板槽位决定，组合模板不接进去
+			// 派发出来的（`subagent` / `child`）提示词完全由 loader 的模板槽位决定，组合模板不接进去
 			// （老实现 `pi-webui-persona` 钩子里的 `if (apply) return undefined` 同一语义）。
-			...(this.promptRender && conv.meta.kind !== "subagent"
+			...(this.promptRender && !conv.isRun
 				? {
 						promptRender: {
 							...this.promptRender,

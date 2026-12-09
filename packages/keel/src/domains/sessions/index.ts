@@ -57,6 +57,7 @@ export {
 	type PersistConversationOptions,
 	type SessionPersistPort,
 } from "./persist.js";
+export { transcriptPlacementOf, type TranscriptPlacement, type TranscriptPlacementEnv } from "./placement.js";
 export {
 	getCompactedMessages,
 	sliceCompactedEntries,
