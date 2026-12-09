@@ -799,8 +799,10 @@
    免得插件的玻璃壳再裹一层宿主的方盒子。Esc、点遮罩关闭、叠层号、滚动锁仍然由宿主出。 */
 .modal.plugin-modal-bare {
 	width: auto;
-	max-width: none;
-	max-height: none;
+	/* 收缩包裹，但**必须留在视口内**：没有这条上限时，插件里任何一个不肯收缩的块
+	   （长 openid / 路径 / 行内 min-width）都会把弹窗顶宽，居中后左右一起被切。 */
+	max-width: calc(100vw - 32px);
+	max-height: calc(100vh - 32px);
 	padding: 0;
 	gap: 0;
 	border: 0;

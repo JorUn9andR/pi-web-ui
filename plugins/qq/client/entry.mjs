@@ -782,21 +782,21 @@ export default {
 
 			listEl.innerHTML = "";
 			for (const item of chats) {
+				// 布局约束住 `style.mjs` 的 `.qq-recent-*` 里（单源）：行内写死 `min-width: 200px`
+				// 会把 bare 弹窗顶到超过视口，面板就"跑偏"了。这里只给结构，不给尺寸。
 				const row = document.createElement("div");
-				row.style.cssText = "justify-content: space-between; gap: 12px; flex-wrap: wrap;";
+				row.className = "qq-recent-item";
 
 				const infoCol = document.createElement("div");
-				infoCol.style.cssText = "flex: 1; min-width: 200px;";
+				infoCol.className = "qq-recent-main";
 
 				const metaRow = document.createElement("div");
-				metaRow.style.cssText =
-					"display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-faint); margin-bottom: 4px; min-width: 0;";
+				metaRow.className = "qq-recent-meta";
 				const timeStr = item.updatedAt ? new Date(item.updatedAt).toLocaleTimeString() : "";
 				metaRow.innerHTML = `<strong>${esc(item.authorId)}</strong>${timeStr ? `<span>• ${timeStr}</span>` : ""}<span>• ${esc(t("chatSession"))}<code>${item.conversationId}</code></span>`;
 
 				const textDiv = document.createElement("div");
-				textDiv.style.cssText =
-					"font-size: 12.5px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;";
+				textDiv.className = "qq-recent-text";
 				const promptPreview = item.lastUserText
 					? `<strong data-i18n="askPrefix">${esc(t("askPrefix"))}</strong>${item.lastUserText}`
 					: "";
