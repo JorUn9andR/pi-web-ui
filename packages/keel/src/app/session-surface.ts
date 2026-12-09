@@ -230,7 +230,9 @@ export function createSessionSurface(options: SessionSurfaceOptions): SessionSur
 				kind: conv.meta.kind,
 				messageCount,
 				isStreaming: session?.isStreaming === true || conv.phase === "running",
-				updatedAt: conv.meta.lastActiveAt,
+				// 左栏的「修改时间」= 真实编辑（回合活动 / 改名），**不是**物化时刻：
+				// 拿 `lastActiveAt` 当它，打开一条已关闭的历史会话就会被当成「刚编辑过」而顶到最上面。
+				updatedAt: conv.meta.lastEditedAt,
 				hasHistoryRow:
 					conv.meta.sessionFile !== undefined &&
 					messageCount > 0 &&

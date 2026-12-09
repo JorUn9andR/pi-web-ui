@@ -117,8 +117,10 @@ export class Conversation {
 		if (now !== undefined) this.touch(now);
 	}
 
+	/** 一次真实活动：活跃时间与「修改时间」一起走（物化时刻不经过这里，见 `lastEditedAt`）。 */
 	touch(now: number): void {
 		this.meta.lastActiveAt = now;
+		this.meta.lastEditedAt = Math.max(this.meta.lastEditedAt ?? now, now);
 	}
 
 	get ephemeral(): boolean {

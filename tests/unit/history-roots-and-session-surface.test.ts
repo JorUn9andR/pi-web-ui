@@ -93,6 +93,55 @@ describe("SessionSurface · 行归属与重绑顺序", () => {
 		expect(frame.conversations[0]?.rowKind).toBe("history");
 	});
 
+	it("打开的既有转录不带修改时间（打开不是编辑），跑过一轮才带最后活动时间", () => {
+		const registry = new ConversationRegistry<Conversation>();
+		const conv = new Conversation({
+			id: "c-opened",
+			clientId: "client-1",
+			kind: "user",
+			cwd: "/repo/a",
+			title: "旧对话",
+			sessionFile: "/sessions/a/old.jsonl",
+			createdAt: 9_000,
+		});
+		registry.add(conv);
+		registry.activate("c-opened");
+
+		const sent: ServerMessage[] = [];
+		const surface = createSessionSurface({
+			clientId: "client-1",
+			registry,
+			sessions: {
+				ensure: async () => ({}),
+				close: () => {},
+				get: () => ({ session: { messages: [{}, {}], isStreaming: false } }) as never,
+			} as never,
+			transport: () => ({ send: (msg) => sent.push(msg), isClosed: () => false }),
+			cwd: () => "/repo/a",
+			roots: () => [],
+			setWorkspace: () => {},
+			createConversation: () => conv,
+			frames: { flush: () => {} },
+			onActivated: () => {},
+			notice: () => {},
+			isClosed: () => false,
+			// 从侧栏点开一条已关闭的会话：它已经由历史行代表（rowKind=history）——
+			// 但对话对象自己的修改时间也会被左栏当成同一份位置的时间，所以这里同样不能编。
+			hasSentHistoryRow: () => true,
+		});
+		const frame = () => sent.at(-1) as Extract<ServerMessage, { type: "conversations" }>;
+
+		surface.conversations().push();
+		expect(frame().conversations[0]).toMatchObject({ id: "c-opened", rowKind: "history" });
+		// 左栏拿不到真实编辑时间的会话就按既有位置排：不会「一打开就置顶」。
+		expect(frame().conversations[0]?.modified).toBeUndefined();
+
+		conv.beginTurn(10_000);
+		conv.endTurn(12_000);
+		surface.conversations().push();
+		expect(frame().conversations[0]?.modified).toBe(12_000);
+	});
+
 	it("switchSession 跨项目重绑时，先更新 workspace 与 noteSessionFile，再 flush/pushSessions", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "keel-surface-rebind-"));
 		const targetFile = join(dir, "target.jsonl");

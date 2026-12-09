@@ -2756,6 +2756,12 @@ export interface ConversationSummary {
 	 * 所以客户端判角标要同时看 `forkFrom || forked`。
 	 */
 	forked?: true;
+	/**
+	 * 左栏排序/显示用的**真实编辑时间**（最后一个回合的起止、带时间的改名）。
+	 * **「本次被打开」不算编辑**：对话对象物化的时刻（`ConversationMeta.lastActiveAt`）不能填在这里，
+	 * 否则点开一条已关闭的会话就会把它顶到最上面。缺省 = 这条对话还没有过真实活动，
+	 * 客户端按它已有的位置排。
+	 */
 	modified?: number;
 	/**
 	 * 左栏行归属（引擎裁定，客户端不再猜）：
