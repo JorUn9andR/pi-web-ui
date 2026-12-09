@@ -46,8 +46,6 @@ const ROOT_ALLOWLIST = new Set([
 	"desktop",
 	"dev",
 	"docs",
-	// dsh-keel：把 keel 能力以 dsh web 插件（bundle）形式移植过去的工作区，自带构建与端到端自检
-	"dsh-keel",
 	"extensions",
 	// keel-engine：基于 @earendil-works/pi-ai 自研的独立 Agent 引擎核心（与现有 pi 引擎隔离）
 	"keel-engine",
