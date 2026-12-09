@@ -35,6 +35,7 @@ import type {
 	ToolBridgeEngineId,
 	ToolBridgeTransport,
 	UiQueuedQuestion,
+	UiToolApproval,
 	QuestionAnswer,
 	PlanState,
 	PlanStep,
@@ -310,7 +311,6 @@ export class UniversalSession implements DispatchSession {
 	/** The last browser went away: hold approvals/questions briefly for a reconnect. */
 	private detachGraceTimer: NodeJS.Timeout | null = null;
 	private detachGraceExpired = false;
-	private everAttached = false;
 	/** Auto-deny timers for approvals nobody may answer (unattended runs). */
 	private readonly approvalTimers = new Map<string, NodeJS.Timeout>();
 	private readonly pendingPageCalls = new Map<
@@ -427,7 +427,6 @@ export class UniversalSession implements DispatchSession {
 		this.claimStore = opts.claimStore;
 		this.parallelPeersProvider = opts.parallelPeersProvider;
 		this.sinks.add(opts.send);
-		this.everAttached = true;
 		this.store = opts.store;
 		this.planStore = opts.planStore ?? new PlanStore();
 		this.stateStore = opts.stateStore;
@@ -970,7 +969,6 @@ export class UniversalSession implements DispatchSession {
 
 	attachSink(send: (msg: ServerMessage) => void): void {
 		this.sinks.add(send);
-		this.everAttached = true;
 		this.detachGraceExpired = false;
 		this.clearDetachGrace();
 		this.pushClaudePermission();
@@ -989,7 +987,6 @@ export class UniversalSession implements DispatchSession {
 		this.flushSnapshot();
 		this.pushQuestionQueue();
 		this.uiBridge.syncCurrent(); // 新 sink 没有基线：把当前这一屏的 statuses / widgets 补一遍（纯投影）
-		this.pushPendingApprovals(send);
 	}
 
 	detachSink(send: (msg: ServerMessage) => void): void {
@@ -1018,23 +1015,39 @@ export class UniversalSession implements DispatchSession {
 		this.detachGraceTimer = null;
 	}
 
-	/** No sink right now, but this session had one and the gap is still inside the grace. */
+	/** No sink right now, but the last disconnect is still inside the grace window. */
 	private canWaitForDetachedClient(): boolean {
-		return this.sinks.size === 0 && this.everAttached && !this.detachGraceExpired && !this.disposed;
-	}
-
-	/** Re-send outstanding approvals to a sink that just (re)attached, e.g. after a refresh. */
-	private pushPendingApprovals(send: (msg: ServerMessage) => void): void {
-		for (const entry of this.pendingApprovals.values()) {
-			try {
-				send(entry.frame);
-			} catch {}
-		}
+		return this.sinks.size === 0 && this.detachGraceTimer !== null && !this.detachGraceExpired && !this.disposed;
 	}
 
 	private cancelPendingQuestions(reason: string): void {
 		const conversations = new Set(this.askWaiter.list().map((item) => item.conversationId));
 		for (const conversationId of conversations) this.askWaiter.cancelConversation(conversationId, reason);
+	}
+
+	/**
+	 * Pending engine approvals projected into the snapshot. A full snapshot is one of the
+	 * things that used to wipe the approval dialog; keeping them in the state makes every
+	 * snapshot (attach, new_chat, switch_session, takeover) restore the dialog by itself.
+	 */
+	private pendingApprovalsForSnapshot(conversationId: string): UiToolApproval[] {
+		const out: UiToolApproval[] = [];
+		for (const entry of this.pendingApprovals.values()) {
+			if (entry.conversationId && entry.conversationId !== conversationId) continue;
+			const frame = entry.frame;
+			out.push({
+				id: frame.id,
+				toolCallId: frame.toolCallId,
+				toolName: frame.toolName,
+				params: frame.params,
+				reason: frame.reason,
+				reasonEn: frame.reasonEn,
+				...(frame.conversationId ? { conversationId: frame.conversationId } : {}),
+				...(frame.conversationTitle ? { conversationTitle: frame.conversationTitle } : {}),
+				...(frame.scopeless ? { scopeless: true } : {}),
+			});
+		}
+		return out;
 	}
 
 	sinkCount(): number {
@@ -1200,6 +1213,7 @@ export class UniversalSession implements DispatchSession {
 			pendingQuestion: pendingQuestion
 				? { ...pendingQuestion, conversationId: conv.id, conversationTitle: conv.title }
 				: null,
+			pendingApprovals: this.pendingApprovalsForSnapshot(conv.id),
 			subagentHandoffs: this.subagentHandoffs.length > 0 ? [...this.subagentHandoffs] : undefined,
 			piConfigured: true,
 			piAgentInstalled: true,
@@ -1804,9 +1818,8 @@ export class UniversalSession implements DispatchSession {
 				},
 				// Engine permission request (Claude Code `can_use_tool`) -> reuse the same
 				// tool_approval_* messages the pi engine already drives the approval dialog with.
-				// NOTE: do NOT flushSnapshot() here — the frontend merges `approval` from
-				// `snapshot.pendingApproval`, which this session never sets, so a snapshot right
-				// after this message wipes the dialog before it can be shown.
+				// NOTE: no flushSnapshot() right after this frame — the dialog is immediate.
+				// A later full snapshot restores it from `state.pendingApprovals` anyway.
 				// An engine prompt has no durable rule store behind it, so the answer is always
 				// one-shot: "always allow for this conversation" would be a lie (scopeless).
 				supportsApproval: true,

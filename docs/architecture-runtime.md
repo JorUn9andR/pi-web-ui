@@ -193,7 +193,7 @@ events.jsonl    追加式生命周期流水（有字节上限，截断后只留�
 
 Claude Code、Codex、Agy 与 Durable 共用 Universal 会话里的 `AskUserWaiter`，但问卷生产端按引擎能力分流：Claude 使用原生 `AskUserQuestion` 的 `can_use_tool` 控制通道，Codex 使用 `app-server` 的原生 `request_user_input`，Agy 使用 `acp --stdio` 的表单 `elicitation/create`；三者不再向 internal MCP 重复声明 `ask_user_question`。Durable 把宿主问卷工具注册进自己的 registry。四引擎都投影 `pendingQuestion`、推送 `question_queue`、回答后发 `question_retracted`，停止/关闭/禁用设置会结算对应会话的等待。Universal 的待答状态可在同进程重连恢复，不承诺服务进程重启后恢复。
 
-**刷新/短断线不丢待答交互**：页面刷新会先断开旧 sink 再连新 sink，空档里引擎可能正好弹审批或问卷。最后一个 sink 断开后，会话进入 30s 宽限：审批照常登记、问卷照常入 `AskUserWaiter`，但不立刻拒绝/取消；新 sink attach 时把未决审批帧重新下发（必须在 `flushSnapshot` 之后，避免快照把对话框顶掉），问卷由快照 `pendingQuestion` / `question_queue` 恢复。宽限期满仍无人回来才按 `no attached client` 拒绝审批、取消问卷；从未挂过界面的无人值守会话（plugin:/scheduler:）仍立即失败，不让 CLI 白等。守卫：`tests/unit/claude-approval-bridge.test.ts`、`tests/unit/universal-questionnaire.test.ts`。
+**刷新/短断线不丢待答交互**：页面刷新会先断开旧 sink 再连新 sink，空档里引擎可能正好弹审批或问卷。最后一个 sink 断开后，会话进入 30s 宽限：审批照常登记、问卷照常入 `AskUserWaiter`，但不立刻拒绝/取消。未决审批同时投影进 `UiState.pendingApprovals`（与问卷的 `pendingQuestion` 同一手法），所以任何全量快照——attach、`new_chat`、`switch_session`、接管——都会自己把对话框恢复出来，不再依赖「重发帧」这条补丁。宽限期满仍无人回来才按 `no attached client` 拒绝审批、取消问卷；无人值守会话（plugin:/scheduler:）本来就有 sink，仍由 `unattendedApprovalTimeoutMs()`（默认 120s）兜底。守卫：`tests/unit/claude-approval-bridge.test.ts`、`tests/unit/universal-questionnaire.test.ts`。
 
 ## 引擎与原生 CLI 的共用检测
 
