@@ -5,7 +5,12 @@ import { formatDuration as formatDurationShared, formatTimeFull } from "../../to
 import { useT } from "../../i18n";
 import { slotIcon } from "../../components/Message";
 import type { UiSlotEntry } from "../../ui-slots";
-import type { parseCodemodeArgs, parseDelegateArgs, parseQuestionnaireArgs } from "../../tool-args";
+import {
+	hasToolArgumentsText,
+	type parseCodemodeArgs,
+	type parseDelegateArgs,
+	type parseQuestionnaireArgs,
+} from "../../tool-args";
 import { QuestionnaireCard } from "../../components/QuestionnaireCard";
 import { FileChangeCard } from "../../components/FileChangeCard";
 import { BgTaskCluster } from "../../components/BgTaskCluster";
@@ -94,7 +99,7 @@ export function ToolCallBody({
 					onOpenInspector={onOpenInspector}
 				/>
 			) : (
-				block.argumentsText && (
+				hasToolArgumentsText(block.argumentsText) && (
 					<div className="toolcall-args">
 						{bashCommand ? <TerminalCommand command={bashCommand} /> : <pre>{block.argumentsText}</pre>}
 					</div>

@@ -1,3 +1,5 @@
+import { hasToolArgumentsText } from "../../packages/keel/src/tool-args-text.js";
+
 interface FoldedBlock {
 	type: string;
 	id?: unknown;
@@ -36,7 +38,10 @@ export function foldedSearchText(m: FoldedMessage, results: ReadonlyMap<string, 
 			parts.push(b.thinking);
 		} else if (b.type === "toolCall") {
 			if (typeof b.name === "string") parts.push(b.name);
-			if (typeof b.argumentsText === "string") parts.push(b.argumentsText);
+			// 空入参（`{}` / `[]` / `null`，含历史落盘）不参与检索：#1136 的单源判定。
+			if (typeof b.argumentsText === "string" && hasToolArgumentsText(b.argumentsText)) {
+				parts.push(b.argumentsText);
+			}
 			if (typeof b.id === "string") {
 				const r = results.get(b.id);
 				if (r) {

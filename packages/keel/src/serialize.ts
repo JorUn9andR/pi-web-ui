@@ -4,6 +4,7 @@ import { classifyModelError, modelErrorReport, type ModelRetryRecord } from "./m
 import { splitQuotedPrompt, type QueuedAttachmentMeta } from "./text-quote.js";
 import { saveAttachmentSync } from "./attachment-store.js";
 import { stripMarkers } from "./markers/index.js";
+import { formatToolArgumentsText } from "./tool-args-text.js";
 
 export type AgentMessage = AgentSession["messages"][number];
 
@@ -147,16 +148,19 @@ function serializeAssistantContent(
 			return { type: "thinking", thinking: text };
 		}
 		if (b.type === "toolCall") {
-			if (b.arguments === undefined) {
+			// 没有入参（`undefined` / `{}` / `[]`）就不写 `argumentsText`：生产者口径单源在
+			// `tool-args-text.ts`，与消费侧 `hasToolArgumentsText` 成对（#1136）。
+			const text = formatToolArgumentsText(b.arguments, { pretty: false });
+			if (text === undefined) {
 				return { type: "toolCall", id: b.id, name: b.name };
 			}
-			const { text, truncated } = truncate(JSON.stringify(b.arguments), ARGS_CAP);
+			const capped = truncate(text, ARGS_CAP);
 			return {
 				type: "toolCall",
 				id: b.id,
 				name: b.name,
-				argumentsText: text,
-				argumentsTruncated: truncated,
+				argumentsText: capped.text,
+				argumentsTruncated: capped.truncated,
 			};
 		}
 		return { type: "unknown", ...(b as unknown as Record<string, unknown>) };

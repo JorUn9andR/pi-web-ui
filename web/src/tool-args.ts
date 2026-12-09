@@ -57,6 +57,13 @@ export function resolveToolDisplayName(name: string, argumentsText?: string, hin
 	return isShellToolInvocation(name, argumentsText, hints) && !isShellToolName(name) ? "exec_command" : name;
 }
 
+/**
+ * 工具卡是否需要渲染参数区：判定单源在 `packages/keel/src/tool-args-text.ts`
+ * （生产者 `formatToolArgumentsText` 与消费者 `hasToolArgumentsText` 成对，才不会再长出
+ * 「落盘 `{}`、渲染又当没参数」的分裂）。
+ */
+export { hasToolArgumentsText } from "../../packages/keel/src/tool-args-text.js";
+
 export interface ToolArgHints {
 	path?: string;
 	timeout?: string;

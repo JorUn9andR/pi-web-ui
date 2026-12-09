@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+	hasToolArgumentsText as hasRenderableToolArgs,
 	isShellToolInvocation,
 	isShellToolName,
 	parseDelegateArgs,
@@ -7,6 +8,27 @@ import {
 	shortenPath,
 	toolArgHints,
 } from "../../web/src/tool-args.js";
+
+describe("hasToolArgumentsText — 空参数不渲染 {}", () => {
+	it("空值 / 空对象 / 空数组 / null → 不渲染", () => {
+		for (const v of [undefined, "", "   ", "{}", "{ }", "{\n}", "[]", "[ ]", "null", " null "]) {
+			expect(hasRenderableToolArgs(v), String(v)).toBe(false);
+		}
+	});
+
+	it("有内容的参数照常渲染", () => {
+		expect(hasRenderableToolArgs('{"op":"pages"}')).toBe(true);
+		expect(hasRenderableToolArgs('{\n  "command": "ls"\n}')).toBe(true);
+		expect(hasRenderableToolArgs("[1,2]")).toBe(true);
+		expect(hasRenderableToolArgs('"just a string"')).toBe(true);
+	});
+
+	it("流式中的半截 JSON 仍渲染，避免参数闪现后消失", () => {
+		expect(hasRenderableToolArgs("{")).toBe(true);
+		expect(hasRenderableToolArgs('{"path": "src/a.ts"')).toBe(true);
+		expect(hasRenderableToolArgs('{"a":')).toBe(true);
+	});
+});
 
 describe("toolArgHints — 脏输入不抛错", () => {
 	it("undefined / 空串 / 纯空白 → 全空", () => {
