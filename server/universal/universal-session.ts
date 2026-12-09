@@ -457,6 +457,14 @@ export class UniversalSession implements DispatchSession {
 	private readonly conversationDrivers = new Map<string, BaseAgentDriver>();
 	private readonly activeTurns = new Map<string, ActiveUniversalTurn>();
 	private readonly conversationAborts = new Map<string, Promise<void>>();
+	/** `session/load` replays in flight / already done, keyed by root conv + driver session. */
+	private readonly acpReplayInFlight = new Set<string>();
+	private readonly acpReplayAttempts = new Set<string>();
+	/** Prompts wait for an in-flight replay so they do not race the transient ACP run. */
+	private readonly acpReplayPromises = new Map<string, Promise<unknown>>();
+	/** Debounce: switching through rows should not spawn a replay per intermediate chat. */
+	private acpReplayTimer: NodeJS.Timeout | null = null;
+	private acpReplayPending: string | null = null;
 
 	public get isStreaming(): boolean {
 		return this.activeTurns.has(this.activeConvId);
@@ -922,6 +930,7 @@ export class UniversalSession implements DispatchSession {
 			this.stateStore.remember(this.clientId, this.cwd, { promote: false, clearTombstone: false });
 		}
 		this.conversationDrivers.set(this.activeConvId, this.driver);
+		this.maybeReplayAcpSubagents(this.activeConvId);
 
 		if (this.driver instanceof CodexDriver) {
 			void probeCodex()
@@ -1544,6 +1553,15 @@ export class UniversalSession implements DispatchSession {
 				"Steering: aborting current turn and submitting prompt...",
 			);
 			await this.abortConversation(targetConv.id);
+		}
+		// A historical conversation may still be replaying its native children; the
+		// transient ACP run owns the driver, so wait instead of failing "already running".
+		const pendingReplay = this.acpReplayPromises.get(targetConv.id);
+		if (pendingReplay) {
+			try {
+				await pendingReplay;
+			} catch {}
+			if (this.disposed || this.conversationAborts.has(targetConv.id)) return;
 		}
 
 		const slash = parseSlash(text);
@@ -2471,6 +2489,7 @@ export class UniversalSession implements DispatchSession {
 		if (conv) {
 			this.conversations.set(conv.id, conv);
 			this.activeConvId = conv.id;
+			this.scheduleAcpReplay(conv.id);
 		} else {
 			this.emitNotice(
 				"warning",
@@ -4930,6 +4949,105 @@ export class UniversalSession implements DispatchSession {
 		};
 	}
 
+	/** Native child conversation ids the saved root transcript's synthesized cards point at. */
+	private expectedAcpChildConvIds(conv: UniversalConversation): Set<string> {
+		const ids = new Set<string>();
+		for (const message of conv.messages) {
+			for (const block of message.content) {
+				if (block.type !== "toolCall" || block.name !== CONVERSATION_TOOL_NAME) continue;
+				const text = block.argumentsText;
+				if (typeof text !== "string" || !text.includes("acp-sa-")) continue;
+				try {
+					const args = JSON.parse(text) as { convId?: unknown };
+					if (typeof args.convId === "string" && args.convId.startsWith("acp-sa-")) ids.add(args.convId);
+				} catch {}
+			}
+		}
+		return ids;
+	}
+
+	private scheduleAcpReplay(convId: string): void {
+		if (this.disposed) return;
+		if (this.acpReplayTimer) clearTimeout(this.acpReplayTimer);
+		this.acpReplayPending = convId;
+		this.acpReplayTimer = setTimeout(() => {
+			this.acpReplayTimer = null;
+			const id = this.acpReplayPending;
+			this.acpReplayPending = null;
+			if (id) this.maybeReplayAcpSubagents(id);
+		}, 250);
+		this.acpReplayTimer.unref?.();
+	}
+
+	/**
+	 * A historical root conversation references native child rows that no longer exist in
+	 * memory (children are ephemeral). Rebuild them once from `session/load` replay, without
+	 * starting a prompt turn. Skipped while the conversation runs, when the rows are still
+	 * live, when the engine is not ACP, and after one successful/failed attempt per session.
+	 */
+	private maybeReplayAcpSubagents(convId: string): void {
+		if (this.disposed) return;
+		const conv = this.conversations.get(convId);
+		if (!conv || conv.isSubagent || !conv.driverSessionId) return;
+		if (this.activeTurns.has(conv.id)) return;
+		const expected = this.expectedAcpChildConvIds(conv);
+		if (expected.size === 0) return;
+		for (const id of expected) {
+			if (this.conversations.has(id)) return; // rows are still live: nothing to rebuild
+		}
+		const key = `${conv.id}:${conv.driverSessionId}`;
+		if (this.acpReplayInFlight.has(key) || this.acpReplayAttempts.has(key)) return;
+		const known = this.conversationDrivers.get(conv.id) ?? this.driver;
+		if (known.capabilities.supportsSubagents !== true) return;
+		const driver = this.conversationDriver(conv);
+		if (driver.capabilities.supportsSubagents !== true) return;
+		const isCurrent = () => !this.disposed && this.conversations.has(conv.id);
+		const sink: AgentEventSink = {
+			onTextDelta: () => {},
+			onThinkingDelta: () => {},
+			onToolStart: () => {},
+			onToolUpdate: () => {},
+			onToolEnd: () => {},
+			onTurnComplete: () => {},
+			onError: () => {},
+			supportsApproval: false,
+			onSubagentReset: () => {
+				if (isCurrent()) this.removeAcpSubagentConversations(conv.id);
+			},
+			onSubagentSpawned: (info) => {
+				if (!isCurrent()) return undefined;
+				const childConv = this.ensureAcpSubagentConversation(conv, info);
+				return this.createAcpSubagentSink(childConv, info, isCurrent, null);
+			},
+			// The root transcript is keel's own store; replay views must not duplicate it.
+			onSubagentMessage: () => {},
+		};
+		const replay = driver.replaySession?.(conv.driverSessionId, sink);
+		if (!replay) return;
+		this.acpReplayAttempts.add(key);
+		this.acpReplayInFlight.add(key);
+		const tracked = replay
+			.then((ok) => {
+				this.acpReplayInFlight.delete(key);
+				if (ok) {
+					this.emitConversations();
+					this.flushSnapshot();
+					return;
+				}
+				this.acpReplayAttempts.delete(key);
+				this.removeAcpSubagentConversations(conv.id);
+			})
+			.catch(() => {
+				this.acpReplayInFlight.delete(key);
+				this.acpReplayAttempts.delete(key);
+				this.removeAcpSubagentConversations(conv.id);
+			})
+			.finally(() => {
+				if (this.acpReplayPromises.get(conv.id) === tracked) this.acpReplayPromises.delete(conv.id);
+			});
+		this.acpReplayPromises.set(conv.id, tracked);
+	}
+
 	/** Discard the in-memory children of a conversation before its history is replayed. */
 	private removeAcpSubagentConversations(rootConvId: string): void {
 		const remove = new Set<string>();
@@ -5664,6 +5782,11 @@ export class UniversalSession implements DispatchSession {
 
 	dispose(): void {
 		this.disposed = true;
+		if (this.acpReplayTimer) {
+			clearTimeout(this.acpReplayTimer);
+			this.acpReplayTimer = null;
+		}
+		this.acpReplayPending = null;
 		for (const item of this.askWaiter.list()) {
 			this.askWaiter.cancelConversation(item.conversationId, "Session disposed");
 		}

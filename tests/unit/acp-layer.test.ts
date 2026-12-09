@@ -1149,6 +1149,102 @@ describe("AcpAgentDriver", () => {
 		expect(driver.customUpdates.some((entry) => entry.replaying)).toBe(true);
 	});
 
+	it("replays only native child history through session/load, without sending a prompt", async () => {
+		const child = makeFakeChild((msg) => {
+			if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+			if (msg.method === "session/load") {
+				child.emitUpdate(
+					{
+						sessionUpdate: "subagent_update",
+						sessionId: "child-1",
+						title: "Old child",
+						description: "explore",
+						capabilities: { cancel: {} },
+						state: { state: "idle", stopReason: "end_turn" },
+					},
+					"root-1",
+				);
+				child.emitUpdate(
+					{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "root replay" } },
+					"root-1",
+				);
+				child.emitUpdate(
+					{ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "child replay" } },
+					"child-1",
+				);
+				child.emitUpdate(
+					{
+						sessionUpdate: "tool_call",
+						toolCallId: "ct-1",
+						title: "bash",
+						rawInput: { command: "ls" },
+						status: "completed",
+						content: [{ type: "text", text: "ok" }],
+					},
+					"child-1",
+				);
+				child.emitUpdate(
+					{
+						sessionUpdate: "session_message",
+						messageId: "m-1",
+						senderSessionId: "root-1",
+						recipientSessionId: "child-1",
+						content: [{ type: "text", text: "do it" }],
+					},
+					"child-1",
+				);
+				return { sessionId: "root-1" };
+			}
+			return undefined;
+		});
+		spawnMock.mockReturnValueOnce(child);
+
+		const childSink = makeSubagentSink();
+		const onSubagentSpawned = vi.fn().mockReturnValue(childSink);
+		const onSubagentReset = vi.fn();
+		const sink = makeSink({ onSubagentSpawned, onSubagentReset } as Partial<AgentEventSink>);
+		const driver = new TestAcpDriver(process.cwd());
+
+		expect(await driver.replaySession("root-1", sink as unknown as AgentEventSink)).toBe(true);
+
+		expect(onSubagentReset).toHaveBeenCalled();
+		expect(onSubagentSpawned).toHaveBeenCalledWith(
+			expect.objectContaining({
+				sessionId: "child-1",
+				replaying: true,
+				capabilities: { cancel: true },
+			}),
+		);
+		expect(childSink.onTextDelta).toHaveBeenCalledWith("child replay");
+		expect(childSink.onToolStart).toHaveBeenCalledWith("ct-1", "bash", { command: "ls" });
+		expect(childSink.onToolEnd).toHaveBeenCalledWith("ct-1", { output: "ok" });
+		expect(childSink.onMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ senderSessionId: "root-1", replaying: true }),
+		);
+		// 主会话历史已由宿主保存；重放只重建子会话。
+		expect(sink.onTextDelta).not.toHaveBeenCalled();
+		expect(child.messages.some((m) => m.method === "session/prompt")).toBe(false);
+		// replay closes its transient connection instead of keeping the CLI alive.
+		expect(child.stdin.writableEnded).toBe(true);
+	});
+
+	it("does not replay when the agent cannot load sessions", async () => {
+		const child = makeFakeChild((msg) => {
+			if (msg.method === "initialize")
+				return { protocolVersion: 1, agentCapabilities: { loadSession: false, sessionCapabilities: { resume: {} } } };
+			return undefined;
+		});
+		spawnMock.mockReturnValueOnce(child);
+		const onSubagentReset = vi.fn();
+		const sink = makeSink({ onSubagentReset } as Partial<AgentEventSink>);
+		const driver = new TestAcpDriver(process.cwd());
+
+		expect(await driver.replaySession("root-1", sink as unknown as AgentEventSink)).toBe(false);
+		expect(onSubagentReset).not.toHaveBeenCalled();
+		expect(child.messages.some((m) => m.method === "session/load")).toBe(false);
+		expect(child.stdin.writableEnded).toBe(true);
+	});
+
 	it("maps ACP sessionUpdate=plan entries to normalized PlanStep[] and ignores replayed plan updates", async () => {
 		const onPlanUpdate = vi.fn();
 		const sink = makeSink({ onPlanUpdate });

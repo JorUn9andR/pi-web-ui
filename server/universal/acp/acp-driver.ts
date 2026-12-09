@@ -1270,6 +1270,165 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		return true;
 	}
 
+	/**
+	 * Replay a persisted session with `session/load`, rebuilding only the native child
+	 * conversations. The host already owns the root transcript, so root text/tool updates
+	 * are ignored; the load replays children parent-first and the sinks are exactly the
+	 * ones a live turn uses. The connection is closed as soon as the replay finishes.
+	 */
+	override async replaySession(sessionId: string, sink: AgentEventSink): Promise<boolean> {
+		if (this.disposed || this.active || !sessionId) return false;
+		const cwd = this.cwd;
+		const launch = this.resolveLaunchAsync ? await this.resolveLaunchAsync(cwd) : this.resolveLaunch(cwd);
+		const spawned = spawnChildPiped({
+			cmd: launch.file,
+			args: launch.args,
+			cwd,
+			...(launch.env ? { env: launch.env } : {}),
+		});
+
+		let finish!: () => void;
+		const run: ActiveAcpRun = {
+			connection: undefined as unknown as AcpConnection,
+			sessionId,
+			cancelled: false,
+			pendingApprovals: new Map(),
+			subagentCancel: new Set(),
+			done: new Promise<void>((resolve) => {
+				finish = resolve;
+			}),
+		};
+		this.active = run;
+
+		let settled = false;
+		const subagentSinks = new Map<string, AgentSubagentSink>();
+		const subagentInfo = new Map<string, AgentSubagentInfo>();
+		const startedTools = new Set<string>();
+		const endedTools = new Set<string>();
+		const toolArgsText = new Map<string, string>();
+
+		const handleSubagentUpdate = (update: Record<string, any>, parentSessionId: string) => {
+			const childSessionId = typeof update.sessionId === "string" ? update.sessionId : "";
+			if (!childSessionId) return;
+			const merged = mergeSubagentInfo(subagentInfo.get(childSessionId), update, parentSessionId, true);
+			subagentInfo.set(childSessionId, merged);
+			if (merged.capabilities?.cancel) run.subagentCancel.add(childSessionId);
+			let childSink = subagentSinks.get(childSessionId);
+			if (!childSink) {
+				const parentSink = parentSessionId === sessionId ? sink : subagentSinks.get(parentSessionId);
+				childSink = parentSink?.onSubagentSpawned?.(merged);
+				if (!childSink) return;
+				subagentSinks.set(childSessionId, childSink);
+			}
+			childSink.onState(merged);
+		};
+
+		// Replay only needs the final transcript shape: start a tool from the first frame
+		// that names it, forward later arguments, and settle it on completed/failed.
+		const handleReplayTool = (
+			sessionKey: string,
+			kind: "tool_call" | "tool_call_update",
+			update: Record<string, any>,
+			targetSink: AgentSubagentSink,
+		) => {
+			const id = String(update.toolCallId ?? "");
+			if (!id) return;
+			const key = `${sessionKey}:${id}`;
+			const name = extractAcpToolName(update);
+			const args = extractAcpToolArgs(update);
+			if (!startedTools.has(key)) {
+				startedTools.add(key);
+				targetSink.onToolStart(id, name, args);
+			} else if (kind === "tool_call_update" && Object.keys(args).length > 0) {
+				const text = JSON.stringify(args);
+				if (toolArgsText.get(key) !== text) {
+					toolArgsText.set(key, text);
+					targetSink.onToolArgs?.(id, args);
+				}
+			}
+			if ((update.status === "completed" || update.status === "failed") && !endedTools.has(key)) {
+				endedTools.add(key);
+				const out = extractAcpToolOutput(update, this.name);
+				targetSink.onToolEnd(id, {
+					...(out.output !== undefined ? { output: out.output } : {}),
+					...(out.error !== undefined ? { error: out.error } : {}),
+				});
+			}
+		};
+
+		const connection = new AcpConnection(
+			spawned.child,
+			spawned,
+			this.acpLabel,
+			({ method, params }) => {
+				if (settled || method !== "session/update") return;
+				const update = params.update ?? {};
+				const kind = update.sessionUpdate;
+				const outerSessionId = typeof params.sessionId === "string" && params.sessionId ? params.sessionId : sessionId;
+				if (kind === "subagent_update") {
+					handleSubagentUpdate(update, outerSessionId);
+					return;
+				}
+				if (outerSessionId !== sessionId) {
+					const childSink = subagentSinks.get(outerSessionId);
+					if (!childSink) return;
+					if (kind === "agent_message_chunk" && typeof update.content?.text === "string") {
+						childSink.onTextDelta(update.content.text);
+					} else if (kind === "agent_thought_chunk" && typeof update.content?.text === "string") {
+						childSink.onThinkingDelta(update.content.text);
+					} else if (kind === "tool_call" || kind === "tool_call_update") {
+						handleReplayTool(outerSessionId, kind, update, childSink);
+					} else if (kind === "session_message") {
+						childSink.onMessage?.(subagentMessageFromUpdate(update, true));
+					}
+					return;
+				}
+				// Root history already lives in keel's store. Keep commands fresh, drop the rest.
+				if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
+					this.updateNativeSlashCommands(update.availableCommands);
+				} else if (kind === "session_message") {
+					sink.onSubagentMessage?.(subagentMessageFromUpdate(update, true));
+				}
+			},
+			async (request) => {
+				// History replay must not prompt the user; permissions belong to a live turn.
+				if (request.method === "session/request_permission") {
+					return formatAcpPermissionResponse(request.params as AcpPermissionRequestParams, "cancel");
+				}
+				throw new AcpRpcError(`Unsupported ${this.acpLabel} request during replay: ${request.method}`, -32601);
+			},
+		);
+		run.connection = connection;
+
+		try {
+			const initResult = await connection.initialize(this.getInitializeOptions());
+			await this.beforeSessionOpen(connection, initResult);
+			const caps = initResult.agentCapabilities;
+			const sessionCaps = caps?.sessionCapabilities ?? caps?.session_capabilities;
+			const canLoadSession = caps?.loadSession === true || (caps?.loadSession !== false && !sessionCaps?.resume);
+			if (!canLoadSession) return false;
+			sink.onSubagentReset?.();
+			await connection.request(
+				"session/load",
+				{
+					...this.getSessionParams(cwd, this.getMcpServers(cwd)),
+					sessionId,
+				},
+				120_000,
+			);
+			return true;
+		} catch {
+			// A load that failed midway may have announced a subset of the children; the host
+			// clears them when this returns false (UniversalSession drops the partial rows).
+			return false;
+		} finally {
+			settled = true;
+			if (this.active === run) this.active = undefined;
+			await connection.stop();
+			finish();
+		}
+	}
+
 	async abort(): Promise<void> {
 		if (!this.active) return;
 		this.active.cancelled = true;
