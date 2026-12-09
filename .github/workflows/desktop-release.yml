@@ -250,8 +250,8 @@ jobs:
       - name: Build desktop shell
         run: npm run build:desktop
 
-      - name: Package macOS app (dmg + zip)
-        run: npx electron-builder -c desktop/electron-builder.yml --mac --publish never
+      - name: Package macOS Universal app (Intel + Apple Silicon)
+        run: npx electron-builder -c desktop/electron-builder.yml --mac --universal --publish never
 
       - name: Build runtime artifacts (shell + runtime)
         shell: bash
