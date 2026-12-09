@@ -2,6 +2,7 @@ import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent
 import { relative, sep } from "node:path";
 import { Type } from "typebox";
 import { pick, type ServerLang } from "./i18n.js";
+import { isInsideRoots } from "./path-boundary.js";
 import { CLAIM_FILES_TOOL_NAME } from "./tool-manager.js";
 import { CLAIM_TTL_MS, matchClaims, resolveClaimPath, type Claim, type ClaimStore } from "./claim-store.js";
 import type { TouchedFile } from "./conversation-touches.js";
@@ -250,13 +251,10 @@ const BRIEFING_MAX_PEERS = 5;
 
 /** 简报里的路径一律项目相对：模型读的是相对路径，绝对路径只是白烧 token。 */
 function briefingPath(cwd: string, path: string): string {
-	try {
-		const rel = relative(cwd, path);
-		if (!rel || rel.startsWith("..") || rel.startsWith(sep)) return path;
-		return rel.split(sep).join("/");
-	} catch {
-		return path;
-	}
+	// 越界判定走单源（`server/path-boundary.ts`）：这里只是展示层，但「是否在项目内」只能有一个答案。
+	if (!isInsideRoots(path, [cwd], cwd)) return path;
+	const rel = relative(cwd, path);
+	return rel ? rel.split(sep).join("/") : path;
 }
 
 function capBriefTitle(title: string): string {

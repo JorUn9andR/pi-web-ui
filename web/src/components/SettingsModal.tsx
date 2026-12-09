@@ -61,6 +61,18 @@ const ApprovalRulesTab = lazy(() =>
 );
 const PresetShareModal = lazy(() => import("./PresetShareModal").then((m) => ({ default: m.PresetShareModal })));
 
+/**
+ * 设置面板的引擎分支判定（唯一一处）：keel 与 pi 是同一套设置分区（同一 SDK、界面同形），
+ * 所以比较前先把 keel 归一成 pi——分区与导航只认这三个布尔量，不会两处走岔。
+ */
+function engineBranches(appEngine: string): { isClaude: boolean; isCodex: boolean; isPi: boolean } {
+	const engine = appEngine === "keel" ? "pi" : appEngine;
+	const isClaude = engine === "claude";
+	const isCodex = engine === "codex";
+	const isPi = engine === "pi";
+	return { isClaude, isCodex, isPi };
+}
+
 export function SettingsModal({ chat, ...props }: SettingsModalProps) {
 	const managedChat = useMemo(
 		() => ({
@@ -115,9 +127,7 @@ function LoadedSettingsModal({
 	} = useSettingsSync(serverSettings, (patch) => appSend({ type: "set_settings", ...patch } as never));
 	const { engine, managed } = useAppGlobals();
 	const engines = useEngineStatuses();
-	const isClaude = engine === "claude";
-	const isCodex = engine === "codex";
-	const isPi = engine === "pi" || engine === "keel";
+	const { isClaude, isCodex, isPi } = engineBranches(engine);
 	const defaultTab: SettingsTab = isPi ? "prompt" : "models";
 	const [tab, setTab] = useState<SettingsTab>(initialSection ?? defaultTab);
 	const modalRef = useRef<HTMLDivElement>(null);
