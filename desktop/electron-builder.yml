@@ -76,6 +76,7 @@ mac:
     - dmg
     - zip
   icon: web/public/icons/icon-1024.png
+  artifactName: ${productName}-${version}-mac-${arch}.${ext}
 linux:
   target: AppImage
   icon: web/public/icons/icon-1024.png
