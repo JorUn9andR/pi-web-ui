@@ -205,6 +205,13 @@ function buildRebuiltContext(messages: readonly UiMessage[]): string {
 }
 
 /**
+ * A browser refresh or a short network drop detaches the last sink for a moment. Pending
+ * approvals/questions wait this long for a reattach instead of being denied/cancelled at
+ * once. A session that never had a client (plugin:/scheduler: runs) still fails fast.
+ */
+const DETACHED_CLIENT_GRACE_MS = 30_000;
+
+/**
  * `argumentsText` 字段本身：没有入参时**不写这个键**（`{}` 会让「无参」与「参数没送到」同形，#1136）。
  * 判定与格式化单源在 `packages/keel/src/tool-args-text.ts`。
  */
@@ -478,8 +485,19 @@ export class UniversalSession implements DispatchSession {
 	/** Engine permission requests awaiting a human answer: approval id -> request info. */
 	private readonly pendingApprovals = new Map<
 		string,
-		{ requestId: string; toolName: string; driver?: BaseAgentDriver; conversationId?: string }
+		{
+			requestId: string;
+			toolName: string;
+			driver?: BaseAgentDriver;
+			conversationId?: string;
+			/** Re-sent to a sink that attaches after a refresh, so the dialog survives the gap. */
+			frame: Extract<ServerMessage, { type: "tool_approval_pending" }>;
+		}
 	>();
+	/** The last browser went away: hold approvals/questions briefly for a reconnect. */
+	private detachGraceTimer: NodeJS.Timeout | null = null;
+	private detachGraceExpired = false;
+	private everAttached = false;
 	/** Auto-deny timers for approvals nobody may answer (unattended runs). */
 	private readonly approvalTimers = new Map<string, NodeJS.Timeout>();
 	private readonly pendingPageCalls = new Map<
@@ -583,6 +601,7 @@ export class UniversalSession implements DispatchSession {
 		this.schedulerStore = opts.schedulerStore;
 		this.claimStore = opts.claimStore;
 		this.sinks.add(opts.send);
+		this.everAttached = true;
 		this.store = opts.store;
 		this.planStore = opts.planStore ?? new PlanStore();
 		this.stateStore = opts.stateStore;
@@ -1146,6 +1165,9 @@ export class UniversalSession implements DispatchSession {
 
 	attachSink(send: (msg: ServerMessage) => void): void {
 		this.sinks.add(send);
+		this.everAttached = true;
+		this.detachGraceExpired = false;
+		this.clearDetachGrace();
 		this.pushClaudePermission();
 		this.pushSettings();
 		void this.pushSlashCommands();
@@ -1161,10 +1183,52 @@ export class UniversalSession implements DispatchSession {
 		// 新 sink 没有基线，第一帧本来就是全量；不必（也不该）拿 `force` 把全场都顶成整包。
 		this.flushSnapshot();
 		this.pushQuestionQueue();
+		this.pushPendingApprovals(send);
 	}
 
 	detachSink(send: (msg: ServerMessage) => void): void {
 		this.sinks.delete(send);
+		if (this.sinks.size > 0 || this.disposed) return;
+		// A refresh closes the old socket and reconnects a moment later. Keep pending
+		// interactions answerable for a short grace instead of denying them immediately.
+		this.armDetachGrace();
+	}
+
+	private armDetachGrace(): void {
+		this.clearDetachGrace();
+		this.detachGraceExpired = false;
+		this.detachGraceTimer = setTimeout(() => {
+			this.detachGraceTimer = null;
+			if (this.disposed || this.sinks.size > 0) return;
+			this.detachGraceExpired = true;
+			this.denyPendingApprovals("no attached client");
+			this.cancelPendingQuestions("no attached client");
+		}, DETACHED_CLIENT_GRACE_MS);
+		this.detachGraceTimer.unref?.();
+	}
+
+	private clearDetachGrace(): void {
+		if (this.detachGraceTimer) clearTimeout(this.detachGraceTimer);
+		this.detachGraceTimer = null;
+	}
+
+	/** No sink right now, but this session had one and the gap is still inside the grace. */
+	private canWaitForDetachedClient(): boolean {
+		return this.sinks.size === 0 && this.everAttached && !this.detachGraceExpired && !this.disposed;
+	}
+
+	/** Re-send outstanding approvals to a sink that just (re)attached, e.g. after a refresh. */
+	private pushPendingApprovals(send: (msg: ServerMessage) => void): void {
+		for (const entry of this.pendingApprovals.values()) {
+			try {
+				send(entry.frame);
+			} catch {}
+		}
+	}
+
+	private cancelPendingQuestions(reason: string): void {
+		const conversations = new Set(this.askWaiter.list().map((item) => item.conversationId));
+		for (const conversationId of conversations) this.askWaiter.cancelConversation(conversationId, reason);
 	}
 
 	sinkCount(): number {
@@ -1174,7 +1238,11 @@ export class UniversalSession implements DispatchSession {
 	private askUserForConversation(conversationId: string): AskUserPort {
 		return {
 			askUser: async (questions, signal): Promise<QuestionResult> => {
-				if (this.sinks.size === 0) return { cancelled: true, reason: "No attached client" };
+				// During a refresh gap the question is queued (and re-pushed on attach); only a
+				// session that never had a client fails fast.
+				if (this.sinks.size === 0 && !this.canWaitForDetachedClient()) {
+					return { cancelled: true, reason: "No attached client" };
+				}
 				if (this.stateStore?.getSettingsSnapshot(this.clientId)?.questionnaireEnabled === false)
 					return { cancelled: true, reason: "Questionnaire disabled" };
 				const timeoutSeconds = this.stateStore?.getSettingsSnapshot(this.clientId)?.questionTimeoutSeconds ?? 0;
@@ -2273,7 +2341,21 @@ export class UniversalSession implements DispatchSession {
 		},
 	): void {
 		const id = `${opts?.idPrefix ?? ""}${requestId}`;
-		if (this.sinks.size === 0) {
+		const convId = opts?.conversationId;
+		const frame: Extract<ServerMessage, { type: "tool_approval_pending" }> = {
+			type: "tool_approval_pending",
+			id,
+			toolCallId: `tc-${requestId}`,
+			toolName,
+			params,
+			reason: opts?.reason ?? "",
+			reasonEn: opts?.reasonEn ?? "",
+			scopeless: true,
+			...(opts?.conversationTitle ? { conversationTitle: opts.conversationTitle } : {}),
+			...(convId ? { conversationId: convId } : {}),
+			...(opts?.suggestions ? { suggestions: opts.suggestions } : {}),
+		};
+		if (this.sinks.size === 0 && !this.canWaitForDetachedClient()) {
 			void driver.respondApproval(requestId, "deny", undefined, "no attached client");
 			this.emitNotice(
 				"warning",
@@ -2282,7 +2364,13 @@ export class UniversalSession implements DispatchSession {
 			);
 			return;
 		}
-		this.pendingApprovals.set(id, { requestId, toolName, driver, conversationId: opts?.conversationId });
+		this.pendingApprovals.set(id, {
+			requestId,
+			toolName,
+			driver,
+			conversationId: opts?.conversationId,
+			frame,
+		});
 		const timeoutMs = unattendedApprovalTimeoutMs(this.clientId);
 		if (timeoutMs !== null) {
 			const timer = setTimeout(() => {
@@ -2301,20 +2389,7 @@ export class UniversalSession implements DispatchSession {
 			timer.unref?.();
 			this.approvalTimers.set(id, timer);
 		}
-		const convId = opts?.conversationId;
-		this.send({
-			type: "tool_approval_pending",
-			id,
-			toolCallId: `tc-${requestId}`,
-			toolName,
-			params,
-			reason: opts?.reason ?? "",
-			reasonEn: opts?.reasonEn ?? "",
-			scopeless: true,
-			...(opts?.conversationTitle ? { conversationTitle: opts.conversationTitle } : {}),
-			...(convId ? { conversationId: convId } : {}),
-			...(opts?.suggestions ? { suggestions: opts.suggestions } : {}),
-		});
+		this.send(frame);
 	}
 
 	resolveToolApproval(
@@ -5789,6 +5864,7 @@ export class UniversalSession implements DispatchSession {
 
 	dispose(): void {
 		this.disposed = true;
+		this.clearDetachGrace();
 		if (this.acpReplayTimer) {
 			clearTimeout(this.acpReplayTimer);
 			this.acpReplayTimer = null;

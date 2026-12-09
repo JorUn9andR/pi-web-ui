@@ -173,6 +173,8 @@ events.jsonl    追加式生命周期流水（有字节上限，截断后只留�
 
 Claude Code、Codex、Agy 与 Durable 共用 Universal 会话里的 `AskUserWaiter`，但问卷生产端按引擎能力分流：Claude 使用原生 `AskUserQuestion` 的 `can_use_tool` 控制通道，Codex 使用 `app-server` 的原生 `request_user_input`，Agy 使用 `acp --stdio` 的表单 `elicitation/create`；三者不再向 internal MCP 重复声明 `ask_user_question`。Durable 把宿主问卷工具注册进自己的 registry。四引擎都投影 `pendingQuestion`、推送 `question_queue`、回答后发 `question_retracted`，停止/关闭/禁用设置会结算对应会话的等待。Universal 的待答状态可在同进程重连恢复，不承诺服务进程重启后恢复。
 
+**刷新/短断线不丢待答交互**：页面刷新会先断开旧 sink 再连新 sink，空档里引擎可能正好弹审批或问卷。最后一个 sink 断开后，会话进入 30s 宽限：审批照常登记、问卷照常入 `AskUserWaiter`，但不立刻拒绝/取消；新 sink attach 时把未决审批帧重新下发（必须在 `flushSnapshot` 之后，避免快照把对话框顶掉），问卷由快照 `pendingQuestion` / `question_queue` 恢复。宽限期满仍无人回来才按 `no attached client` 拒绝审批、取消问卷；从未挂过界面的无人值守会话（plugin:/scheduler:）仍立即失败，不让 CLI 白等。守卫：`tests/unit/claude-approval-bridge.test.ts`、`tests/unit/universal-questionnaire.test.ts`。
+
 ## 引擎与原生 CLI 的共用检测
 
 `packages/keel/src/engine-catalog.ts` 是引擎 ID、包名、安装命令和独立 CLI 能力的单源，供引擎管理、协议类型和 CLI 工作台使用。`server/engine-cli.ts` 统一解析 PATH、常见安装目录和全局包的 `package.json.bin`，并生成不经过 shell 的 `{file, args}`；版本探针、Claude/Codex 驱动与原生 PTY 都使用这份结果，不再各自维护路径查找逻辑。全局包位置继续复用 `global-loader.ts`，只安装库或残缺 bin 不代表存在可启动的 CLI。
