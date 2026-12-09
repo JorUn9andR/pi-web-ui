@@ -85,7 +85,7 @@ export function CommunityThemesSection({
 		try {
 			await uninstallCommunityTheme(id);
 			onReloadThemes();
-			if (currentTheme === id) onThemeChange("flow-zurich");
+			if (currentTheme === id) onThemeChange("flow-silk-light");
 		} catch (err) {
 			setError(err instanceof Error ? err.message : String(err));
 		} finally {

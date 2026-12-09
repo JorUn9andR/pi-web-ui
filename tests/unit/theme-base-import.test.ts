@@ -5,7 +5,9 @@ import { describe, expect, it } from "vitest";
 import { readThemeCss } from "../../server/themes.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const FLOW_ZURICH_CSS = join(ROOT, "themes", "flow-zurich.css");
+const FLOW_SILK_LIGHT_CSS = join(ROOT, "themes", "flow-silk-light.css");
+const FLOW_SILK_DARK_CSS = join(ROOT, "themes", "flow-silk-dark.css");
+const FLOW_SILK_EYE_CSS = join(ROOT, "themes", "flow-silk-eye.css");
 const FLOW_BASE_CSS = join(ROOT, "themes", "bases", "flow-base.css");
 
 describe("主题基底解耦与 @import 服务端内联体系", () => {
@@ -19,21 +21,23 @@ describe("主题基底解耦与 @import 服务端内联体系", () => {
 		expect(baseContent).toContain(".thinking");
 	});
 
-	it("flow-zurich.css 仅作为纯调色板 + 引入公共基底，体积精简 80% 以上", () => {
-		const zurichRaw = readFileSync(FLOW_ZURICH_CSS, "utf8");
-		expect(zurichRaw.split("\n").length).toBeLessThan(250);
-		expect(zurichRaw).toMatch(/@import\s+["']\.\/bases\/flow-base\.css["']/);
+	it("flow-silk-light.css 与 flow-silk-dark.css 仅作为纯调色板 + 引入公共基底，体积精简 80% 以上", () => {
+		for (const file of [FLOW_SILK_LIGHT_CSS, FLOW_SILK_DARK_CSS, FLOW_SILK_EYE_CSS]) {
+			const raw = readFileSync(file, "utf8");
+			expect(raw.split("\n").length).toBeLessThan(250);
+			expect(raw).toMatch(/@import\s+["']\.\/bases\/flow-base\.css["']/);
+		}
 	});
 
 	it("readThemeCss 能完整内联展开 @import，为客户端生成单文件高性能样式表", () => {
-		const inlined = readThemeCss(FLOW_ZURICH_CSS);
+		const inlined = readThemeCss(FLOW_SILK_LIGHT_CSS);
 		expect(inlined).not.toContain('@import "./bases/flow-base.css"');
 		expect(inlined).toContain(".msg-assistant .msg-body");
 		expect(inlined).toContain(".thinking");
 	});
 
 	it("readThemeCss 返回的整份样式表被 @layer theme { } 包裹（且只包最外层一次）", () => {
-		const css = readThemeCss(FLOW_ZURICH_CSS);
+		const css = readThemeCss(FLOW_SILK_LIGHT_CSS);
 		expect(css.trimStart().startsWith("@layer theme {")).toBe(true);
 		expect(css.trimEnd().endsWith("}")).toBe(true);
 		expect(css.match(/@layer\s+theme\s*\{/g)?.length ?? 0).toBe(1);

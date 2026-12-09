@@ -1,0 +1,165 @@
+/* theme-name: 极简行文 · 丝绸白 */
+/* theme-name-en: Pure Flow · Silk Light */
+/* theme-group: builtin */
+
+@import "./bases/flow-base.css";
+
+:root {
+	color-scheme: light;
+	--flow-shadow: #0f172a;
+	--flow-mesh-a: rgba(16, 185, 129, 0.08);
+	--flow-mesh-b: rgba(100, 116, 139, 0.09);
+	--flow-glass-edge: rgba(255, 255, 255, 0.9);
+	--bg: #fafafa;
+	--bg-elev: #ffffff;
+	--bg-elev2: #f4f4f5;
+	--border: rgba(17, 24, 39, 0.08);
+	--border-soft: rgba(17, 24, 39, 0.045);
+	--text: #111827;
+	--text-dim: #4b5563;
+	--text-faint: #6b7280;
+	--accent: #059669;
+	--accent-contrast: #ffffff;
+	--accent-soft: rgba(5, 150, 105, 0.1);
+	--green: #047857;
+	--on-green: #ffffff;
+	--green-soft: rgba(5, 150, 105, 0.12);
+	--red: #dc2626;
+	--on-red: #ffffff;
+	--red-soft: rgba(220, 38, 38, 0.1);
+	--amber: #b45309;
+	--on-amber: #ffffff;
+	--blue: #1d4ed8;
+	--on-blue: #ffffff;
+	--blue-soft: rgba(29, 78, 216, 0.1);
+
+	--term-bg: #f8fafc;
+	--term-fg: #111827;
+	--term-cursor: #059669;
+	--term-cursor-accent: #ffffff;
+	--term-selection: rgba(5, 150, 105, 0.18);
+	--term-black: #1e293b;
+	--term-red: #dc2626;
+	--term-green: #059669;
+	--term-yellow: #b45309;
+	--term-blue: #2563eb;
+	--term-magenta: #7c3aed;
+	--term-cyan: #0891b2;
+	--term-white: #f8fafc;
+	--term-bright-black: #64748b;
+	--term-bright-red: #ef4444;
+	--term-bright-green: #10b981;
+	--term-bright-yellow: #d97706;
+	--term-bright-blue: #3b82f6;
+	--term-bright-magenta: #8b5cf6;
+	--term-bright-cyan: #06b6d4;
+	--term-bright-white: #ffffff;
+
+	--mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+	--mermaid-font-size: 12px;
+	--tooltip-bg: #ffffff;
+	--code-bg: #f1f2f4;
+	--code-text: #111827;
+	--code-border: rgba(17, 24, 39, 0.06);
+	--code-pad: 10px 14px;
+	--card-body-pad: 6px 16px 14px;
+	--err-text: #dc2626;
+	--red-text: #dc2626;
+	--amber-text: #b45309;
+	--info-blue: #1d4ed8;
+	--link: #047857;
+	--link-hover: #065f46;
+	--link-soft: #047857;
+	--md-strong: #111827;
+	--skill-blue: #1d4ed8;
+	--plugin-purple: #6d28d9;
+	--auth-green: #047857;
+	--scroll-thumb: rgba(17, 24, 39, 0.14);
+	--scroll-thumb-hover: rgba(17, 24, 39, 0.28);
+	--notice-err-bg: color-mix(in srgb, var(--bg-elev) 90%, var(--red));
+	--notice-warn-bg: color-mix(in srgb, var(--bg-elev) 90%, var(--amber));
+	--notice-info-bg: color-mix(in srgb, var(--bg) 92%, var(--blue));
+	--notice-err-border: var(--red);
+	--notice-warn-border: var(--amber);
+	--notice-info-border: var(--blue);
+	--send-blue: #059669;
+	--on-send-blue: #ffffff;
+	--send-blue-hover: #047857;
+	--stop-red: #dc2626;
+	--on-stop-red: #ffffff;
+	--stop-red-hover: #b91c1c;
+	--brand-grad-a: #111827;
+	--brand-grad-b: #059669;
+	--search-active-fg: #111827;
+	--switch-bg-off: #d1d5db;
+	--switch-border-off: #9ca3af;
+	--switch-knob: #ffffff;
+	--switch-bg-on: #059669;
+	--switch-border-on: #059669;
+	--switch-knob-on: #ffffff;
+	--bg-elev3: rgba(17, 24, 39, 0.045);
+	--sunken-bg: rgba(15, 23, 42, 0.06);
+	--glow-015: rgba(17, 24, 39, 0.015);
+	--glow-025: rgba(17, 24, 39, 0.025);
+	--glow-03: rgba(17, 24, 39, 0.03);
+	--glow-04: rgba(17, 24, 39, 0.04);
+	--glow-05: rgba(17, 24, 39, 0.05);
+	--glow-12: rgba(17, 24, 39, 0.1);
+	--glow-18: rgba(17, 24, 39, 0.14);
+	--glow-22: rgba(17, 24, 39, 0.18);
+	--glow-38: rgba(17, 24, 39, 0.28);
+	--control-fg: #111827;
+	--control-bg: rgba(255, 255, 255, 0.85);
+	--control-border: rgba(17, 24, 39, 0.08);
+	--bg-image: none;
+	--bg-image-dim: 0.5;
+	--bg-image-blur: 0px;
+
+	--wallpaper-panel-alpha: 78%;
+	--topbar-bg: rgba(250, 250, 250, 0.72);
+	--statusbar-bg: rgba(250, 250, 250, 0.72);
+	--panel-bg: rgba(250, 250, 250, 0.7);
+	--card-bg: rgba(255, 255, 255, 0.78);
+	--chip-bg: rgba(17, 24, 39, 0.04);
+
+	--msgs-bg: transparent;
+	--inputbox-bg: rgba(255, 255, 255, 0.76);
+	--menu-bg: rgba(255, 255, 255, 0.94);
+}
+
+.hljs {
+	color: #111827;
+}
+.hljs-doctag,
+.hljs-keyword,
+.hljs-meta .hljs-keyword {
+	color: #be185d;
+}
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.function_ {
+	color: #0369a1;
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-literal,
+.hljs-number {
+	color: #b45309;
+}
+.hljs-string,
+.hljs-regexp {
+	color: #047857;
+}
+.hljs-built_in,
+.hljs-type {
+	color: #6d28d9;
+}
+.hljs-comment,
+.hljs-code {
+	color: #6b7280;
+	font-style: italic;
+}
+.hljs-tag,
+.hljs-name {
+	color: #1d4ed8;
+}

@@ -1,0 +1,165 @@
+/* theme-name: 极简行文 · 曜石炭灰 */
+/* theme-name-en: Pure Flow · Silk Dark */
+/* theme-group: builtin */
+
+@import "./bases/flow-base.css";
+
+:root {
+	color-scheme: dark;
+	--flow-shadow: #000000;
+	--flow-mesh-a: rgba(52, 211, 153, 0.08);
+	--flow-mesh-b: rgba(148, 163, 184, 0.08);
+	--flow-glass-edge: rgba(255, 255, 255, 0.08);
+	--bg: #15171c;
+	--bg-elev: #1d2027;
+	--bg-elev2: #242830;
+	--border: rgba(255, 255, 255, 0.08);
+	--border-soft: rgba(255, 255, 255, 0.045);
+	--text: #f3f4f6;
+	--text-dim: #9ca3af;
+	--text-faint: #8b929e;
+	--accent: #34d399;
+	--accent-contrast: #06281e;
+	--accent-soft: rgba(52, 211, 153, 0.14);
+	--green: #34d399;
+	--on-green: #06281e;
+	--green-soft: rgba(52, 211, 153, 0.14);
+	--red: #f87171;
+	--on-red: #1a1a1a;
+	--red-soft: rgba(248, 113, 113, 0.14);
+	--amber: #fbbf24;
+	--on-amber: #1a1a1a;
+	--blue: #60a5fa;
+	--on-blue: #0f172a;
+	--blue-soft: rgba(96, 165, 250, 0.15);
+
+	--term-bg: #121419;
+	--term-fg: #f3f4f6;
+	--term-cursor: #34d399;
+	--term-cursor-accent: #15171c;
+	--term-selection: rgba(52, 211, 153, 0.25);
+	--term-black: #1d2027;
+	--term-red: #f87171;
+	--term-green: #34d399;
+	--term-yellow: #fbbf24;
+	--term-blue: #60a5fa;
+	--term-magenta: #c084fc;
+	--term-cyan: #38bdf8;
+	--term-white: #f3f4f6;
+	--term-bright-black: #6b7280;
+	--term-bright-red: #fca5a5;
+	--term-bright-green: #6ee7b7;
+	--term-bright-yellow: #fde68a;
+	--term-bright-blue: #93c5fd;
+	--term-bright-magenta: #e9d5ff;
+	--term-bright-cyan: #7dd3fc;
+	--term-bright-white: #ffffff;
+
+	--mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+	--mermaid-font-size: 12px;
+	--tooltip-bg: #242830;
+	--code-bg: #101216;
+	--code-text: #f3f4f6;
+	--code-border: rgba(255, 255, 255, 0.08);
+	--code-pad: 10px 14px;
+	--card-body-pad: 6px 16px 14px;
+	--err-text: #f87171;
+	--red-text: #f87171;
+	--amber-text: #fbbf24;
+	--info-blue: #60a5fa;
+	--link: #34d399;
+	--link-hover: #6ee7b7;
+	--link-soft: #34d399;
+	--md-strong: #ffffff;
+	--skill-blue: #60a5fa;
+	--plugin-purple: #c084fc;
+	--auth-green: #34d399;
+	--scroll-thumb: rgba(255, 255, 255, 0.18);
+	--scroll-thumb-hover: rgba(255, 255, 255, 0.34);
+	--notice-err-bg: color-mix(in srgb, var(--bg-elev) 88%, var(--red));
+	--notice-warn-bg: color-mix(in srgb, var(--bg-elev) 88%, var(--amber));
+	--notice-info-bg: color-mix(in srgb, var(--bg) 92%, var(--blue));
+	--notice-err-border: var(--red);
+	--notice-warn-border: var(--amber);
+	--notice-info-border: var(--blue);
+	--send-blue: #34d399;
+	--on-send-blue: #06281e;
+	--send-blue-hover: #6ee7b7;
+	--stop-red: #ef4444;
+	--on-stop-red: #ffffff;
+	--stop-red-hover: #dc2626;
+	--brand-grad-a: #f3f4f6;
+	--brand-grad-b: #34d399;
+	--search-active-fg: #ffffff;
+	--switch-bg-off: #2e333d;
+	--switch-border-off: #4b5563;
+	--switch-knob: #f3f4f6;
+	--switch-bg-on: #34d399;
+	--switch-border-on: #34d399;
+	--switch-knob-on: #06281e;
+	--bg-elev3: rgba(255, 255, 255, 0.06);
+	--sunken-bg: rgba(0, 0, 0, 0.45);
+	--glow-015: rgba(255, 255, 255, 0.02);
+	--glow-025: rgba(255, 255, 255, 0.04);
+	--glow-03: rgba(255, 255, 255, 0.05);
+	--glow-04: rgba(255, 255, 255, 0.07);
+	--glow-05: rgba(255, 255, 255, 0.09);
+	--glow-12: rgba(255, 255, 255, 0.14);
+	--glow-18: rgba(255, 255, 255, 0.2);
+	--glow-22: rgba(255, 255, 255, 0.26);
+	--glow-38: rgba(255, 255, 255, 0.42);
+	--control-fg: #f3f4f6;
+	--control-bg: rgba(36, 40, 48, 0.85);
+	--control-border: rgba(255, 255, 255, 0.1);
+	--bg-image: none;
+	--bg-image-dim: 0.5;
+	--bg-image-blur: 0px;
+
+	--wallpaper-panel-alpha: 78%;
+	--topbar-bg: rgba(21, 23, 28, 0.72);
+	--statusbar-bg: rgba(21, 23, 28, 0.72);
+	--panel-bg: rgba(21, 23, 28, 0.7);
+	--card-bg: rgba(29, 32, 39, 0.76);
+	--chip-bg: rgba(255, 255, 255, 0.055);
+
+	--msgs-bg: transparent;
+	--inputbox-bg: rgba(29, 32, 39, 0.74);
+	--menu-bg: rgba(27, 30, 37, 0.94);
+}
+
+.hljs {
+	color: #f3f4f6;
+}
+.hljs-doctag,
+.hljs-keyword,
+.hljs-meta .hljs-keyword {
+	color: #f472b6;
+}
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.function_ {
+	color: #38bdf8;
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-literal,
+.hljs-number {
+	color: #fbbf24;
+}
+.hljs-string,
+.hljs-regexp {
+	color: #34d399;
+}
+.hljs-built_in,
+.hljs-type {
+	color: #c084fc;
+}
+.hljs-comment,
+.hljs-code {
+	color: #8b929e;
+	font-style: italic;
+}
+.hljs-tag,
+.hljs-name {
+	color: #60a5fa;
+}

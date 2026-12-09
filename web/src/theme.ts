@@ -45,7 +45,7 @@ export interface ThemeCatalogResponse {
 }
 
 const STORAGE_KEY = THEME_STORAGE_KEY;
-export const DEFAULT_THEME_ID = "flow-zurich";
+export const DEFAULT_THEME_ID = "flow-silk-light";
 const LINK_ID = "theme-stylesheet";
 const THEME_ASSET_REV = Date.now().toString(36);
 let assetReload = 0;
@@ -62,11 +62,28 @@ const linkStates = new WeakMap<HTMLLinkElement, LinkState>();
 let seq = 0;
 export const THEME_CHANGE_EVENT = "pi-web-ui:theme-change";
 
+/**
+ * 当前主题的亮/暗归属（单源：写在 `<html data-theme-scheme>`，其余地方只读）。
+ * 只在 useTheme 里由主题清单的 `scheme` 推出来写一次；设置弹窗等等一律读这里，
+ * 于是「换主题 → 跟随亮暗」是同一个结论，不需要各页各猜一份（也没有任何浏览器存储）。
+ */
+export function applyThemeScheme(scheme: "dark" | "light"): void {
+	if (typeof document === "undefined") return;
+	const html = document.documentElement;
+	if (html.getAttribute("data-theme-scheme") === scheme) return;
+	html.setAttribute("data-theme-scheme", scheme);
+}
+
+export function currentThemeScheme(): "dark" | "light" {
+	if (typeof document === "undefined") return "dark";
+	return document.documentElement.getAttribute("data-theme-scheme") === "light" ? "light" : "dark";
+}
+
 export function loadTheme(): string | null {
 	try {
 		const saved = localStorage.getItem(STORAGE_KEY);
 		if (saved === "none") return null;
-		if (saved && saved !== "dark") return saved;
+		if (saved && saved !== "dark" && saved !== "flow-zurich") return saved;
 	} catch {}
 	return DEFAULT_THEME_ID;
 }
@@ -211,6 +228,12 @@ export function useTheme() {
 		else applyTheme(theme);
 		saveTheme(theme);
 	}, [theme, connected]);
+
+	// 主题 → 亮/暗归属：清单里带 scheme，缺省按暗色（内置默认主题是暗底）。
+	const scheme = theme ? (themes.find((info) => info.id === theme)?.scheme ?? "dark") : "dark";
+	useEffect(() => {
+		applyThemeScheme(scheme);
+	}, [scheme]);
 
 	const switchTheme = (id: string | null) => setTheme(id);
 
