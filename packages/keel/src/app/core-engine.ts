@@ -52,9 +52,11 @@ import {
 	type PluginRefreshHost,
 } from "./plugin-refresh.js";
 import {
+	buildCoordination,
 	findSessionOwnerWithClaims,
-	checkParallelWork,
 	listParallelProjectPeers,
+	notifyParallelWork,
+	type CoordinationHost,
 	type ParallelProjectPeer,
 	chatFromScheduler,
 	releaseSchedulerClient,
@@ -65,10 +67,10 @@ import {
 	armOfflineRowExpiry,
 	checkHeldSessionNotice,
 	clearOfflineRows,
-	handleClientDetach,
 	listExternalRunning,
 	offlineRowsTtlMs,
 } from "./engine-elsewhere.js";
+import { bindSink, detachSink, type SocketLedger } from "./engine-socket-ledger.js";
 import { adoptOrphanRuntime, findAdoptableOrphan } from "./engine-orphans.js";
 import { TranscriptClaims } from "./transcript-claims.js";
 import {
@@ -262,7 +264,7 @@ export class CoreEngine implements EngineService {
 			// 别处开着、没在跑：过户到本客户端再打开；返回值必须透传，false = 没搬成，调用方 fail-closed。
 			takeOverElsewhere: (targetClientId, owner) =>
 				this.takeOverConversation(targetClientId, owner.clientId, owner.conversationId),
-			checkParallelWork: (clientId, conv) => this.checkParallelWork(clientId, conv),
+			checkParallelWork: (clientId, conv) => notifyParallelWork(this.coordinationHost, clientId, conv),
 			fallbackPageCall: (req, signal) => this.dispatchBackgroundPageCall(req, signal),
 		});
 		this.runtimes.set(clientId, runtime);
@@ -304,35 +306,24 @@ export class CoreEngine implements EngineService {
 	}
 
 	/** 记一个活着的帧出口：最新的记进 `senders`（进程级广播用），全部留账（拆连接要看还有没有活 socket）。 */
-	private bindSender(clientId: string, send: FrameSender): void {
-		const sockets = this.sockets.get(clientId);
-		if (sockets) sockets.add(send);
-		else this.sockets.set(clientId, new Set([send]));
-		this.senders.set(clientId, send);
+	private bindSender = (clientId: string, send: FrameSender): void => bindSink(this.socketLedger, clientId, send);
+
+	/** 这条连接此刻的账（帧出口 / 活 socket / 离线计时）：`engine-socket-ledger.ts` 只认这几个字段。 */
+	private get socketLedger(): SocketLedger {
+		return {
+			sockets: this.sockets,
+			senders: this.senders,
+			runtimes: this.runtimes,
+			connectFrames: this.connectFrames,
+			offlineSince: this.offlineSince,
+			offlineTimers: this.offlineTimers,
+			cleanupRuntime: (id, runtime) => this.cleanupClientRuntime(id, runtime),
+			notifyExternalRunning: (id) => this.notifyExternalRunning(id),
+		};
 	}
 
-	detach(clientId: string, send: FrameSender): void {
-		const sockets = this.sockets.get(clientId);
-		if (sockets?.delete(send) && sockets.size > 0) {
-			// 还有别的 socket 活着：只把出口让给剩下的那个，运行时不动（老 `detachSink()` 也只收自己那份 sink）。
-			if (this.senders.get(clientId) === send) this.senders.set(clientId, [...sockets].at(-1)!);
-			return;
-		}
-		this.sockets.delete(clientId);
-		this.senders.delete(clientId);
-		const runtime = this.runtimes.get(clientId);
-		if (!runtime) {
-			this.connectFrames.delete(clientId);
-			return;
-		}
-		const shouldDispose = handleClientDetach(clientId, runtime, this.offlineSince, this.offlineTimers, () => {
-			this.notifyExternalRunning(clientId);
-		});
-		if (shouldDispose) {
-			this.cleanupClientRuntime(clientId, runtime);
-		}
-		this.notifyExternalRunning(clientId);
-	}
+	/** 一条 socket 走了：逻辑全在 `engine-socket-ledger.ts`（最后一条才收运行时）。 */
+	detach = (clientId: string, send: FrameSender): void => detachSink(this.socketLedger, clientId, send);
 
 	private cleanupClientRuntime(clientId: string, runtime: ClientRuntime): void {
 		this.sharedViewers.cleanupClient(clientId, this.runtimes);
@@ -548,39 +539,32 @@ export class CoreEngine implements EngineService {
 	listParallelProjectPeers(cwd: string, excludeConvId?: string, excludeClientId?: string): ParallelProjectPeer[] {
 		return listParallelProjectPeers(this.runtimes, this.sockets, cwd, excludeConvId, excludeClientId);
 	}
-	private checkParallelWork(clientId: string, conv: Conversation | undefined): void {
-		const enabled = this.stateStore.getSettings(clientId)?.parallelReminderEnabled !== false;
-		const externalPeers =
-			enabled && conv?.meta.cwd ? this.options.externalParallelPeers?.(conv.meta.cwd, conv.id, clientId) : undefined;
-		checkParallelWork(
-			{
-				runtimes: this.runtimes,
-				sockets: this.sockets,
-				deliverTo: (cid, msg) => this.deliverTo(cid, msg),
-				...(externalPeers ? { externalPeers } : {}),
-			},
-			clientId,
-			conv,
-			enabled,
-		);
-	}
-	private coordination() {
+	/**
+	 * 协调层（定时任务投递 / 唤醒 / 并行提醒）要的那份自理面：`engine-coordination.ts` 只认这一份，
+	 * 门面自己的私有账不外泄。取数的分支（开关、另一引擎的并行者）也住在那里。
+	 */
+	private get coordinationHost(): CoordinationHost {
 		return {
 			isQuiesced: () => this.isQuiesced(),
-			attach: (cid: string, send: FrameSender) => this.attach(cid, send),
+			attach: (clientId, send) => this.attach(clientId, send),
 			runtimes: this.runtimes,
 			sockets: this.sockets,
-			clearOffline: (cid: string) => this.clearOffline(cid),
-			cleanupRuntime: (cid: string, rt: ClientRuntime) => this.cleanupClientRuntime(cid, rt),
-			notifyExternalRunning: () => this.notifyExternalRunning(),
+			deliverTo: (clientId, msg) => this.deliverTo(clientId, msg),
+			clearOffline: (clientId) => this.clearOffline(clientId),
+			cleanupRuntime: (clientId, runtime) => this.cleanupClientRuntime(clientId, runtime),
+			notifyExternalRunning: (clientId) => this.notifyExternalRunning(clientId),
+			parallelReminderEnabled: (clientId) => this.stateStore.getSettings(clientId)?.parallelReminderEnabled !== false,
+			externalParallelPeers: (cwd, convId, clientId) => this.options.externalParallelPeers?.(cwd, convId, clientId),
 		};
 	}
-	chatFromScheduler = (task: Parameters<typeof chatFromScheduler>[1]) => chatFromScheduler(this.coordination(), task);
+	chatFromScheduler = (task: Parameters<typeof chatFromScheduler>[1]) =>
+		chatFromScheduler(buildCoordination(this.coordinationHost), task);
 	/** 定时任务唤醒原对话（#1046）。 */
 	wakeConversation = (id: string, text: string, opts?: Parameters<typeof wakeConversation>[3]) =>
-		wakeConversation(this.coordination(), id, text, opts);
+		wakeConversation(buildCoordination(this.coordinationHost), id, text, opts);
 	getConversation = (id: string) => getConversationInfo(this.runtimes, id);
-	releaseSchedulerClient = (taskId: string): void => releaseSchedulerClient(this.coordination(), taskId);
+	releaseSchedulerClient = (taskId: string): void =>
+		releaseSchedulerClient(buildCoordination(this.coordinationHost), taskId);
 	scheduledConversationFile = (ownerId: string, convId: string) =>
 		findScheduledConversationFile(this.runtimes, ownerId, convId);
 	private dispatchBackgroundPageCall = (

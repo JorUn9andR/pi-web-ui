@@ -21,8 +21,8 @@ const here = dirname(fileURLToPath(import.meta.url));
 const ROOT = join(here, "..", "..");
 const SESSION = join(ROOT, "server", "universal", "universal-session.ts");
 
-/** 基线（Phase 0 建棘轮时实测 5813）。只能改小。 */
-const BUDGET = 5813;
+/** 基线（Phase 0 建棘轮时实测 5813；拆出 turn-plan / acp-subagent-runtime 后实测 5509）。只能改小。 */
+const BUDGET = 5509;
 
 function lines(path: string): number {
 	// 与 `wc -l` 同口径（只数换行），文档里的基线数字才对得上。

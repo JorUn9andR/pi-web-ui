@@ -584,17 +584,5 @@ export interface EngineService {
 	pluginClient?(): DispatchSession | undefined;
 }
 
-export interface SessionOwnerInfo {
-	clientId: string;
-	convId: string;
-	title: string;
-	cwd: string;
-	isStreaming: boolean;
-	connected: boolean;
-}
-
-export interface ProjectRunnerInfo {
-	clientId: string;
-	title: string;
-	sessionFile?: string;
-}
+/** 归属描述（`SessionOwnerInfo` / `ProjectRunnerInfo`）住在 `engine-service-owners.ts`，导出面不变。 */
+export type { ProjectRunnerInfo, SessionOwnerInfo } from "./engine-service-owners.js";

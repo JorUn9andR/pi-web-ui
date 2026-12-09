@@ -150,6 +150,64 @@ export function checkParallelWork(
 	}
 }
 
+/**
+ * 定时任务 / 并行提醒要的那份**自理面**：门面只透出这几个动作与三张表，私有账不外泄。
+ *
+ * 这一份是「协调层」（调度器投递、唤醒、并行提醒）在门面里唯一的入口：
+ * 门面自己只需实现 `CoordinationHost`，下面两个函数就不再需要它知道门面内部长什么样。
+ */
+export interface CoordinationHost {
+	isQuiesced(): boolean;
+	attach(clientId: string, send: FrameSender): Promise<DispatchSession>;
+	runtimes: Map<string, ClientRuntime>;
+	sockets: ReadonlyMap<string, Set<FrameSender>>;
+	deliverTo(clientId: string, msg: ServerMessage): void;
+	clearOffline(clientId: string): void;
+	cleanupRuntime(clientId: string, runtime: ClientRuntime): void;
+	notifyExternalRunning(clientId?: string): void;
+	/** 设置里「同项目并行提醒」开关（缺省 = 开）。 */
+	parallelReminderEnabled(clientId: string): boolean;
+	/** 另一个引擎里同项目的并行运行者（由组合根装上的钩子提供，没装就没有）。 */
+	externalParallelPeers?(cwd: string, convId: string, clientId: string): ExternalParallelPeer[] | undefined;
+}
+
+/** 另一个引擎报上来的并行者：`checkParallelWork` 只认这三样（`clientId` / `convId` 不在本引擎账上）。 */
+export type ExternalParallelPeer = { title: string; isSubagent?: boolean; sameClient?: boolean };
+
+/** 把门面的自理面转成 `chatFromScheduler` / `wakeConversation` / `releaseSchedulerClient` 要的依赖。 */
+export function buildCoordination(host: CoordinationHost) {
+	return {
+		isQuiesced: () => host.isQuiesced(),
+		attach: (clientId: string, send: FrameSender) => host.attach(clientId, send),
+		runtimes: host.runtimes,
+		sockets: host.sockets,
+		clearOffline: (clientId: string) => host.clearOffline(clientId),
+		cleanupRuntime: (clientId: string, runtime: ClientRuntime) => host.cleanupRuntime(clientId, runtime),
+		notifyExternalRunning: () => host.notifyExternalRunning(),
+	};
+}
+
+/**
+ * 门面的并行提醒包装（老 `CoreEngine.checkParallelWork`）：先把「开关 + 另一引擎的并行者」问出来，
+ * 再交给 `checkParallelWork` 统一出帧（判据与文案全在那一处，这里只负责取数）。
+ */
+export function notifyParallelWork(host: CoordinationHost, clientId: string, conv: Conversation | undefined): void {
+	const enabled = host.parallelReminderEnabled(clientId);
+	const externalPeers =
+		enabled && conv?.meta.cwd ? host.externalParallelPeers?.(conv.meta.cwd, conv.id, clientId) : undefined;
+	checkParallelWork(
+		{
+			runtimes: host.runtimes,
+			sockets: host.sockets,
+			deliverTo: (cid, msg) => host.deliverTo(cid, msg),
+			...(externalPeers ? { externalPeers } : {}),
+		},
+		clientId,
+		conv,
+		enabled,
+	);
+}
+
 export async function chatFromScheduler(
 	deps: {
 		isQuiesced: () => boolean;

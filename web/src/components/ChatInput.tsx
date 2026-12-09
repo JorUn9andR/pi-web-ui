@@ -1,15 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { FiList, FiSquare, FiPaperclip, FiArrowUp, FiBookOpen, FiMic, FiCamera, FiTarget } from "react-icons/fi";
-import type {
-	FileSearchResult,
-	GoalStatus,
-	ModelInfo,
-	ProviderKeyInfo,
-	ProviderStatus,
-	SlashCommandInfo,
-	UiMessage,
-	UiState,
-} from "../types";
+import type { SlashCommandInfo } from "../types";
 import { isZhLocale, useT, useI18n } from "../i18n";
 import { appSend, useAppField, useEngineCapabilities } from "../app-globals";
 import {
@@ -52,7 +43,7 @@ import { groupMessageTargets } from "../device-group-messages";
 import { subscribeBotReference } from "../bot-reference";
 import { subscribeBotAiDraftMode } from "../bot-create";
 import { RecapBar } from "./RecapBar";
-import { useRecapSettings, type RecapContext } from "../recap";
+import { useRecapSettings } from "../recap";
 import {
 	insertGroupMember,
 	registerGroupMemberSink,
@@ -60,14 +51,12 @@ import {
 	groupMemberDeletion,
 	type GroupMemberReference,
 } from "../group-member-reference";
-import { DshPresetBar, type DshPresetInfo } from "./DshPresetBar";
+import { DshPresetBar } from "./DshPresetBar";
 import { ClaudePermissionBar } from "./ClaudePermissionBar";
 import { DshPermissionBar } from "./DshPermissionBar";
-import type { DshPermissionOption, UiAgentPreset } from "../types";
 import { useTemplates } from "./PromptTemplates";
 import { availableTemplateCommands, normalizeTemplateCommand } from "../template-commands";
-import { ComposerAttachmentChips, type ComposerAttachmentItem } from "../features/composer/ComposerAttachmentChips";
-import type { DraftAttachmentRef } from "../composer-draft";
+import { ComposerAttachmentChips } from "../features/composer/ComposerAttachmentChips";
 import { useComposerDraft } from "../features/composer/use-composer-draft";
 import { useComposerGhost } from "../features/composer/use-composer-ghost";
 import { ComposerTextArea } from "../features/composer/ComposerTextArea";
@@ -80,90 +69,11 @@ import {
 	useComposerResize,
 } from "../features/composer/use-composer-resize";
 import { useComposerSubmit } from "../features/composer/use-composer-submit";
+import type { ChatInputProps } from "../features/composer/chat-input-props";
 
 const IS_TOUCH = detectTouchFirstDevice();
 
 const COMPOSER_MAX_H = 320;
-
-interface ChatInputProps {
-	groupDevices?: readonly import("../device-group-messages").GroupDevice[];
-	groupReady?: boolean;
-	groupPrimaryBotName?: string;
-	groupConversationError?: string;
-	groupConversations?: readonly import("../device-group-messages").GroupBotConversation[];
-	onGroupSend?: (
-		text: string,
-		targets: string[],
-		conversationId?: string,
-		options?: { planOnly?: boolean },
-	) => Promise<boolean>;
-	onAbort?: () => void;
-	composerLeading?: import("../ui-slots").UiSlotEntry[];
-	composerActions?: import("../ui-slots").UiSlotEntry[];
-	onUiAction?: (item: import("../ui-slots").UiSlotEntry, value?: string) => void;
-	streaming: boolean;
-	messages: UiMessage[];
-	slashCommands: SlashCommandInfo[];
-	modelState: {
-		model: UiState["model"];
-		thinkingLevel: UiState["thinkingLevel"];
-		availableThinkingLevels: UiState["availableThinkingLevels"];
-	} | null;
-	models: ModelInfo[];
-	modelsLoading: boolean;
-	/** 待发附件：与 chips 渲染共用同一份形状（`ComposerAttachmentItem` 是唯一事实源）。 */
-	attachments: ComposerAttachmentItem[];
-	onRemoveAttachment: (path: string) => void;
-	/** 进行中的上传（图片解码 / 文件读盘）：由附件行原地显示，禁另起一行（见 `ComposerAttachmentChips`）。 */
-	pendingUploads?: import("../features/composer/ComposerAttachmentChips").ComposerPendingUpload[];
-	onAnnotateImage?: (attachment: ComposerAttachmentItem, dataUrl: string) => void | Promise<void>;
-	onAddImageFiles: (files: File[]) => void;
-	onAddLocalFiles: (files: File[]) => void;
-	onAddPathAttachment?: (a: {
-		path: string;
-		name: string;
-		mode?: "inline" | "reference" | "lines" | "page" | "canvas";
-		isDir?: boolean;
-		lines?: { start: number; end: number };
-		silent?: boolean;
-	}) => void;
-	fileSearch?: { reqId: number; ok: boolean; results: FileSearchResult[] } | null;
-	onSearchFiles?: (reqId: number, query: string) => void;
-	onNotice: (level: "info" | "warning" | "error", text: string) => void;
-	onSent: () => void;
-	onManageModels: () => void;
-	recallDrafts?: { text: string; seq: number }[];
-	providerKeys: Record<string, ProviderKeyInfo[]>;
-	providers?: ProviderStatus[];
-	/** 必有（可为 null）：`null` = 还没设默认模型，模型菜单仍要能 ☆ 指定第一台；不要传 undefined。 */
-	defaultModel: string | null;
-	quickPhrases: string[];
-	quickPhrasesEnabled: boolean;
-	composerCompleteEnabled?: boolean;
-	composerCompleteMinChars?: number;
-	composerCompleteAutoContinue?: boolean;
-	dshPermCurrent?: string | null;
-	claudePermCurrent?: string | null;
-	claudePermModes?: string[];
-	dshPermOptions?: DshPermissionOption[];
-	dshPermDefault?: string;
-	dshPreset?: DshPresetInfo | null;
-	dshPresets?: UiAgentPreset[];
-	dshPresetDefault?: string;
-	dshBlank?: boolean;
-	conversationId?: string;
-	planMode?: boolean;
-	sessionDraft?: { text: string; attachments?: DraftAttachmentRef[]; ts: number } | null;
-	sessionId?: string;
-	preserveDraftAcrossConversations?: boolean;
-	goal?: GoalStatus | null;
-	goalModeEnabled?: boolean;
-	botDraftPrompt?: string;
-	botDraftDefaultPrompt?: string;
-	activeBotId?: string | null;
-	/** 会话 recap 的上下文；群组房间等没有真实会话的输入框不传，就不渲染。 */
-	recapContext?: RecapContext;
-}
 
 export const ChatInput = memo(function ChatInput({
 	groupDevices,

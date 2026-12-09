@@ -121,25 +121,44 @@ describe("QQ 聊天对象账本（重启不改对话身份）", () => {
 
 		const secondReq = chat.mock.calls.at(-1)![0] as any;
 		expect(secondReq.sessionId).toBe(`session-${secondReq.accountId}.jsonl`);
-		// 账号/沙箱变了就不许续旧会话（换了机器人不能往旧 transcript 里写）
-		expect(second.peerSessionFor("peer-1", 0, { appId: "other" })).toBe("");
-		expect(second.peerSessionFor("peer-1", 0, { appId: "1905849155" })).toBe(secondReq.sessionId);
+		// 账号/沙箱变了就不许续旧会话（换了机器人不能往旧 transcript 里写）。
+		// 账本按「会话单元」存（单聊按人 / 群按群 / 频道按子频道），键由 conversationScope 单源给。
+		const scopeKey = second.conversationScope({ userOpenid: "peer-1" }).key;
+		expect(second.convSessionFor(scopeKey, { appId: "other" })).toBe("");
+		expect(second.convSessionFor(scopeKey, { appId: "1905849155" })).toBe(secondReq.sessionId);
 	});
 
 	it("/new（resetAuthorSession）丢掉旧会话文件：重启后也不接回去", async () => {
 		const { storage } = memoryStorage();
 		const chat = vi.fn(async (req: any) => receipt(req.accountId, `session-${req.accountId}.jsonl`));
-		const bridge = new QqBotBridge({
-			host: { chat, storage, broadcast: vi.fn() },
-			getConfig: () => ({ appId: "1905849155", allowAllSenders: true }),
-		});
-		await bridge.loadPeers();
-		await bridge.driveAuthor("peer-1", "hello", { userOpenid: "peer-1" });
+		const make = () =>
+			new QqBotBridge({
+				host: { chat, storage, broadcast: vi.fn() },
+				getConfig: () => ({ appId: "1905849155", allowAllSenders: true }),
+			});
 		const cfg = { appId: "1905849155" };
-		expect(bridge.peerSessionFor("peer-1", 0, cfg)).toBe(`session-${chat.mock.calls.at(-1)![0].accountId}.jsonl`);
+		const target = { userOpenid: "peer-1" };
 
-		await bridge.resetAuthorSession("peer-1", { userOpenid: "peer-1" }, cfg);
-		expect(bridge.peerSessionFor("peer-1", 1, cfg)).toBe("");
+		const first = make();
+		await first.loadPeers();
+		await first.driveAuthor("peer-1", "hello", target);
+		await first.savePeers();
+		const resumed = `session-${chat.mock.calls.at(-1)![0].accountId}.jsonl`;
+		expect(first.convSessionFor(first.conversationScope(target).key, cfg)).toBe(resumed);
+
+		// 重启后账本回填，会话文件仍认（群里发 /new 的是新实例，手上没有在途任务）
+		const second = make();
+		await second.loadPeers();
+		const scopeKey = second.conversationScope(target).key;
+		expect(second.convSessionFor(scopeKey, cfg)).toBe(resumed);
+		expect(await second.resetAuthorSession("peer-1", target, cfg)).toBe(true);
+		await second.savePeers();
+		expect(second.convSessionFor(scopeKey, cfg)).toBe("");
+
+		// 再重启也不接回旧会话（已落盘的\u201c忘掉\u201d不能被子下次读回来）
+		const third = make();
+		await third.loadPeers();
+		expect(third.convSessionFor(third.conversationScope(target).key, cfg)).toBe("");
 	});
 
 	it("最近对话也落盘（重启后工作台不是一片空白）", async () => {

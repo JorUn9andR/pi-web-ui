@@ -17,7 +17,7 @@ const FILE_LINE_RATCHET: Record<string, number> = {
 	"web/src/App.tsx": 794,
 	"web/src/components/LeftPanel.tsx": 495,
 	"web/src/use-chat.ts": 50,
-	"web/src/components/ChatInput.tsx": 1478,
+	"web/src/components/ChatInput.tsx": 1393,
 	"web/src/components/Message.tsx": 794,
 	"web/src/components/MessageList.tsx": 1125,
 	"web/src/components/RightPanel.tsx": 1120,
