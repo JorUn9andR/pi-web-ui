@@ -11,6 +11,10 @@ import type { MemoryCaller } from "./types.js";
 
 const SCOPE_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const RESERVED_SCOPES = new Set([".index", "node_modules", ".git"]);
+/** 需要两段才算一个 scope 的命名空间（`bot/<id>`、`plugin/<id>`、`workspace/<slug>`）。 */
+const MULTI_SEGMENT_NAMESPACES = new Set(["bot", "plugin", "workspace"]);
+/** 目录深度上限：与 `MemoryService.treeAll` 的遍历深度同一条，深处的东西面板本来也看不到。 */
+const MEMORY_MAX_FOLDER_DEPTH = 8;
 
 export function memoryBaseDir(dataDir: string): string {
 	return join(resolve(dataDir), "memory");
@@ -58,17 +62,61 @@ export function normalizeMemoryDocPath(rawPath: string): string {
 	if (!raw.toLowerCase().endsWith(".md")) {
 		raw = `${raw}.md`;
 	}
+	return normalizeMemoryRelSegments(raw, `memory document path "${rawPath}"`);
+}
+
+/**
+ * 归一化「只有路径、没有文件」的相对路径（空文件夹、显示别名的键）。
+ * 段规则与文章路径**完全一致**（`normalizeMemoryRelSegments` 单源），只是不强制 `.md`。
+ */
+export function normalizeMemoryFolderPath(rawPath: string): string {
+	const raw = String(rawPath ?? "")
+		.trim()
+		.replace(/\\/g, "/");
+	if (!raw) throw new Error("Memory folder path cannot be empty");
+	if (raw.startsWith("/") || /^[A-Za-z]:/.test(raw)) {
+		throw new Error(`Memory folder path must be relative: ${rawPath}`);
+	}
+	const normalized = normalizeMemoryRelSegments(raw, `memory folder path "${rawPath}"`);
+	if (normalized.split("/").length > MEMORY_MAX_FOLDER_DEPTH) {
+		throw new Error(`Memory folder path is too deep (max ${MEMORY_MAX_FOLDER_DEPTH}): ${rawPath}`);
+	}
+	return normalized;
+}
+
+/** 目录/文章路径的段规则（单一实现）：禁越界、禁隐藏点文件、禁非法字符。 */
+function normalizeMemoryRelSegments(raw: string, label: string): string {
 	const normalized = posix.normalize(raw);
 	if (normalized === "." || normalized === ".." || normalized.startsWith("../") || normalized.startsWith("/")) {
-		throw new Error(`Memory document path escapes scope: ${rawPath}`);
+		throw new Error(`Memory path escapes scope: ${label}`);
 	}
-	const segments = normalized.split("/");
-	for (const seg of segments) {
+	for (const seg of normalized.split("/")) {
 		if (!seg || seg === "." || seg === ".." || seg.startsWith(".") || /[<>:"|?*\x00-\x1f]/.test(seg)) {
-			throw new Error(`Invalid memory document path segment "${seg}" in "${rawPath}"`);
+			throw new Error(`Invalid memory path segment "${seg}" in ${label}`);
 		}
 	}
 	return normalized;
+}
+
+/**
+ * 由 `<dataDir>/memory` 相对路径的段推导 scope（`bot/<id>` 族取两段，其余取一段）。
+ * `treeAll`、建/删文件夹、显示别名都从这里取：同一套命名空间规则不该有好几份。
+ */
+export function scopeOfMemorySegments(parts: readonly string[]): string {
+	const clean = parts.filter(Boolean);
+	if (clean.length === 0) throw new Error("Memory path cannot be empty");
+	return MULTI_SEGMENT_NAMESPACES.has(clean[0]) && clean.length >= 2 ? `${clean[0]}/${clean[1]}` : clean[0];
+}
+
+/** `scopeOfMemorySegments` 的字符串入口（路径相对 `<dataDir>/memory`）。 */
+export function scopeOfMemoryPath(path: string): string {
+	return scopeOfMemorySegments(
+		String(path ?? "")
+			.trim()
+			.replace(/\\/g, "/")
+			.split("/")
+			.filter(Boolean),
+	);
 }
 
 /**

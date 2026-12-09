@@ -2,6 +2,7 @@ import {
 	lazy,
 	Suspense,
 	useCallback,
+	useEffect,
 	useMemo,
 	useState,
 	type ComponentProps,
@@ -48,6 +49,7 @@ import type { LoadedPluginView } from "../plugin-loader";
 import { mergeOwnedPending, resolveQuestionQueue } from "../question-queue";
 import { renderSlotToolbar } from "../slot-toolbar";
 import { saveTerminalDockPrefs, useTerminalDock } from "../terminal-dock";
+import { subscribeMemoryOpenRequest } from "../memory-open";
 import type { ClientMessage, UiMessage, UiPluginInfo } from "../types";
 import { HIDDEN_FROM_LAYOUT_ITEM_IDS, type buildUiSlots, type UiSlotEntry } from "../ui-slots";
 import { UiEntryMenuProvider, useUiEntryMenu } from "../ui-entry-menu";
@@ -360,8 +362,20 @@ export function WorkspaceShell({
 }: WorkspaceShellProps) {
 	const t = useT();
 	const [memoryOpen, setMemoryOpen] = useState(false);
+	// 打开面板时要落到哪（`bot/<id>` 等 memory 相对路径）；空 = 打开第一篇。
+	const [memoryTarget, setMemoryTarget] = useState("");
 	const openEntryMenu = useUiEntryMenu();
 	const terminalDock = useTerminalDock();
+
+	// 记忆面板的打开只有一个入口（`web/src/memory-open.ts`）：谁要开，就说出要落到哪。
+	useEffect(
+		() =>
+			subscribeMemoryOpenRequest((path) => {
+				setMemoryTarget(path);
+				setMemoryOpen(true);
+			}),
+		[],
+	);
 	const terminalSide = isMobile ? "bottom" : terminalDock.side;
 
 	// 进行中的上传：作为附件行（`ComposerAttachmentChips`）里的 pending 芯片原地显示。
@@ -479,7 +493,10 @@ export function WorkspaceShell({
 				}}
 				onOpenBgTasks={() => setBgTasksOpen(true)}
 				onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
-				onOpenMemory={() => setMemoryOpen(true)}
+				onOpenMemory={() => {
+					setMemoryTarget("");
+					setMemoryOpen(true);
+				}}
 				onOpenIconEdit={() => setIconEditOpen(true)}
 				onOpenSandboxModal={() => setSandboxModalMode("create")}
 				onOpenProjectPicker={openProjectPicker}
@@ -1386,7 +1403,7 @@ export function WorkspaceShell({
 			/>
 			{memoryOpen && (
 				<Suspense fallback={null}>
-					<MemoryExplorerModal onClose={() => setMemoryOpen(false)} />
+					<MemoryExplorerModal onClose={() => setMemoryOpen(false)} initialPath={memoryTarget} />
 				</Suspense>
 			)}
 			{children}

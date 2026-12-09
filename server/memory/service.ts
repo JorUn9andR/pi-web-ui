@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { writeAtomic } from "../atomic-file.js";
+import { readMemoryAliases, setMemoryAlias, type MemoryAliasMap, type MemoryAliasSetInput } from "./aliases.js";
 import { parseFrontmatter } from "./chunker.js";
 import {
 	buildEmbeddingProviderFromConfig,
@@ -19,6 +20,8 @@ import {
 	normalizeMemoryScope,
 	resolveMemoryDocFullPath,
 	resolveScopeRoot,
+	scopeOfMemoryPath,
+	scopeOfMemorySegments,
 	workspaceScopeForCwd,
 } from "./paths.js";
 import type {
@@ -220,7 +223,7 @@ export class MemoryService {
 			ensureFolder(dirPath).docs.push(doc);
 		}
 
-		return { scope, folders: rootFolder.folders, docs: rootFolder.docs };
+		return { scope, folders: rootFolder.folders, docs: rootFolder.docs, aliases: this.listAliases(caller) };
 	}
 
 	/**
@@ -228,7 +231,7 @@ export class MemoryService {
 	 */
 	async treeAll(caller: MemoryCaller): Promise<MemoryTreeResult> {
 		const base = memoryBaseDir(this.dataDir);
-		if (!existsSync(base)) return { scope: "*", folders: [], docs: [] };
+		if (!existsSync(base)) return { scope: "*", folders: [], docs: [], aliases: {} };
 
 		const rootFolder: MemoryTreeFolder = { name: "*", path: "", folders: [], docs: [] };
 		const folderMap = new Map<string, MemoryTreeFolder>([["", rootFolder]]);
@@ -259,10 +262,7 @@ export class MemoryService {
 					await walkAll(full, rel, depth + 1);
 				} else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md") && relDir) {
 					const parts = relDir.split("/");
-					const scope =
-						(parts[0] === "bot" || parts[0] === "plugin" || parts[0] === "workspace") && parts.length >= 2
-							? `${parts[0]}/${parts[1]}`
-							: parts[0];
+					const scope = scopeOfMemorySegments(parts);
 					const docPath =
 						parts.length > scope.split("/").length
 							? `${parts.slice(scope.split("/").length).join("/")}/${entry.name}`
@@ -289,7 +289,7 @@ export class MemoryService {
 		};
 
 		await walkAll(base, "", 0);
-		return { scope: "*", folders: rootFolder.folders, docs: rootFolder.docs };
+		return { scope: "*", folders: rootFolder.folders, docs: rootFolder.docs, aliases: this.listAliases(caller) };
 	}
 
 	async createFolder(folderPath: string, caller: MemoryCaller): Promise<{ ok: true; path: string }> {
@@ -299,8 +299,7 @@ export class MemoryService {
 			.replace(/^\/+|\/+$/g, "");
 		if (!raw) throw new Error("Folder path cannot be empty");
 		const parts = raw.split("/").filter(Boolean);
-		const multiNs = new Set(["bot", "plugin", "workspace"]);
-		const scope = multiNs.has(parts[0]) && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+		const scope = scopeOfMemorySegments(parts);
 		assertCallerScopeAccess(caller, scope);
 
 		const { root } = resolveScopeRoot(this.dataDir, scope, true);
@@ -323,8 +322,7 @@ export class MemoryService {
 			.replace(/^\/+|\/+$/g, "");
 		if (!raw) throw new Error("Folder path cannot be empty");
 		const parts = raw.split("/").filter(Boolean);
-		const multiNs = new Set(["bot", "plugin", "workspace"]);
-		const scope = multiNs.has(parts[0]) && parts.length >= 2 ? `${parts[0]}/${parts[1]}` : parts[0];
+		const scope = scopeOfMemorySegments(parts);
 		assertCallerScopeAccess(caller, scope);
 
 		const { root } = resolveScopeRoot(this.dataDir, scope, false);
@@ -344,6 +342,31 @@ export class MemoryService {
 			this.db.deleteFolder(scope);
 		}
 		return { ok: true };
+	}
+
+	/**
+	 * 显示别名表（键 = 相对 `<dataDir>/memory` 的路径）。
+	 * 只影响面板上的标签，不参与定位/读写/检索；不传 `caller` 时不过滤。
+	 */
+	listAliases(caller?: MemoryCaller): MemoryAliasMap {
+		const aliases = readMemoryAliases(this.dataDir);
+		if (!caller) return aliases;
+		const visible: MemoryAliasMap = {};
+		for (const [path, alias] of Object.entries(aliases)) {
+			try {
+				assertCallerScopeAccess(caller, scopeOfMemoryPath(path));
+				visible[path] = alias;
+			} catch {
+				// 无权限的 scope 不暴露别名
+			}
+		}
+		return visible;
+	}
+
+	/** 设置/清除一条显示别名（`alias` 空串 = 清除）。权限校验走路径推导出的 scope。 */
+	async setAlias(input: MemoryAliasSetInput, caller: MemoryCaller): Promise<MemoryAliasMap> {
+		assertCallerScopeAccess(caller, scopeOfMemoryPath(String(input?.path ?? "")));
+		return setMemoryAlias(this.dataDir, input);
 	}
 
 	async listScopes(caller: MemoryCaller): Promise<string[]> {

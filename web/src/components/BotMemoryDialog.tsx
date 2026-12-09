@@ -3,6 +3,7 @@ import { requestJson } from "../api-client";
 import { useT } from "../i18n";
 import { useEscapeKey } from "../shortcut-stack";
 import { useOverlayZIndex } from "../overlay-stack";
+import "./agent-bots.css";
 
 /**
  * 一个 Bot 的记忆查看/整理面板（人侧）。

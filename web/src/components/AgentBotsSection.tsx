@@ -14,7 +14,7 @@ import { referenceBotInComposer } from "../bot-reference";
 import { requestBotAiDraftMode, requestBotCreate, subscribeBotCreateRequest } from "../bot-create";
 import { focusComposer } from "../composer-bridge";
 import { copyTextToClipboard } from "../use-copy-feedback";
-import { BotMemoryDialog } from "./BotMemoryDialog";
+import { requestMemoryOpen } from "../memory-open";
 import { BotChatHistoryDialog } from "./BotChatHistoryDialog";
 import { BotCreateDialog } from "./BotCreateDialog";
 import { BotEditDialog } from "./BotEditDialog";
@@ -92,7 +92,6 @@ export function AgentBotsSection({
 	const openEntryMenu = useUiEntryMenu();
 	const capabilities = useEngineCapabilities();
 	const [bots, setBots] = useState<BotRow[] | null>(null);
-	const [memoryBot, setMemoryBot] = useState<BotRow | null>(null);
 	const [historyBot, setHistoryBot] = useState<BotRow | null>(null);
 	// 编辑就地弹窗（复用设备中心那份编辑器）：只存 id，不在左栏拼一份不完整的 Bot。
 	const [editBotId, setEditBotId] = useState<string | null>(null);
@@ -197,7 +196,7 @@ export function AgentBotsSection({
 					else if (entry.action === "reference") referenceBotInComposer({ botId: bot.id, name: bot.name });
 					else if (entry.action === "edit") setEditBotId(bot.id);
 					else if (entry.action === "manage") openBotManagement();
-					else if (entry.action === "memory") setMemoryBot(bot);
+					else if (entry.action === "memory") requestMemoryOpen(`bot/${bot.id}`);
 					else if (entry.action === "history") setHistoryBot(bot);
 					else if (entry.action === "copy-id") void copyTextToClipboard(bot.id);
 				},
@@ -344,7 +343,7 @@ export function AgentBotsSection({
 										className="lp-bot-memory"
 										title={t("agentBotsMemoryTip")}
 										aria-label={t("agentBotsMemory")}
-										onClick={() => setMemoryBot(bot)}
+										onClick={() => requestMemoryOpen(`bot/${bot.id}`)}
 									>
 										<HostIcon name="brain" />
 									</button>
@@ -356,9 +355,6 @@ export function AgentBotsSection({
 			</div>
 			{historyBot && (
 				<BotChatHistoryDialog botId={historyBot.id} botName={historyBot.name} onClose={() => setHistoryBot(null)} />
-			)}
-			{memoryBot && (
-				<BotMemoryDialog botId={memoryBot.id} botName={memoryBot.name} onClose={() => setMemoryBot(null)} />
 			)}
 			{editBotId && <BotEditDialog botId={editBotId} onClose={() => setEditBotId(null)} />}
 			{manualOpen && <BotCreateDialog cwd={cwd} onClose={() => setManualOpen(false)} />}

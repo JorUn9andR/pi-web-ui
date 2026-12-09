@@ -252,6 +252,15 @@
 	margin: 2px 0;
 }
 
+/* 就地改别名：一行高、占满剩余宽度，别把右侧的删除键挤出去。 */
+.mem-folio .alias-input {
+	flex: 1;
+	min-width: 0;
+	height: 24px;
+	padding: 2px 6px;
+	margin: 0;
+}
+
 .mem-folio .hit-card {
 	padding: 8px 9px;
 	border-radius: 7px;
