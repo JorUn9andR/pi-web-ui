@@ -17,10 +17,14 @@ export interface CoreUiBridgeTables {
 	readonly overlays: UiOverlaySurface;
 	/** 按对话取扩展 UI 上下文（`WebUIContext.forConversation`）；缺省 = 该宿主管不了会话级 UI。 */
 	forConversation?(conversationId: string): unknown;
-	/** 活动会话切换 / 列表变化时刷新 UI。 */
+	/** 活动会话切换 / 列表变化时重投影 UI（**不回收条目**）。 */
 	refresh?(): void;
-	/** 连接初始化 / 重连时同步当前会话的 widgets / statuses。 */
+	/** 连接初始化 / 重连时同步当前会话的 widgets / statuses（纯投影）。 */
 	syncCurrent?(): void;
+	/** 一条对话的扩展绑定结束：它写下的条目到此为止（内核 `onClosed` 驱动，唯一回收时机）。 */
+	releaseConversation?(conversationId: string): void;
+	/** 同一条对话换 id（重映射）：条目跟着搬。 */
+	transferConversation?(from: string, to: string): void;
 	/** 销毁宿主 UI 上下文。 */
 	dispose?(): void;
 }
@@ -133,6 +137,9 @@ export function createCoreUiBridge(sinks: CoreUiBridgeSinks): UiBridgePort {
 			conversationId ? sinks.webUi.forConversation?.(conversationId) : WebUIContext.headless(),
 		refresh: () => sinks.webUi.refresh?.(),
 		syncCurrent: () => sinks.webUi.syncCurrent?.(),
+		// 条目寿命：内核只递“绑定是否结束”这个事件，形状（哪些条目、要不要 dispose）归宿主。
+		releaseConversation: (conversationId) => sinks.webUi.releaseConversation?.(conversationId),
+		transferConversation: (from, to) => sinks.webUi.transferConversation?.(from, to),
 		dispose: () => {
 			sinks.webUi.dispose?.();
 			sinks.onDispose?.();

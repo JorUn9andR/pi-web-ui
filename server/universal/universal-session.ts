@@ -52,6 +52,7 @@ import { BG_CLEANUP_FALLBACK_MIN, BgServerTracker } from "../bg-servers.js";
 import type { BackgroundTaskService } from "../background-task-service.js";
 import { ModelAdminService } from "../model-admin.js";
 import { WebUIContext } from "../webui-context.js";
+import { createUniversalUiBridge, type UniversalUiBridge } from "./session-ui-bridge.js";
 import type {
 	AgentEventSink,
 	AgentSubagentInfo,
@@ -63,6 +64,12 @@ import type {
 } from "./driver-base.js";
 import { turnCostOf } from "./turn-cost.js";
 import { planLiveDelivery, type LiveDeliveryPlan } from "./live-delivery.js";
+import {
+	planSubagentSpawn,
+	resolveSubagentThinking,
+	subagentSpawnSpecOf,
+	type UniversalSubagentSpawnSpec,
+} from "./subagent-spawn-plan.js";
 import {
 	CLAUDE_CODE_MODELS,
 	ClaudeCodeDriver,
@@ -87,6 +94,8 @@ import {
 } from "../model-resolver.js";
 import { DEFAULT_UNIVERSAL_CAPABILITIES } from "../engine-capabilities.js";
 import { formatToolArgumentsText } from "../../packages/keel/src/tool-args-text.js";
+import { DEFAULT_PROMPT_DISABLED, DEFAULT_PROMPT_TEMPLATE } from "../prompt-composer.js";
+import { currentCorePluginsHandle } from "../core-plugins-handle.js";
 import { unsupportedToolInfo } from "../tool-info.js";
 import { conversationRowKind } from "../conversation-rows.js";
 import { SandboxManager } from "../sandbox-service.js";
@@ -124,6 +133,8 @@ import { discoverDiskSkills, readSkillInstruction, type DiscoveredSkill } from "
 import type { SkillCatalogEntry } from "../skill-tool.js";
 import type { SchedulerStore } from "../scheduler-tasks.js";
 import type { ClaimStore } from "../claim-store.js";
+import { claimBriefingText, type ParallelPeerView } from "../claim-files-tool.js";
+import { extractTouches } from "../conversation-touches.js";
 import {
 	scanAtMentions,
 	createAttachmentUiMessages,
@@ -163,7 +174,7 @@ import {
 import type { SettleWakeReason } from "../subagent-settle.js";
 import { createSubagentNotices, shouldAutoNotify, type SubagentNotices } from "../subagent-notices.js";
 import { contextUsagePercent, type ContextWindowSource } from "../../packages/keel/src/context-usage-percent.js";
-import { THINKING_LEVELS } from "../../packages/keel/src/thinking-levels.js";
+import { THINKING_LEVELS, clampThinkingLevelToSupported } from "../../packages/keel/src/thinking-levels.js";
 import {
 	recordSubagentHandoff,
 	formatSubagentHandoffMessage,
@@ -375,6 +386,8 @@ interface ActiveUniversalTurn {
 	streamingBlockRaw: string;
 	/** All assistant text emitted in this turn, across steering-split stretches. */
 	markerText: string;
+	/** True while a mid-turn `steerActiveTurn` async attempt is in flight for this turn. */
+	steeringInFlight: boolean;
 	/**
 	 * 本回合落进转录的**第一段** assistant 消息 id。插队会把一个回合切成多段，
 	 * 收口孤儿工具调用必须从第一段往后扫——只看最后一段会漏掉前面几段里没拿到结果的调用。
@@ -387,6 +400,7 @@ interface ActiveUniversalTurn {
 	runId: string;
 	turnTimer: PluginTurnTimer;
 	abortController: AbortController;
+	checkpointTimer?: ReturnType<typeof setTimeout> | null;
 	settleSubagents?: () => void;
 }
 
@@ -394,20 +408,6 @@ interface ActiveUniversalTurn {
 function snapshotProductOf(state: UiState): SnapshotProduct {
 	const { messages, ...light } = state;
 	return buildSnapshotProduct(light, messages);
-}
-
-function clampThinkingLevelToSupported(supported: string[], current: string): string {
-	if (supported.includes(current)) return current;
-	const order: readonly string[] = THINKING_LEVELS;
-	const curIdx = order.indexOf(current);
-	if (curIdx === -1) return supported[0] ?? "off";
-	for (let i = curIdx; i < order.length; i++) {
-		if (supported.includes(order[i])) return order[i];
-	}
-	for (let i = curIdx - 1; i >= 0; i--) {
-		if (supported.includes(order[i])) return order[i];
-	}
-	return supported[0] ?? "off";
 }
 
 export class UniversalSession implements DispatchSession {
@@ -440,6 +440,13 @@ export class UniversalSession implements DispatchSession {
 	private readonly pluginCommandsProvider?: () => PluginCommandDef[];
 	private readonly schedulerStore?: () => SchedulerStore | undefined;
 	private readonly claimStore?: () => ClaimStore | undefined;
+	private readonly parallelPeersProvider?: () =>
+		| ((
+				cwd: string,
+				excludeConvId?: string,
+				excludeClientId?: string,
+		  ) => Array<ParallelPeerView & { sameClient?: boolean }>)
+		| undefined;
 	private readonly onQuit?: () => boolean;
 	private readonly subagentTemplates: SubagentTemplatesStore;
 	private skillsCache: DiscoveredSkill[] = [];
@@ -532,7 +539,11 @@ export class UniversalSession implements DispatchSession {
 	/** 完成通知的合并/熔断/提交点与 pi 引擎同一份实现；本层只提供口（见 `noteConversation`）。 */
 	private readonly subagentNotices: SubagentNotices;
 	public readonly subagentHost: SubagentToolHost;
-	public readonly webUi: WebUIContext;
+	private readonly uiBridge: UniversalUiBridge;
+	/** 桌面部（statuses / widgets）：形状与寿命规则全在 `session-ui-bridge.ts`，这里只转发。 */
+	public get webUi(): WebUIContext {
+		return this.uiBridge.webUi;
+	}
 	private readonly updater: UpdateChecker;
 
 	constructor(opts: {
@@ -555,6 +566,14 @@ export class UniversalSession implements DispatchSession {
 		schedulerStore?: () => SchedulerStore | undefined;
 		/** 并行认领表（宿主注入：`UniversalAgentService.claimStore`）。 */
 		claimStore?: () => ClaimStore | undefined;
+		/** 跨引擎同项目并行对话查询（宿主注入）。 */
+		parallelPeersProvider?: () =>
+			| ((
+					cwd: string,
+					excludeConvId?: string,
+					excludeClientId?: string,
+			  ) => Array<ParallelPeerView & { sameClient?: boolean }>)
+			| undefined;
 		onQuit?: () => boolean;
 		onRunEvent?: (event: PluginRunEvent) => void;
 		onConversationChanged?: () => void;
@@ -573,6 +592,7 @@ export class UniversalSession implements DispatchSession {
 		this.backgroundTasks = opts.backgroundTasks;
 		this.schedulerStore = opts.schedulerStore;
 		this.claimStore = opts.claimStore;
+		this.parallelPeersProvider = opts.parallelPeersProvider;
 		this.sinks.add(opts.send);
 		this.store = opts.store;
 		this.planStore = opts.planStore ?? new PlanStore();
@@ -625,7 +645,11 @@ export class UniversalSession implements DispatchSession {
 			},
 			warn: (text, textEn) => this.emitNotice("warning", text, textEn),
 		});
-		this.webUi = new WebUIContext((msg) => this.send(msg));
+		// 桌面部：活动对话 + 条目寿命都归写者（实现在 `session-ui-bridge.ts`，这里只装配）。
+		this.uiBridge = createUniversalUiBridge({
+			send: (msg) => this.send(msg),
+			activeConversationId: () => this.activeConvId,
+		});
 		this.updater = createUpdateChecker({
 			agentDir: this.agentDir,
 			dataDir: this.dataDir,
@@ -643,34 +667,8 @@ export class UniversalSession implements DispatchSession {
 		this.subagentTemplates = new SubagentTemplatesStore(templatesPath);
 
 		this.subagentHost = {
-			spawnSubagent: async (
-				prompt,
-				type,
-				cwd,
-				templateName,
-				model,
-				parentId,
-				persist,
-				thinking,
-				notifyOnDone,
-				_isolation,
-				_extra,
-			) => {
-				const { convId } = await this.spawnSubagent(
-					prompt,
-					type,
-					cwd,
-					templateName,
-					model,
-					parentId,
-					persist,
-					undefined,
-					thinking,
-					notifyOnDone,
-				);
-				return convId;
-			},
-			finalizeSubagentWorktree: async (_convId: string) => {},
+			// 位置参数在这里一次落成具名规格（`subagentSpawnSpecOf` 是唯一解包点），判定与副作用全在 `spawnHostSubagent`。
+			spawnSubagent: async (...args) => (await this.spawnHostSubagent(subagentSpawnSpecOf(...args))).convId,
 			getSubagent: (convId: string) => {
 				const conv = this.conversations.get(convId);
 				if (!conv || !conv.isSubagent) return undefined;
@@ -683,7 +681,6 @@ export class UniversalSession implements DispatchSession {
 			},
 			waitForSubagentSettle: (ids, opts) => this.waitForSubagentChange(ids, opts),
 			stopSubagent: (convId: string) => this.stopSubagent(convId),
-			markSubagentsConsumed: (_runIds: string[]) => {},
 			listTemplates: () =>
 				this.subagentTemplates
 					.list()
@@ -769,10 +766,12 @@ export class UniversalSession implements DispatchSession {
 				const def = this.pluginCommandsProvider?.().find((c) => c.name === name);
 				if (!def) return false;
 				try {
+					// 命令跑在**当前这条对话**上（切会话不串台、寿命跟这条对话走）。
+					const uiContext = this.uiBridge.uiContextOf(this.activeConversationId());
 					const result = await def.run(args, {
 						clientId: this.clientId,
-						uiContext: this.webUi,
-						webUi: this.webUi,
+						uiContext,
+						webUi: uiContext,
 					} as any);
 					if (typeof result === "string" && result.trim()) {
 						this.emitNotice("info", result, result);
@@ -1152,6 +1151,7 @@ export class UniversalSession implements DispatchSession {
 		// 新 sink 没有基线，第一帧本来就是全量；不必（也不该）拿 `force` 把全场都顶成整包。
 		this.flushSnapshot();
 		this.pushQuestionQueue();
+		this.uiBridge.syncCurrent(); // 新 sink 没有基线：把当前这一屏的 statuses / widgets 补一遍（纯投影）
 	}
 
 	detachSink(send: (msg: ServerMessage) => void): void {
@@ -1518,32 +1518,48 @@ export class UniversalSession implements DispatchSession {
 				pendingToolCalls: activeTurn.pendingToolCalls,
 				steerQueueDepth: activeTurn.steeringQueue.length,
 				followUpQueueDepth: activeTurn.followUpQueue.length,
+				steeringInFlight: activeTurn.steeringInFlight,
 			};
-			const plan = planLiveDelivery({ ...liveInput, canInject: this.canSteerTurn(activeTurn) });
-			if (plan === "inject") {
+			let effectivePlan: LiveDeliveryPlan = planLiveDelivery({
+				...liveInput,
+				canInject: this.canSteerTurn(activeTurn),
+			});
+			let turnStillActive = true;
+			if (effectivePlan === "inject") {
 				if (await this.steerActiveTurn(activeTurn, text, attachments)) return;
-				// 注入没成（回合已结束 / 传输错误 / 通道缺失）：回到「没有注入通道」时的既有判定，
-				// 而不是另外发明一条回落路径——这样两种引擎的体验只有一处差别，就是真的注入了。
+				// 注入没成：如果 await 期间原回合已经自然收口，不再对已结束回合 abort，直接顺延开新一轮。
+				turnStillActive = this.activeTurns.get(targetConv.id) === activeTurn;
+				if (turnStillActive) {
+					effectivePlan = planLiveDelivery({
+						isSlash: liveInput.isSlash,
+						injectPreempts: activeTurn.driver.steerPreempts,
+						pendingToolCalls: activeTurn.pendingToolCalls,
+						steerQueueDepth: activeTurn.steeringQueue.length,
+						followUpQueueDepth: activeTurn.followUpQueue.length,
+						steeringInFlight: activeTurn.steeringInFlight,
+						canInject: false,
+					});
+				}
 			}
-			const fallback: LiveDeliveryPlan =
-				plan === "inject" ? planLiveDelivery({ ...liveInput, canInject: false }) : plan;
-			if (fallback === "enqueue-steer") {
-				const entry = createQueuedEntry(text, { clientId, attachments });
-				activeTurn.steeringQueue.push(entry);
-				this.flushSnapshot();
+			if (turnStillActive) {
+				if (effectivePlan === "enqueue-steer") {
+					const entry = createQueuedEntry(text, { clientId, attachments });
+					activeTurn.steeringQueue.push(entry);
+					this.flushSnapshot();
+					this.emitNotice(
+						"info",
+						"工具执行中：已插队，将在当前工具结束后立即处理",
+						"Tool running: steered — will run right after current tool finishes",
+					);
+					return;
+				}
 				this.emitNotice(
 					"info",
-					"工具执行中：已插队，将在当前工具结束后立即处理",
-					"Tool running: steered — will run right after current tool finishes",
+					"正在插队，中断当前生成并提交新问题...",
+					"Steering: aborting current turn and submitting prompt...",
 				);
-				return;
+				await this.abortConversation(targetConv.id);
 			}
-			this.emitNotice(
-				"info",
-				"正在插队，中断当前生成并提交新问题...",
-				"Steering: aborting current turn and submitting prompt...",
-			);
-			await this.abortConversation(targetConv.id);
 		}
 
 		const slash = parseSlash(text);
@@ -1638,6 +1654,7 @@ export class UniversalSession implements DispatchSession {
 			streamingText: "",
 			streamingBlockRaw: "",
 			markerText: "",
+			steeringInFlight: false,
 			pendingToolResults: [],
 			steeringQueue: [],
 			followUpQueue: [],
@@ -1769,7 +1786,8 @@ export class UniversalSession implements DispatchSession {
 					if (!conv.isEphemeral) this.store.queueWrite(turn.cwd, conv);
 				},
 				onThinkingDelta: (delta: string) => {
-					if (delta) turn.turnTimer.first();
+					if (!delta) return;
+					turn.turnTimer.first();
 					turn.streamingThinking += delta;
 					if (!turn.streamingMessage) return;
 					const lastBlock = turn.streamingMessage.content.at(-1);
@@ -1779,6 +1797,7 @@ export class UniversalSession implements DispatchSession {
 						turn.streamingMessage.content.push({ type: "thinking", thinking: delta });
 					}
 					this.emitDelta(turn, { type: "thinking_delta", delta });
+					this.scheduleTurnCheckpoint(turn);
 				},
 				onTextDelta: (delta: string) => {
 					if (delta) turn.turnTimer.first();
@@ -1793,6 +1812,7 @@ export class UniversalSession implements DispatchSession {
 								stripTrailingIncomplete: true,
 							});
 							this.scheduleThrottledSnapshot();
+							this.scheduleTurnCheckpoint(turn);
 							return;
 						}
 						(lastBlock as UiTextBlock).text += delta;
@@ -1802,10 +1822,12 @@ export class UniversalSession implements DispatchSession {
 						turn.streamingMessage.content.push({ type: "text", text });
 						if (hasMarker) {
 							this.scheduleThrottledSnapshot();
+							this.scheduleTurnCheckpoint(turn);
 							return;
 						}
 					}
 					this.emitDelta(turn, { type: "text_delta", delta });
+					this.scheduleTurnCheckpoint(turn);
 				},
 				onToolStart: (callId: string, toolName: string, args: Record<string, unknown>) => {
 					turn.pendingToolCalls += 1;
@@ -1838,6 +1860,7 @@ export class UniversalSession implements DispatchSession {
 					};
 					turn.pendingToolResults.push(toolMsg);
 					this.scheduleThrottledSnapshot();
+					this.checkpointTurn(turn);
 				},
 				onTurnComplete: (meta) => {
 					this.finalizeTurn(turn, meta);
@@ -1934,8 +1957,36 @@ export class UniversalSession implements DispatchSession {
 				} else {
 					driver.setInternalMcp?.(null);
 				}
+				const parallelOn = this.stateStore?.getSettings(this.clientId)?.parallelReminderEnabled !== false;
+				const peers = parallelOn ? (this.parallelPeersProvider?.()?.(turn.cwd, conv.id, this.clientId) ?? []) : [];
+				if (parallelOn && peers.length > 0) {
+					const shown = peers
+						.map((o) =>
+							o.sameClient
+								? o.isSubagent
+									? `本窗口子代理「${o.title}」`
+									: `本窗口「${o.title}」`
+								: `另一处「${o.title}」`,
+						)
+						.slice(0, 3)
+						.join("、");
+					const more = peers.length > 3 ? `等 ${peers.length} 处` : "";
+					this.emitNotice(
+						"info",
+						`同项目并行提醒：${shown}${more}正在同一项目运行。你可以继续（适合改不同文件），改动同一文件前请先确认；拿不准就等它跑完。`,
+						`Parallel-work notice: ${shown}${more ? " and more" : ""} running in the same project. You may continue (fine for different files); confirm before touching the same files, or wait for it to finish when unsure.`,
+					);
+				}
+				const claimBriefing = claimBriefingText({
+					cwd: turn.cwd,
+					self: { convId: conv.id, title: conv.title },
+					claims: this.claimStore?.()?.list(turn.cwd) ?? [],
+					peers,
+					touches: () => extractTouches(conv.messages as never),
+				});
+				const basePrompt = effectiveRebuiltContext ? `${effectiveRebuiltContext}\n\n${finalPrompt}` : finalPrompt;
 				await driver.sendPrompt(
-					effectiveRebuiltContext ? `${effectiveRebuiltContext}\n\n${finalPrompt}` : finalPrompt,
+					claimBriefing ? `${basePrompt}\n\n${claimBriefing}` : basePrompt,
 					effectiveAttachments,
 					guardedSink,
 				);
@@ -2004,67 +2055,74 @@ export class UniversalSession implements DispatchSession {
 		attachments?: PromptAttachment[],
 	): Promise<boolean> {
 		const conv = turn.conv;
-		let finalPrompt: string;
-		let effectiveAttachments: ReturnType<typeof materializeUploads>;
+		turn.steeringInFlight = true;
 		try {
-			const availableSkills = await this.collectUniversalSkills(turn.cwd);
-			if (this.activeTurns.get(conv.id) !== turn) return false;
-			const scanResult = scanAtMentions(text, turn.cwd, availableSkills, attachments ?? []);
-			effectiveAttachments = materializeUploads([...(attachments ?? []), ...scanResult.detectedAttachments], {
-				clientId: this.clientId,
-				dataDir: this.dataDir,
-				maxInlineImageBytes: turn.driver.maxInlineImageBytes,
-			});
-			finalPrompt = formatPromptWithSkills(text, scanResult.detectedSkills);
-		} catch {
-			return false;
-		}
-		let outcome: SteerOutcome;
-		try {
-			outcome = await turn.driver.steer(finalPrompt, effectiveAttachments);
-		} catch {
-			return false;
-		}
-		if (outcome !== "injected") {
-			// `unsupported` 已由驱动自己落到能力位上（`getEngineCapabilities().steer === false`），
-			// 这里只需让界面立刻知道，不再维护第二份状态。
-			if (outcome === "unsupported") this.flushSnapshot();
-			return false;
-		}
-		// 注入是异步的（含 30s RPC 超时）：回来时这一轮可能已经收口。此时**内容不能丢**
-		// （引擎已经收下了），但也不能再给它开一条新的流式消息——那会留下一个永远等不到
-		// 后续的空消息。判定只影响「要不要开新段」，不影响「要不要落账」。
-		const turnStillLive = this.activeTurns.get(conv.id) === turn;
+			let finalPrompt: string;
+			let effectiveAttachments: ReturnType<typeof materializeUploads>;
+			try {
+				const availableSkills = await this.collectUniversalSkills(turn.cwd);
+				if (this.activeTurns.get(conv.id) !== turn) return false;
+				// 技能扫描期间如果刚启动了工具，抢占式注入不能再发，否则会掐断该工具。
+				if (turn.driver.steerPreempts && turn.pendingToolCalls > 0) return false;
+				const scanResult = scanAtMentions(text, turn.cwd, availableSkills, attachments ?? []);
+				effectiveAttachments = materializeUploads([...(attachments ?? []), ...scanResult.detectedAttachments], {
+					clientId: this.clientId,
+					dataDir: this.dataDir,
+					maxInlineImageBytes: turn.driver.maxInlineImageBytes,
+				});
+				finalPrompt = formatPromptWithSkills(text, scanResult.detectedSkills);
+			} catch {
+				return false;
+			}
+			let outcome: SteerOutcome;
+			try {
+				outcome = await turn.driver.steer(finalPrompt, effectiveAttachments);
+			} catch {
+				return false;
+			}
+			if (outcome !== "injected") {
+				// `unsupported` 已由驱动自己落到能力位上（`getEngineCapabilities().steer === false`），
+				// 这里只需让界面立刻知道，不再维护第二份状态。
+				if (outcome === "unsupported") this.flushSnapshot();
+				return false;
+			}
+			// 注入是异步的（含 30s RPC 超时）：回来时这一轮可能已经收口。此时**内容不能丢**
+			// （引擎已经收下了），但也不能再给它开一条新的流式消息——那会留下一个永远等不到
+			// 后续的空消息。判定只影响「要不要开新段」，不影响「要不要落账」。
+			const turnStillLive = this.activeTurns.get(conv.id) === turn;
 
-		// Split the assistant stretch at the injection point so the user message
-		// lands between what the model said before and after the steer, then start
-		// a fresh streaming message for the continuation.
-		this.flushAssistantStretch(turn);
-		const now = Date.now();
-		conv.messages.push({
-			id: `u-${now}-${randomUUID().slice(0, 6)}`,
-			role: "user",
-			content: [{ type: "text", text }],
-			timestamp: now,
-		});
-		if (effectiveAttachments.length > 0) {
-			for (const card of createAttachmentUiMessages(effectiveAttachments, now)) conv.messages.push(card);
-		}
-		conv.updatedAt = now;
-		if (!conv.isEphemeral) void this.store.saveConversation(turn.cwd, conv).catch(() => undefined);
-		this.sessionDrafts.delete(conv.id);
-		this.emitConversations();
-		if (turnStillLive) {
-			turn.streamingMessage = {
-				id: `a-${now}-${randomUUID().slice(0, 6)}`,
-				role: "assistant",
-				content: [],
+			// Split the assistant stretch at the injection point so the user message
+			// lands between what the model said before and after the steer, then start
+			// a fresh streaming message for the continuation.
+			this.flushAssistantStretch(turn);
+			const now = Date.now();
+			conv.messages.push({
+				id: `u-${now}-${randomUUID().slice(0, 6)}`,
+				role: "user",
+				content: [{ type: "text", text }],
 				timestamp: now,
-				model: this.currentModel,
-			};
+			});
+			if (effectiveAttachments.length > 0) {
+				for (const card of createAttachmentUiMessages(effectiveAttachments, now)) conv.messages.push(card);
+			}
+			conv.updatedAt = now;
+			if (!conv.isEphemeral) void this.store.saveConversation(turn.cwd, conv).catch(() => undefined);
+			this.sessionDrafts.delete(conv.id);
+			this.emitConversations();
+			if (turnStillLive) {
+				turn.streamingMessage = {
+					id: `a-${now}-${randomUUID().slice(0, 6)}`,
+					role: "assistant",
+					content: [],
+					timestamp: now,
+					model: this.currentModel,
+				};
+			}
+			this.flushSnapshot();
+			return true;
+		} finally {
+			turn.steeringInFlight = false;
 		}
-		this.flushSnapshot();
-		return true;
 	}
 
 	/**
@@ -2082,6 +2140,10 @@ export class UniversalSession implements DispatchSession {
 					}
 				}
 			}
+			// 落盘前清掉纯空白 thinking 块，避免对话结束后多出空思考胶囊
+			turn.streamingMessage.content = turn.streamingMessage.content.filter(
+				(block) => !(block.type === "thinking" && !(typeof block.thinking === "string" && block.thinking.trim())),
+			);
 			// 首 token 之前就插队时这一段是空的：推进转录只会在对话里留一个空气泡。
 			if (turn.streamingMessage.content.length > 0) {
 				turn.stretchStartId ??= turn.streamingMessage.id;
@@ -2112,8 +2174,56 @@ export class UniversalSession implements DispatchSession {
 		});
 	}
 
+	private checkpointTurn(turn: ActiveUniversalTurn): void {
+		if (this.disposed || turn.conv.isEphemeral) return;
+		if (this.activeTurns.get(turn.conv.id) !== turn) return;
+		if (turn.checkpointTimer) {
+			clearTimeout(turn.checkpointTimer);
+			turn.checkpointTimer = null;
+		}
+		const extra: UiMessage[] = [];
+		if (turn.streamingMessage && turn.streamingMessage.content.length > 0) {
+			const cleaned = turn.streamingMessage.content.filter(
+				(block) => !(block.type === "thinking" && !(typeof block.thinking === "string" && block.thinking.trim())),
+			);
+			if (cleaned.length > 0) {
+				const hasMarker = turn.streamingText.includes("[[");
+				extra.push({
+					...turn.streamingMessage,
+					content: hasMarker
+						? cleaned.map((b) =>
+								b.type === "text" && typeof b.text === "string" ? { ...b, text: stripMarkers(b.text) } : b,
+							)
+						: cleaned,
+				});
+			}
+		}
+		if (turn.pendingToolResults.length > 0) {
+			extra.push(...turn.pendingToolResults);
+		}
+		if (extra.length === 0) return;
+		this.store.queueWrite(turn.cwd, {
+			...turn.conv,
+			messages: [...turn.conv.messages, ...extra],
+			updatedAt: Date.now(),
+		});
+	}
+
+	private scheduleTurnCheckpoint(turn: ActiveUniversalTurn): void {
+		if (this.disposed || turn.conv.isEphemeral || turn.checkpointTimer) return;
+		turn.checkpointTimer = setTimeout(() => {
+			turn.checkpointTimer = null;
+			this.checkpointTurn(turn);
+		}, 2000);
+		turn.checkpointTimer.unref?.();
+	}
+
 	private finalizeTurn(turn: ActiveUniversalTurn, meta?: AgentTurnMeta): void {
 		if (this.activeTurns.get(turn.conv.id) !== turn) return;
+		if (turn.checkpointTimer) {
+			clearTimeout(turn.checkpointTimer);
+			turn.checkpointTimer = null;
+		}
 		this.askWaiter.cancelConversation(turn.conv.id, "Turn ended");
 		turn.turnTimer.end();
 		turn.turnTimer.clear();
@@ -2605,6 +2715,7 @@ export class UniversalSession implements DispatchSession {
 			}
 			this.conversationDrivers.delete(conv.id);
 			this.conversations.delete(conv.id);
+			this.uiBridge.release(conv.id);
 			this.sessionDrafts.delete(conv.id);
 			this.sessionCwdById.delete(conv.id);
 			if (this.activeConvId === conv.id) activeRemoved = true;
@@ -2676,6 +2787,8 @@ export class UniversalSession implements DispatchSession {
 		}
 		this.conversationDrivers.delete(id);
 		this.conversations.delete(id);
+		// 对话没了，插件命令 / 扩展写的桌面部到此为止（条目只有这一个回收时机）。
+		this.uiBridge.release(id);
 		this.sessionDrafts.delete(id);
 
 		if (this.activeConvId === id) {
@@ -2982,6 +3095,8 @@ export class UniversalSession implements DispatchSession {
 			this.lastPluginConversationId = this.activeConvId;
 			this.onConversationChanged?.();
 		}
+		// 与 core 的 `pushConversations() → uiBridge.refresh()` 同一口径（切到没有条目的对话也要清空面板）。
+		this.uiBridge.refresh();
 		return allList;
 	}
 
@@ -3592,6 +3707,8 @@ export class UniversalSession implements DispatchSession {
 			...(this.agentDir ? { obsRecall: { sessionsDir: join(this.agentDir, "sessions") } } : {}),
 			// 画布：runtime/broadcaster 是服务端单源，工具只认 dataDir 与 cwd。
 			canvas: { dataDir: this.dataDir },
+			// 引擎自带插件行（DSH profile）：外部引擎经内部 MCP 调同一支工具，覆盖层落在 dataDir。
+			...(this.dataDir ? { enginePlugin: { dataDir: () => this.dataDir } } : {}),
 			// 全局记忆：共享进程单例，外部引擎经 Tool Bridge/MCP 复用同一份工作区+全局记忆。
 			...(this.dataDir ? { memory: { service: getSharedMemoryService(this.dataDir) } } : {}),
 			skills: () => this.bridgeSkills(cwd),
@@ -4093,9 +4210,18 @@ export class UniversalSession implements DispatchSession {
 
 	pushSettings(): void {
 		const s = this.stateStore?.getSettings(this.clientId);
+		const isKeelNative = this.engine === "keel";
+		if (isKeelNative && s) {
+			this.driver.applySettingsSnapshot?.(s as unknown as Record<string, unknown>);
+		}
+		const mcpInv = isKeelNative ? currentCorePluginsHandle()?.listMcpServers(this.cwd) : undefined;
 		const bridgeConfig = resolveToolBridgeConfig(s, this.engine);
 		const bridgeTransport: ToolBridgeTransport =
-			this.engine === "durable" ? "in-process" : this.driver.capabilities.mcpTransport === "http" ? "http-mcp" : "none";
+			this.engine === "durable" || isKeelNative
+				? "in-process"
+				: this.driver.capabilities.mcpTransport === "http"
+					? "http-mcp"
+					: "none";
 		const settings: UiSettingsState = {
 			...normalizeQuickAskSettings(s ?? {}),
 			...normalizeComposerCompleteSettings(s ?? {}),
@@ -4106,9 +4232,9 @@ export class UniversalSession implements DispatchSession {
 			customSystemPrompt: s?.customSystemPrompt ?? "",
 			disabledSkills: s?.disabledSkills ?? [],
 			disabledExtensions: s?.disabledExtensions ?? [],
-			disabledAgentTools: [...bridgeConfig.disabledHostTools],
-			toolOnDemandTools: [],
-			disabledPluginTools: [...bridgeConfig.disabledPluginTools],
+			disabledAgentTools: isKeelNative ? [...(s?.disabledAgentTools ?? [])] : [...bridgeConfig.disabledHostTools],
+			toolOnDemandTools: isKeelNative ? [...(s?.toolOnDemandTools ?? [])] : [],
+			disabledPluginTools: isKeelNative ? [...(s?.disabledPluginTools ?? [])] : [...bridgeConfig.disabledPluginTools],
 			nativeCliInheritModel: { ...s?.nativeCliInheritModel },
 			terminalToolsEnabled: s?.terminalToolsEnabled ?? true,
 			terminalBash: s?.terminalBash ?? true,
@@ -4117,55 +4243,57 @@ export class UniversalSession implements DispatchSession {
 			toolWatchdogTimeoutMs: s?.toolWatchdogTimeoutMs ?? 1200000,
 			readDirEnabled: true,
 			bgAutoCleanupMin: s?.bgAutoCleanupMin ?? 0,
-			toolLazyLoading: false,
+			toolLazyLoading: isKeelNative ? Boolean(s?.toolLazyLoading) : false,
 			internalMcpEnabled: bridgeConfig.enabled,
-			codemodeMode: "on",
-			codemodeInlineBudget: 3000,
-			retryMaxAttempts: 0,
-			softCapTokens: 0,
-			softCapByModel: {},
-			autoCompactionInstructions: "",
+			codemodeMode: isKeelNative ? (s?.codemodeMode ?? "on") : "on",
+			codemodeInlineBudget: isKeelNative ? (s?.codemodeInlineBudget ?? 3000) : 3000,
+			retryMaxAttempts: isKeelNative ? (s?.retryMaxAttempts ?? 0) : 0,
+			softCapTokens: isKeelNative ? (s?.softCapTokens ?? 0) : 0,
+			softCapByModel: isKeelNative ? { ...(s?.softCapByModel ?? {}) } : {},
+			autoCompactionInstructions: isKeelNative ? (s?.autoCompactionInstructions ?? "") : "",
 			questionnaireEnabled: s?.questionnaireEnabled ?? true,
 			questionPresentation: s?.questionPresentation ?? "queue",
 			questionTimeoutSeconds: s?.questionTimeoutSeconds ?? 0,
-			toolApprovalEnabled: true,
+			toolApprovalEnabled: isKeelNative ? (s?.toolApprovalEnabled ?? true) : true,
 			approvalPolicy: { allowAll: false, categories: [] },
 			approvalRules: [],
-			goalModeEnabled: false,
-			parallelReminderEnabled: false,
+			goalModeEnabled: isKeelNative ? Boolean(s?.goalModeEnabled) : false,
+			parallelReminderEnabled: isKeelNative ? Boolean(s?.parallelReminderEnabled) : false,
 			thinkingWrap: s?.thinkingWrap ?? false,
 			toolsWrap: s?.toolsWrap ?? false,
 			toolImagesEnabled: s?.toolImagesEnabled ?? true,
 			keepRecentMessages: s?.keepRecentMessages ?? 0,
-			showForkedParentSessions: true,
-			retainFinishedConversations: false,
-			openRecentSessionOnProjectSwitch: true,
-			skillsFullText: [],
-			skillsCatalogMaxDesc: 250,
-			skillsCatalogShowLocation: false,
-			skillsCatalogBudget: 20000,
-			skillsMaxFileBytes: 8192,
-			skillsFullTextMaxBytes: 32768,
+			showForkedParentSessions: isKeelNative ? (s?.showForkedParentSessions ?? true) : true,
+			retainFinishedConversations: isKeelNative ? Boolean(s?.retainFinishedConversations) : false,
+			openRecentSessionOnProjectSwitch: isKeelNative ? (s?.openRecentSessionOnProjectSwitch ?? true) : true,
+			skillsFullText: isKeelNative ? [...(s?.skillsFullText ?? [])] : [],
+			skillsCatalogMaxDesc: isKeelNative ? (s?.skillsCatalogMaxDesc ?? 250) : 250,
+			skillsCatalogShowLocation: isKeelNative ? Boolean(s?.skillsCatalogShowLocation) : false,
+			skillsCatalogBudget: isKeelNative ? (s?.skillsCatalogBudget ?? 20000) : 20000,
+			skillsMaxFileBytes: isKeelNative ? (s?.skillsMaxFileBytes ?? 8192) : 8192,
+			skillsFullTextMaxBytes: isKeelNative ? (s?.skillsFullTextMaxBytes ?? 32768) : 32768,
 			chatUploadMaxMb: s?.chatUploadMaxMb ?? 20,
 			workspaceUploadMaxMb: s?.workspaceUploadMaxMb ?? 100,
 			folderUploadMaxMb: s?.folderUploadMaxMb ?? 32,
-			visionBridgeEnabled: false,
-			visionBridgeModel: null,
-			visionBridgePromptMode: "append",
-			visionBridgePrompt: "",
+			visionBridgeEnabled: isKeelNative ? Boolean(s?.visionBridgeEnabled) : false,
+			visionBridgeModel: isKeelNative ? (s?.visionBridgeModel ?? null) : null,
+			visionBridgePromptMode: isKeelNative && s?.visionBridgePromptMode === "replace" ? "replace" : "append",
+			visionBridgePrompt: isKeelNative ? (s?.visionBridgePrompt ?? "") : "",
 			scmCommitMsgPromptMode: s?.scmCommitMsgPromptMode === "replace" ? "replace" : "append",
 			scmCommitMsgPrompt: s?.scmCommitMsgPrompt ?? "",
-			planModePromptMode: "append",
-			planModePrompt: "",
+			planModePromptMode: isKeelNative && s?.planModePromptMode === "replace" ? "replace" : "append",
+			planModePrompt: isKeelNative ? (s?.planModePrompt ?? "") : "",
 			planModeDefaultPrompt: "",
 			botDraftDefaultPrompt: "",
-			reviewPrompt: "",
-			reviewDisabledSkills: [],
+			reviewPrompt: isKeelNative ? (s?.reviewPrompt ?? "") : "",
+			reviewDisabledSkills: isKeelNative ? [...(s?.reviewDisabledSkills ?? [])] : [],
+			...(mcpInv ? { mcpServers: mcpInv.servers } : {}),
 			disabledPlugins: s?.disabledPlugins ?? [],
 			uiLayout: normalizeUiLayout(s?.uiLayout),
-			promptTemplate: s?.promptTemplate ?? "",
+			promptTemplate: s?.promptTemplate || (isKeelNative ? DEFAULT_PROMPT_TEMPLATE : ""),
 			promptOverrides: s?.promptOverrides ?? {},
-			promptDisabled: [...(s?.promptDisabled ?? [])],
+			promptDisabled:
+				s?.promptDisabled !== undefined ? [...s.promptDisabled] : isKeelNative ? [...DEFAULT_PROMPT_DISABLED] : [],
 			toolPromptOverrides: s?.toolPromptOverrides ?? {},
 			toolBridge: {
 				engine: this.engine,
@@ -4174,9 +4302,14 @@ export class UniversalSession implements DispatchSession {
 				supported: bridgeTransport !== "none" && Boolean(this.internalMcpUrl),
 				transport: bridgeTransport,
 			},
-			effectiveSystemPrompt: "",
-			promptSourceDefaults: {},
-			toolsSchema: "",
+			...(() => {
+				const preview = this.driver.getPromptPreview?.();
+				return {
+					effectiveSystemPrompt: preview?.effectiveSystemPrompt ?? "",
+					promptSourceDefaults: preview?.promptSourceDefaults ?? {},
+					toolsSchema: preview?.toolsSchema ?? "",
+				};
+			})(),
 			visionBridgeDefaultPrompt: "",
 			scmCommitMsgDefaultPrompt: "",
 			visionModels: [],
@@ -4237,7 +4370,7 @@ export class UniversalSession implements DispatchSession {
 				}
 			}
 			const bridgePatch = rawBridgePatch as { engine?: unknown } | undefined;
-			if (bridgePatch === undefined) {
+			if (bridgePatch === undefined && this.engine !== "keel") {
 				const hasLegacyBridgePatch =
 					partial.internalMcpEnabled !== undefined ||
 					partial.disabledAgentTools !== undefined ||
@@ -4945,7 +5078,10 @@ export class UniversalSession implements DispatchSession {
 			}
 		}
 		if (remove.size === 0) return;
-		for (const id of remove) this.conversations.delete(id);
+		for (const id of remove) {
+			this.conversations.delete(id);
+			this.uiBridge.release(id);
+		}
 		if (remove.has(this.activeConvId)) this.activeConvId = rootConvId;
 		this.emitConversations();
 		this.flushSnapshot();
@@ -5059,6 +5195,7 @@ export class UniversalSession implements DispatchSession {
 		if (!conv.isEphemeral) this.store.queueWrite(conv.cwd ?? this.cwd, conv);
 	}
 
+	/** 位置参数入口（测试与内部直连调用用）：只把参数落成规格，判定与副作用全在 `spawnHostSubagent`。 */
 	async spawnSubagent(
 		prompt: string,
 		type: string,
@@ -5068,26 +5205,32 @@ export class UniversalSession implements DispatchSession {
 		parentId?: string,
 		persist = false,
 		title?: string,
-		_thinking?: string,
+		thinking?: string,
 		notifyOnDone?: boolean | "manual",
 	): Promise<{ convId: string }> {
-		if (notifyOnDone === "manual") {
-			throw new Error("notifyOnDone=manual is only supported by the pi engine.");
-		}
-		assertEngineWorkspaceSupported(this.sandboxes, cwd, this.engine);
+		return this.spawnHostSubagent({
+			prompt,
+			type,
+			cwd,
+			templateName,
+			model,
+			parentId,
+			persist,
+			title,
+			thinking,
+			notifyOnDone,
+		});
+	}
+
+	/**
+	 * 宿主派发子代理的唯一实现（一份规格）。`extra`（受限子代理白名单）**接受但不强制**：那是 pi 宿主侧
+	 * 工具门的输入，ACP 子会话的工具在引擎进程里。待定口径见 `docs/architecture-universal-cordis.md` §八。
+	 */
+	private async spawnHostSubagent(spec: UniversalSubagentSpawnSpec): Promise<{ convId: string }> {
+		const { prompt, type, cwd, templateName, model, parentId, persist = false, title, notifyOnDone } = spec;
 		if (this.switchingProject || this.disposed) throw new Error("Workspace is switching");
-		const generation = this.projectGeneration;
-		const maxSubagents = Number(process.env.KEEL_MAX_SUBAGENTS) || 8;
-		const liveCount = this.getLiveSubagentsCount();
-		if (liveCount >= maxSubagents) {
-			throw new Error(
-				pick(
-					this.lang as ServerLang,
-					`同时运行的子代理数量已达上限（${maxSubagents} 个），请先用 wait 等一部分完成、或用 stop 停掉不需要的再派发`,
-					`Active subagent limit reached (${maxSubagents} live). Wait for some with wait_all or stop unneeded ones with stop before spawning more`,
-				),
-			);
-		}
+		assertEngineWorkspaceSupported(this.sandboxes, cwd, this.engine);
+		spec.signal?.throwIfAborted();
 
 		let template: SubagentTemplate | undefined;
 		let effectivePrompt = prompt;
@@ -5104,6 +5247,19 @@ export class UniversalSession implements DispatchSession {
 				effectivePrompt = `${tplPrompt.trim()}\n\n${prompt}`;
 			}
 		}
+
+		// 能不能派、要带什么档位：纯函数判定（`subagent-spawn-plan`），这里只负责抛。
+		const plan = planSubagentSpawn({
+			spec,
+			lang: this.lang as ServerLang,
+			engine: this.engine,
+			template,
+			liveCount: this.getLiveSubagentsCount(),
+			maxLive: Number(process.env.KEEL_MAX_SUBAGENTS) || 8,
+		});
+		if (!plan.ok) throw new Error(plan.error);
+
+		const generation = this.projectGeneration;
 
 		const now = Date.now();
 		const convId = `subconv-${now}-${randomUUID().slice(0, 8)}`;
@@ -5187,6 +5343,13 @@ export class UniversalSession implements DispatchSession {
 
 		const effectiveModel = modelPolicy.appliedModel ?? undefined;
 
+		// 档位必须赶在 sendPrompt 之前落到驱动上（支持集按刚换过的模型算）。
+		const thinkingLevel = resolveSubagentThinking(
+			plan.thinking,
+			subDriver.getSupportedThinkingLevels?.(effectiveModel),
+		);
+		if (thinkingLevel) subDriver.setThinkingLevel?.(thinkingLevel);
+
 		const subConv: UniversalConversation = {
 			id: convId,
 			title: effectiveTitle,
@@ -5225,6 +5388,14 @@ export class UniversalSession implements DispatchSession {
 
 		if (this.disposed || generation !== this.projectGeneration || this.subagentDrivers.get(convId) !== subDriver)
 			return { convId };
+		// 派发方（工具侧）可能带着 AbortSignal：取消就停这一条子代理，不误伤同引擎的其它运行。
+		spec.signal?.addEventListener(
+			"abort",
+			() => {
+				if (this.subagentDrivers.get(convId) === subDriver) void this.stopSubagent(convId);
+			},
+			{ once: true },
+		);
 		void this.runSubagent(convId, subDriver, effectivePrompt, targetCwd);
 
 		return { convId };

@@ -25,7 +25,7 @@ import type {
 	UiMessage,
 	UiServiceInfo,
 } from "../protocol.js";
-import type { ClientStateStore } from "../client-state.js";
+import { normalizePathKey, type ClientStateStore } from "../client-state.js";
 import type {
 	PluginCommandDef,
 	PluginConversationQuery,
@@ -87,6 +87,12 @@ export abstract class EngineSeatService implements EngineService {
 	schedulerStore?: SchedulerStore;
 	/** 并行认领表（全局单源，`wireEngineHooks` 构造后立刻塞进来）：工具桥接据此装 `claim_files`。 */
 	claimStore?: ClaimStore;
+	/** 跨引擎同项目并行对话查询（宿主聚合所有引擎，`wireEngineHooks` 注入）。 */
+	parallelPeersProvider?: (
+		cwd: string,
+		excludeConvId?: string,
+		excludeClientId?: string,
+	) => Array<{ title: string; isSubagent?: boolean; sameClient?: boolean }>;
 	onQuit?: () => boolean;
 	onRunEvent?: (event: PluginRunEvent) => void;
 	onConversationChanged?: () => void;
@@ -132,6 +138,7 @@ export abstract class EngineSeatService implements EngineService {
 				isHeldElsewhere: (convId) => isSeatHeldByOther(this.sessions, clientId, convId),
 				schedulerStore: () => this.schedulerStore,
 				claimStore: () => this.claimStore,
+				parallelPeersProvider: () => this.parallelPeersProvider,
 			});
 			this.sessions.set(clientId, session);
 		}
@@ -177,6 +184,30 @@ export abstract class EngineSeatService implements EngineService {
 				?.heldConversations()
 				.some((c) => c.id === convId),
 		);
+	}
+
+	listParallelProjectPeers(
+		cwd: string,
+		excludeConvId?: string,
+		excludeClientId?: string,
+	): Array<{ title: string; isSubagent?: boolean; sameClient?: boolean }> {
+		if (!cwd) return [];
+		const targetKey = normalizePathKey(cwd);
+		const peers: Array<{ title: string; isSubagent?: boolean; sameClient?: boolean }> = [];
+		for (const [cid, session] of this.sessions) {
+			const sameClient = excludeClientId !== undefined && cid === excludeClientId;
+			for (const conv of session.heldConversations()) {
+				if (conv.id === excludeConvId) continue;
+				if (normalizePathKey(conv.cwd ?? this.cwd) !== targetKey) continue;
+				if (!session.heldConversationStreaming(conv.id)) continue;
+				peers.push({
+					title: conv.title,
+					isSubagent: Boolean(conv.isSubagent),
+					sameClient,
+				});
+			}
+		}
+		return peers;
 	}
 
 	/** 调度 / 宿主要用的对话定位：本引擎内存里没有就返回 `undefined`（不加载、不凭空创建席位）。 */
@@ -227,6 +258,7 @@ export abstract class EngineSeatService implements EngineService {
 	async disposeAll(): Promise<void> {
 		for (const session of this.sessions.values()) session.dispose();
 		this.sessions.clear();
+		await this.store.flush();
 	}
 
 	recordInterruptedRuns(): void {}

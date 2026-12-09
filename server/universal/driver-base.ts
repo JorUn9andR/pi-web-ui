@@ -330,6 +330,16 @@ export abstract class BaseAgentDriver {
 		return [];
 	}
 
+	/** 供设置页「系统提示词」面板实时展示默认槽位、生效全文与工具 Schema（原生引擎实现）。 */
+	getPromptPreview?(): {
+		promptSourceDefaults: Record<string, string>;
+		effectiveSystemPrompt: string;
+		toolsSchema: string;
+	} | null;
+
+	/** 宿主在设置变更或推送前同步当前客户端的实时设置快照到原生引擎驱动。 */
+	applySettingsSnapshot?(settings: Record<string, unknown>): void;
+
 	/** Permission mode surfaced in the UI (Claude Code only); undefined = driver has no such setting. */
 	permissionModeOptions?(): string[];
 

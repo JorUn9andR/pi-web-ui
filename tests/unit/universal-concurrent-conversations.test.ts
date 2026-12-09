@@ -284,7 +284,7 @@ describe("UniversalSession concurrent conversations", () => {
 		drv.sink().onToolEnd("tc-1", { output: "ok" });
 		drv.finish();
 		await firstTurn;
-		await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(2), { timeout: 3000 });
 		expect(sendSpy.mock.calls[1]?.[0]).toContain("steer-two");
 		expect(sendSpy.mock.calls[1]?.[1]).toEqual(expect.arrayContaining([expect.objectContaining({ name: "b.ts" })]));
 	});
@@ -301,7 +301,7 @@ describe("UniversalSession concurrent conversations", () => {
 		await firstTurn;
 		// abort 之后新的一轮要 await 技能扫描、附件落盘才发出：等可观测结果，
 		// 不能靠固定 `setTimeout(10)`（高负载 CI 下就是这条用例偶发失败的根因）。
-		await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(2));
+		await vi.waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(2), { timeout: 3000 });
 
 		expect(drv.abort).toHaveBeenCalledTimes(1);
 		expect(sendSpy.mock.calls[1]?.[0]).toBe("interrupt now");

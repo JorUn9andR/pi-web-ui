@@ -65,18 +65,30 @@ interface WidgetEntry {
 	dispose?: () => void;
 	/** 原始 key（快照下发给前端的那个名字）。 */
 	key: string;
-	/** 归属会话：null = 全局（内置 markers 这种渲染时自己读当前会话的组件）。 */
+	/**
+	 * 归属会话：`null` = 全局（根 context 与内置 markers 写的，每个会话都可见）。
+	 *
+	 * 这个字段只回答「**投给哪一屏**」，不回答「**活多久**」：条目的寿命归写者
+	 * （`forConversation(convId)` 的门面 ≈ 那条会话的扩展绑定），释放只有
+	 * `releaseConversation()` 与 `dispose()` 两个出口。把两者混成一个字段就是 issue #1130。
+	 */
 	convId: string | null;
 }
 
 interface StatusEntry {
 	text: string;
+	/** 同 `WidgetEntry.convId`：只决定可见范围，不决定寿命。 */
 	convId: string | null;
 }
 
 /** 同一 key 在不同会话里是不同条目，内部 id 用会话前缀区分。 */
 function entryId(convId: string | null, key: string): string {
 	return `${convId ?? "\u0000global"}\u0000${key}`;
+}
+
+/** 内部 id 里前缀后面的原始 key（`entryId` 的唯一反解码处）。 */
+function keyOfEntryId(id: string): string {
+	return id.slice(id.lastIndexOf("\u0000") + 1);
 }
 
 function defineThemeAccessor(context: object): void {
@@ -99,11 +111,9 @@ export class WebUIContext {
 	private headless: boolean;
 	/** 当前（浏览器正在看的）对话：编辑器 / widget 快照只发这个会话的。 */
 	private activeConversationId: () => string | null;
-	/** 会话是否还活着：用来在轮询里清掉已关闭对话遗留的 widget（否则跨会话条目只增不减）。 */
-	private isConversationAlive: (convId: string) => boolean;
 	/**
 	 * 前端最后一次被告知的会话（widgets / statuses 任一路推送都会更新）。
-	 * 上一次「看过」的会话。切换会话时必须强推一次（哪怕新会话没有任何 widget，
+	 * 切换会话时必须强推一次（哪怕新会话没有任何 widget，
 	 * 否则前端会把上一个会话的清单继续挂在面板上）；undefined = 还没跑过第一次 refresh，
 	 * 那一次不发消息（启动时 attachSink 会发完整快照，别在空上下文上制造噪音）。
 	 */
@@ -118,16 +128,11 @@ export class WebUIContext {
 
 	constructor(
 		emit: (msg: ServerMessage) => void,
-		options: {
-			headless?: boolean;
-			activeConversationId?: () => string | null;
-			isConversationAlive?: (convId: string) => boolean;
-		} = {},
+		options: { headless?: boolean; activeConversationId?: () => string | null } = {},
 	) {
 		defineThemeAccessor(this);
 		this.headless = options.headless === true;
 		this.activeConversationId = options.activeConversationId ?? (() => null);
-		this.isConversationAlive = options.isConversationAlive ?? (() => true);
 		this.emit = this.headless ? () => {} : emit;
 		// headless 的 dialog 不进表、不等浏览器（子代理 / 后台会话）：这是老实现就有的语义，表里有闸。
 		this.dialogs = new UiDialogTable({ emit: this.emit, headless: this.headless });
@@ -146,6 +151,10 @@ export class WebUIContext {
 	/**
 	 * 给某个对话的扩展用的 UI 门面：`setWidget` / `setStatus` 打上会话归属，
 	 * 快照只发当前会话的（加全局的），切会话不会把上一个会话的 widget 留在面板里。
+	 *
+	 * 这也是**寿命契约的一半**：门面写下的条目归那条对话的扩展绑定所有，绑定结束（内核
+	 * `SessionRegistry.onClosed`）就沿 `releaseConversation()` 释放。拿门面当“进程级写入”用
+	 * （写在某条会话名下、却指望它比那条会话活得久）就会丢，那是写者的错，不是宿主的。
 	 *
 	 * 必须是 **own 属性覆盖**而不是 Proxy：SDK 拿到 uiContext 就 `{...ui}` 复制一遍再交给扩展
 	 * （`core/extensions/runner.js` 的 `wrapUIPromptContext`），Proxy 的拦截在 spread 后会丢。
@@ -168,12 +177,15 @@ export class WebUIContext {
 	}
 
 	/**
-	 * 根 context 上的 setWidget：扩展通过 `bindExtensions({uiContext})` 之外的路子（如目标向导
-	 * 直接拿宿主实例）调用时，归属到**当前会话**。绝不能当全局条目 —— 那正是「上一个对话的清单
-	 * 留在面板里」的来源。
+	 * 根 context 上的 setWidget / setStatus：**全局条目**（TUI 语义 —— 那里的状态栏与 widget 是进程级的）。
+	 *
+	 * 进程级写者（只写一次、值不变就不重写的插件）由此不会被某条对话的生死带走；而「上一个会话的清单
+	 * 留在面板里」（issue #952）的成因是**扩展拿到根 context**，那条路已经收口：会话级扩展一律经
+	 * `uiContextFor(convId)` → `forConversation(convId)` 拿门面（`packages/keel/src/app/engine-sessions.ts`）。
+	 * 反过来说：谁要是把根 context 又塞进一条会话的 `bindExtensions`，串台就会从这条路回来。
 	 */
 	setWidget: ExtensionUIContext["setWidget"] = (key, content, options) => {
-		this.mountWidget(this.activeConversation(), key, content, options);
+		this.mountWidget(null, key, content, options);
 	};
 
 	private mountWidget(convId: string | null, key: string, content: unknown, options?: unknown): void {
@@ -223,17 +235,17 @@ export class WebUIContext {
 		return entries.filter(([, entry]) => entry.convId === null || entry.convId === active);
 	}
 
-	hasWidgets(): boolean {
-		return this.widgets.size > 0;
-	}
-
 	/**
-	 * 2s 轮询 / 切换会话 / 事件后都会调这里：
-	 * · 当前会话变了 → 必须推一次（切到没有 widget 的会话也要把面板清空）；
-	 * · 顺手清掉已关闭会话遗留的条目（只在有 widget 时才轮询，代价可忽略）。
+	 * 只做**投影**：当前会话变了强制推一次（切到没有 widget 的会话也要把面板清空），否则重渲染可见条目、
+	 * 内容变了才发帧。
+	 *
+	 * 这里**不回收任何条目**。条目的寿命归写者：写它的是哪条会话的扩展绑定，那条绑定结束才释放
+	 * （`releaseConversation()` / `dispose()`）。按「会话还在不在注册表里」顺手删是在销毁**唯一副本** ——
+	 * SDK 的 `setStatus` / `setWidget` 没有读回、也没有失效通知，扩展连自己那份 UI 被删了都不知道
+	 * （issue #1130）。而且这个谓词会被几十个语义无关的事件采样（列表变化 / 投递一轮 / 过户……），
+	 * 采样为假的时刻并不等于写者死亡。
 	 */
 	refresh(): void {
-		this.pruneClosedConversations();
 		const active = this.activeConversation();
 		const switched = this.lastSeenConv !== undefined && this.lastSeenConv !== active;
 		this.lastSeenConv = active;
@@ -260,30 +272,68 @@ export class WebUIContext {
 		if (changed) this.push();
 	}
 
-	/** 连接初始化 / 重连时把当前会话可见的 widgets 与 statuses 同步给新连接。 */
+	/** 连接初始化 / 重连时把当前会话可见的 widgets 与 statuses 同步给新连接（纯投影，不动条目）。 */
 	syncCurrent(): void {
-		this.pruneClosedConversations();
-		if (this.widgets.size > 0) this.push();
-		if (this.statuses.size > 0) this.pushStatuses();
+		const active = this.activeConversation();
+		if (this.visible([...this.widgets.entries()], active).length > 0) this.push();
+		if (this.visible([...this.statuses.entries()], active).length > 0) this.pushStatuses();
 	}
 
-	private pruneClosedConversations(): void {
-		const deadWidgets: string[] = [];
-		for (const [id, entry] of this.widgets) {
-			if (entry.convId !== null && !this.isConversationAlive(entry.convId)) deadWidgets.push(id);
-		}
-		for (const id of deadWidgets) {
+	/**
+	 * 一条对话的扩展绑定结束了（内核 `SessionRegistry.onClosed`：退役 / 容量淘汰 / 删除 / 过户离开）：
+	 * 它写下的条目到此为止。**这是 `dispose()` 之外唯一会删条目的地方**。
+	 *
+	 * 判据是「写者死了」，不是「读的那一屏现在看不到它」：只有内核知道会话真的结束（那是事件，
+	 * 单调、可观测），快照层只能看到「注册表里暂时没有」这种采样值（可能只是重建中途）。
+	 */
+	releaseConversation(convId: string): void {
+		// 先收集再回收：遍历中删同一个 Map 虽然合法，但边渲染边改的两份列表（widgets / statuses）
+		// 分开写才看得清“哪一步做了什么”，也避开了 iterable 里改集合的隐患。
+		const deadWidgets = Array.from(this.widgets).filter(([, entry]) => entry.convId === convId);
+		const deadStatuses = Array.from(this.statuses).filter(([, entry]) => entry.convId === convId);
+		if (deadWidgets.length === 0 && deadStatuses.length === 0) return;
+		for (const [id, entry] of deadWidgets) {
 			try {
-				this.widgets.get(id)?.dispose?.();
+				entry.dispose?.();
 			} catch {}
 			this.widgets.delete(id);
 			this.lastLines.delete(id);
 		}
-		const deadStatuses: string[] = [];
-		for (const [id, entry] of this.statuses) {
-			if (entry.convId !== null && !this.isConversationAlive(entry.convId)) deadStatuses.push(id);
+		for (const [id] of deadStatuses) this.statuses.delete(id);
+		// 被释放的就是当前这一屏才需要重推；别的会话的条目本来就没在屏幕上。
+		if (this.activeConversation() === convId) {
+			this.push();
+			this.pushStatuses();
 		}
-		for (const id of deadStatuses) this.statuses.delete(id);
+	}
+
+	/**
+	 * 同一条对话在本 context 内换了 id（重映射）：条目跟着搬，不重写、不丢。
+	 * 跨客户端的过户（目标 context 是另一份 `WebUIContext`）不走这里 —— 那条路的 UI 搬迁仍是缺口，
+	 * 见 `docs/architecture-runtime.md` 的「widget / status 的归属与寿命」。
+	 */
+	transferConversation(from: string, to: string): void {
+		if (from === to) return;
+		// 先收集再搬：搬的过程会往同一个 Map 里插新 key，边遍历边插会重新访问到刚搬过去的条目。
+		const movingWidgets = Array.from(this.widgets).filter(([, entry]) => entry.convId === from);
+		const movingStatuses = Array.from(this.statuses).filter(([, entry]) => entry.convId === from);
+		if (movingWidgets.length === 0 && movingStatuses.length === 0) return;
+		for (const [id, entry] of movingWidgets) {
+			const lines = this.lastLines.get(id);
+			this.widgets.delete(id);
+			this.lastLines.delete(id);
+			const next = entryId(to, entry.key);
+			this.widgets.set(next, { ...entry, convId: to });
+			if (lines) this.lastLines.set(next, lines);
+		}
+		for (const [id, entry] of movingStatuses) {
+			this.statuses.delete(id);
+			this.statuses.set(entryId(to, keyOfEntryId(id)), { text: entry.text, convId: to });
+		}
+		// 无条件重推：搬完之后的投影可能整屏变了（活动会话还是旧 id 的话，它现在就应该空了）。
+		// 调用方接下来会 `refresh()` / 推帧，那次会按新活动指针再校正一次（`lastSeenConv` 对不上就强推）。
+		this.push();
+		this.pushStatuses();
 	}
 
 	private push(): void {
@@ -312,8 +362,9 @@ export class WebUIContext {
 
 	private statuses = new Map<string, StatusEntry>();
 
+	/** 根 context 上的 setStatus：全局条目（理由同 `setWidget` 上面那段）。 */
 	setStatus = (key: string, text: string | undefined): void => {
-		this.mountStatus(this.activeConversation(), key, text);
+		this.mountStatus(null, key, text);
 	};
 
 	private pushStatuses(): void {
@@ -323,7 +374,7 @@ export class WebUIContext {
 		this.emit({
 			type: "statuses",
 			statuses: this.visible([...this.statuses.entries()], active).map(([id, v]) => ({
-				key: id.slice(id.lastIndexOf("\u0000") + 1),
+				key: keyOfEntryId(id),
 				text: v.text,
 			})),
 		});
@@ -332,7 +383,7 @@ export class WebUIContext {
 	statusSnapshot(): { key: string; text: string | undefined }[] {
 		const active = this.activeConversation();
 		return this.visible([...this.statuses.entries()], active).map(([id, v]) => ({
-			key: id.slice(id.lastIndexOf("\u0000") + 1),
+			key: keyOfEntryId(id),
 			text: v.text,
 		}));
 	}

@@ -162,6 +162,7 @@ describe("MultiEngineBroker", () => {
 			opencode: makeMockService("opencode"),
 			dsh: makeMockService("dsh"),
 			durable: makeMockService("durable"),
+			keel: makeMockService("keel"),
 		};
 
 		let inFlightProbes = 0;

@@ -28,9 +28,10 @@ describe("planLiveDelivery — 能注入的引擎", () => {
 		expect(planLiveDelivery({ ...base, injectPreempts: false, pendingToolCalls: 2 })).toBe("inject");
 	});
 
-	it("已有插队或排队跟随 → 不越过它们", () => {
+	it("已有插队或排队跟随或注入在飞 → 不越过、不并发重入", () => {
 		expect(planLiveDelivery({ ...base, steerQueueDepth: 1 })).toBe("enqueue-steer");
 		expect(planLiveDelivery({ ...base, followUpQueueDepth: 1 })).toBe("enqueue-steer");
+		expect(planLiveDelivery({ ...base, steeringInFlight: true })).toBe("enqueue-steer");
 	});
 
 	it("斜杠命令有宿主侧生命周期：空闲走中断重发，积压时排队", () => {

@@ -127,11 +127,9 @@ describe("宿主 UI 桥适配器（core-ui-bridge-adapter）", () => {
 
 	it("issue #1035：WebUIContext 接通 activeConversationId 后，uiContextFor.setStatus/setWidget 正常下发并支持切换刷新、重连同步与销毁清理", () => {
 		let active: string | null = "conv-1";
-		const alive = new Set(["conv-1", "conv-2"]);
 		const frames: ServerMessage[] = [];
 		const webUi = new WebUIContext((msg) => frames.push(msg), {
 			activeConversationId: () => active,
-			isConversationAlive: (id) => alive.has(id),
 		});
 		const bridges = new CoreUiBridges({ agentDir: tempDir() });
 		let disposed = false;
@@ -175,6 +173,15 @@ describe("宿主 UI 桥适配器（core-ui-bridge-adapter）", () => {
 			type: "widgets",
 			widgets: [{ key: "panel", lines: ["line-1"] }],
 		});
+
+		// 会话结束（内核 onClosed）→ 宿主沿端口释放，条目到此为止
+		port.releaseConversation?.("conv-1");
+		expect(frames.filter((m) => m.type === "statuses").at(-1)).toEqual({ type: "statuses", statuses: [] });
+		expect(frames.filter((m) => m.type === "widgets").at(-1)).toEqual({ type: "widgets", widgets: [] });
+		// 释放后重连同步不会再把它推回来（唯一副本已经收回，而不是“等下次轮询才消失”）
+		const beforeResync = frames.length;
+		port.syncCurrent?.();
+		expect(frames.slice(beforeResync).filter((m) => m.type === "statuses")).toEqual([]);
 
 		// dispose() 清理桥梁缓存并回调宿主清理
 		port.dispose?.();

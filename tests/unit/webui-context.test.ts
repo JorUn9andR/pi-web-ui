@@ -141,20 +141,7 @@ describe("WebUIContext.headless (subagent sessions)", () => {
 	});
 });
 
-describe("WebUIContext.hasWidgets (conditional 2s poll)", () => {
-	it("is false when empty, true after mount, false after unmount/dispose", () => {
-		const ui = new WebUIContext(() => {});
-		expect(ui.hasWidgets()).toBe(false);
-		ui.setWidget("a", ["line"]);
-		expect(ui.hasWidgets()).toBe(true);
-		ui.setWidget("a", undefined);
-		expect(ui.hasWidgets()).toBe(false);
-		ui.setDynamicWidget("b", () => ["line"]);
-		expect(ui.hasWidgets()).toBe(true);
-		ui.dispose();
-		expect(ui.hasWidgets()).toBe(false);
-	});
-
+describe("WebUIContext.refresh（只投影，不回收）", () => {
 	it("refresh with no widgets emits nothing", () => {
 		const msgs: ServerMessage[] = [];
 		const ui = new WebUIContext((msg) => msgs.push(msg));
@@ -200,12 +187,8 @@ describe("mockThemeProxy 返回装饰函数的方法（0.103 审计，#592 同�
 describe("跨会话 widget / status 隔离（issue #952：切对话后还挂着上一个会话的清单）", () => {
 	function harness() {
 		let active = "conv-a";
-		const alive = new Set(["conv-a", "conv-b"]);
 		const msgs: ServerMessage[] = [];
-		const ui = new WebUIContext((msg) => msgs.push(msg), {
-			activeConversationId: () => active,
-			isConversationAlive: (id) => alive.has(id),
-		});
+		const ui = new WebUIContext((msg) => msgs.push(msg), { activeConversationId: () => active });
 		const lastWidgets = () => {
 			for (let i = msgs.length - 1; i >= 0; i--) {
 				const m = msgs[i];
@@ -229,7 +212,7 @@ describe("跨会话 widget / status 隔离（issue #952：切对话后还挂着�
 				active = id;
 				ui.refresh();
 			},
-			close: (id: string) => alive.delete(id),
+			release: (id: string) => ui.releaseConversation(id),
 		};
 	}
 
@@ -284,11 +267,13 @@ describe("跨会话 widget / status 隔离（issue #952：切对话后还挂着�
 		expect(h.ui.snapshot()).toEqual([{ key: "todos", lines: ["B 的任务"] }]);
 	});
 
-	it("根 context 上的 setWidget 归属当前会话，不是全局条目", () => {
+	it("根 context 上的写入是全局条目，每个会话都可见（TUI 语义：状态栏是进程级的）", () => {
 		const h = harness();
 		h.ui.setWidget("todos", ["A 的任务"]);
+		h.ui.setStatus("quota", "5h 19%");
 		h.switchTo("conv-b");
-		expect(h.ui.snapshot()).toEqual([]);
+		expect(h.ui.snapshot()).toEqual([{ key: "todos", lines: ["A 的任务"] }]);
+		expect(h.lastStatuses()).toEqual([{ key: "quota", text: "5h 19%" }]);
 	});
 
 	it("全局 widget（内置 markers）每个会话都下发", () => {
@@ -299,7 +284,7 @@ describe("跨会话 widget / status 隔离（issue #952：切对话后还挂着�
 		expect(h.ui.snapshot()).toEqual([{ key: "markers", lines: ["● 运行中"] }]);
 	});
 
-	it("已关闭会话的 widget 在轮询里被清掉（含 dispose），不留到别的会话", () => {
+	it("会话释放（releaseConversation）才清条目，含 dispose，且不动别的会话", () => {
 		const h = harness();
 		let disposed = 0;
 		h.ui.forConversation("conv-b").setWidget("todos", (() => ({
@@ -309,12 +294,60 @@ describe("跨会话 widget / status 隔离（issue #952：切对话后还挂着�
 				disposed++;
 			},
 		})) as unknown as Parameters<WebUIContext["setWidget"]>[1]);
+		h.ui.forConversation("conv-b").setStatus("quota", "5h 19%");
+		h.ui.forConversation("conv-a").setStatus("mine", "ready");
+		h.ui.setStatus("global", "everywhere");
 		h.switchTo("conv-b");
-		h.switchTo("conv-a");
-		h.close("conv-b");
-		h.ui.refresh();
+		expect(disposed).toBe(0);
+
+		h.release("conv-b");
 		expect(disposed).toBe(1);
-		expect(h.ui.hasWidgets()).toBe(false);
+		// 当前这一屏正好是被释放的会话 → 推空，只剩全局
+		expect(h.lastWidgets()).toEqual([]);
+		expect(h.lastStatuses()).toEqual([{ key: "global", text: "everywhere" }]);
+
+		// 别的会话与全局条目一条都没被连坐；重复释放幂等
+		h.release("conv-b");
+		expect(disposed).toBe(1);
+		h.switchTo("conv-a");
+		expect(h.lastStatuses()).toEqual([
+			{ key: "mine", text: "ready" },
+			{ key: "global", text: "everywhere" },
+		]);
+	});
+
+	it("issue #1130：refresh / syncCurrent 不再按「会话不在注册表里」删条目（切走再切回仍在）", () => {
+		const h = harness();
+		h.ui.forConversation("conv-a").setStatus("my-ext", "ready");
+		h.ui.forConversation("conv-a").setWidget("todos", ["A"]);
+
+		// 模拟会话切换 / 重连：多次 refresh + syncCurrent，中间「注册表里看不到它」
+		h.switchTo("conv-b");
+		h.ui.refresh();
+		h.ui.syncCurrent();
+		h.ui.refresh();
+		h.switchTo("conv-a");
+
+		expect(h.lastStatuses()).toEqual([{ key: "my-ext", text: "ready" }]);
+		expect(h.lastWidgets()).toEqual([{ key: "todos", lines: ["A"] }]);
+	});
+
+	it("transferConversation：同 context 内换 id 时条目跟着搬，不丢不重", () => {
+		const h = harness();
+		h.ui.forConversation("conv-a").setStatus("quota", "5h 19%");
+		h.ui.forConversation("conv-a").setWidget("todos", ["A"]);
+		h.ui.transferConversation("conv-a", "conv-a2");
+		// 活动指针还在旧 id 上：这一屏就该空了（条目跟着 id 走了，不是被丢了）
+		expect(h.lastWidgets()).toEqual([]);
+		expect(h.lastStatuses()).toEqual([]);
+
+		h.switchTo("conv-a2");
+		expect(h.ui.snapshot()).toEqual([{ key: "todos", lines: ["A"] }]);
+		expect(h.lastStatuses()).toEqual([{ key: "quota", text: "5h 19%" }]);
+		// 旧 id 已经搬空，释放它不会连带新 id
+		h.release("conv-a");
+		h.switchTo("conv-a2");
+		expect(h.lastStatuses()).toEqual([{ key: "quota", text: "5h 19%" }]);
 	});
 
 	it("statuses 同样按会话隔离（footer 上的状态行不能串台）", () => {

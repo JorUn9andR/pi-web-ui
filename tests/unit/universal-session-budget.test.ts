@@ -1,0 +1,57 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { isShim } from "../helpers/guard-roots.js";
+
+/**
+ * `UniversalSession` 瘦身的**行数棘轮**（细则见 `docs/architecture-universal-cordis.md` §六 Phase 0）。
+ *
+ * 为什么要有这个守卫：这类「拆大文件」的重构没有功能判据——测试全绿既可能是拆干净了，也可能是
+ * 一行没动。唯一可执行的目标度量是**文件行数**，于是把它钉成单向棘轮：
+ *
+ * - 只准往下调 `BUDGET`，不准上调；
+ * - 记账口径是**物理行数**，所以「搬进同文件的私有函数」不算瘦身（这正是本守卫要堵的假动作）。
+ *
+ * 搬迁目标（按文档顺序）：ACP 子代理运行态 → `acp-subagent-runtime.ts`、装配 → `composition.ts`、
+ * 单轮编排 → `turn-plan.ts`。每完成一步就把 `BUDGET` 改成新的真实行数。
+ */
+
+const here = dirname(fileURLToPath(import.meta.url));
+const ROOT = join(here, "..", "..");
+const SESSION = join(ROOT, "server", "universal", "universal-session.ts");
+
+/** 基线（Phase 0 建棘轮时实测 5813）。只能改小。 */
+const BUDGET = 5813;
+
+function lines(path: string): number {
+	// 与 `wc -l` 同口径（只数换行），文档里的基线数字才对得上。
+	const text = readFileSync(path, "utf8");
+	const parts = text.split("\n").length;
+	return text.endsWith("\n") ? parts - 1 : parts;
+}
+
+describe("universal-session 行数棘轮", () => {
+	it(`不超过预算 ${BUDGET} 行（拆完请把 BUDGET 一起往下调）`, () => {
+		const actual = lines(SESSION);
+		expect(
+			actual,
+			`server/universal/universal-session.ts 已涨到 ${actual} 行（预算 ${BUDGET}）。` +
+				`\n新增能力请挂到对应的域文件，不要把派发器当草稿纸；确属必要请同步上调 BUDGET 并在 PR 里说明理由。`,
+		).toBeLessThanOrEqual(BUDGET);
+	});
+
+	it("仍是真实现，不是搬走之后留下的 shim", () => {
+		// 防「把整个类挪走、原地留一行 re-export」把棘轮刷成 1 行：那等于把守卫变成摆设。
+		expect(isShim(readFileSync(SESSION, "utf8"))).toBe(false);
+	});
+
+	it("棘轮预算是当前真实行数（提示：瘦身完成请立刻下调）", () => {
+		const actual = lines(SESSION);
+		expect(
+			actual,
+			`文件已瘦到 ${actual} 行，低于预算 ${BUDGET}。请把本文件的 BUDGET 下调到 ${actual}，` +
+				`否则这段行数空间会被下一次改动悄悄用掉（棘轮不收紧就等于没有）。`,
+		).toBe(BUDGET);
+	});
+});

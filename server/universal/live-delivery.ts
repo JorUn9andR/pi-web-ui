@@ -30,6 +30,8 @@ export interface LiveDeliveryInput {
 	steerQueueDepth: number;
 	/** 本回合排队跟随队列深度。 */
 	followUpQueueDepth: number;
+	/** 已有一次轮中注入在飞（异步 RPC / 技能扫描期间），禁止并发重入。 */
+	steeringInFlight?: boolean;
 }
 
 /**
@@ -40,7 +42,7 @@ export interface LiveDeliveryInput {
  * 与引入本函数之前完全一致。
  */
 export function planLiveDelivery(input: LiveDeliveryInput): LiveDeliveryPlan {
-	const backlogged = input.steerQueueDepth > 0 || input.followUpQueueDepth > 0;
+	const backlogged = input.steerQueueDepth > 0 || input.followUpQueueDepth > 0 || input.steeringInFlight === true;
 	const toolsInFlight = input.pendingToolCalls > 0;
 
 	if (input.canInject) {

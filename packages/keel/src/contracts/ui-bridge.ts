@@ -126,10 +126,20 @@ export interface UiBridgePort {
 	 * `undefined` = headless（子代理 / 后台会话：dialog 立刻 `null`、不依赖浏览器）。
 	 */
 	uiContextFor(conversationId?: string): unknown;
-	/** 活动会话切换 / 列表变化时刷新 UI（重新投影当前会话的 statuses / widgets 并清理已关闭会话）。 */
+	/** 活动会话切换 / 列表变化时重投影 UI（重渲染可见条目，内容变了才发帧）。**不回收条目**。 */
 	refresh?(): void;
-	/** 连接初始化 / 重连时把当前活动会话的 statuses / widgets 同步给新连接。 */
+	/** 连接初始化 / 重连时把当前活动会话的 statuses / widgets 同步给新连接（纯投影）。 */
 	syncCurrent?(): void;
+	/**
+	 * 一条对话的扩展绑定结束了（会话退役 / 容量淘汰 / 删除 / 过户离开）：
+	 * 它写下的 statuses / widgets 到此为止。**这是除 `dispose()` 之外唯一会回收条目的时机。**
+	 *
+	 * 由内核在 `SessionRegistry.onClosed` 里调：内核只知道“绑定不再存在”这个事件，
+	 * 形状（条目存在宿主）归宿主 —— 两边都不靠猜、不靠轮询谓词（issue #1130）。
+	 */
+	releaseConversation?(conversationId: string): void;
+	/** 同一条对话在本宿主的 UI 上下文里换了 id（重映射）：条目跟着搬。跨客户端的过户不走这里。 */
+	transferConversation?(from: string, to: string): void;
 	/** 客户端运行时彻底销毁时释放宿主资源。 */
 	dispose?(): void;
 	installCli(): Promise<UiCliInstallResult>;

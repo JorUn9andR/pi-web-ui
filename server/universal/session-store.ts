@@ -13,6 +13,7 @@ export class UniversalSessionStore {
 	 * 排队顺序只能由一处持有，不能交给各调用点各自 `void writeJsonAtomic()`。
 	 */
 	private readonly writeChains = new Map<string, Promise<void>>();
+	private readonly latestPendingData = new Map<string, unknown>();
 
 	constructor(
 		dataDir: string,
@@ -110,13 +111,17 @@ export class UniversalSessionStore {
 	}
 
 	private enqueueWrite(file: string, data: unknown): Promise<void> {
+		this.latestPendingData.set(file, data);
 		const previous = this.writeChains.get(file) ?? Promise.resolve();
 		// 前一笔失败不阻断后一笔：一次 EPERM 不能让这份会话从此再也写不进去。
 		const next = previous.catch(() => {}).then(() => writeJsonAtomic(file, data));
 		const tail = next.catch(() => {});
 		this.writeChains.set(file, tail);
 		void tail.then(() => {
-			if (this.writeChains.get(file) === tail) this.writeChains.delete(file);
+			if (this.writeChains.get(file) === tail) {
+				this.writeChains.delete(file);
+				this.latestPendingData.delete(file);
+			}
 		});
 		return next;
 	}
@@ -130,6 +135,16 @@ export class UniversalSessionStore {
 	async flush(): Promise<void> {
 		for (let tails = [...this.writeChains.values()]; tails.length > 0; tails = [...this.writeChains.values()])
 			await Promise.all(tails);
+	}
+
+	/** 同步刷出所有待写快照（异常退出 / 无法 await 时的最后兜底）。 */
+	flushSync(): void {
+		for (const [file, data] of this.latestPendingData) {
+			try {
+				writeJsonAtomicSync(file, data);
+			} catch {}
+		}
+		this.latestPendingData.clear();
 	}
 
 	private importLegacy(cwd: string): void {
