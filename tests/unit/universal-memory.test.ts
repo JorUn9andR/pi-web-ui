@@ -261,6 +261,19 @@ describe("universal memory layer", () => {
 		const cleared = await service.updateConfig({ clearApiKey: true, enabled: false });
 		expect(cleared.hasApiKey).toBe(false);
 		expect(service.stats().embedder).toBeNull();
+
+		// 切到本地轻量模型配置：默认不触发下载，localRuntimeReady 反映本地运行时是否已按需安装
+		const localCfg = await service.updateConfig({
+			enabled: true,
+			provider: "local",
+			localModel: "Xenova/bge-small-zh-v1.5",
+			hfMirror: true,
+		});
+		expect(localCfg.provider).toBe("local");
+		expect(localCfg.localModel).toBe("Xenova/bge-small-zh-v1.5");
+		expect(localCfg.hfMirror).toBe(true);
+		expect(localCfg.localRuntimeReady).toBe(false);
+		expect(service.stats().embedder).toEqual({ id: "local-transformers", model: "Xenova/bge-small-zh-v1.5" });
 	});
 
 	it("creates empty folders/scopes and returns them in treeAll", async () => {

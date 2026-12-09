@@ -1,8 +1,9 @@
 .mem-backdrop {
 	position: fixed;
 	inset: 0;
-	background: rgba(0, 0, 0, 0.68);
-	backdrop-filter: blur(6px);
+	/* 与 QQ 工作台/设置/文件预览同一层遮罩：轻模糊，不压成黑屏 */
+	background: rgba(0, 0, 0, 0.42);
+	backdrop-filter: blur(6px) saturate(1.06);
 	display: flex;
 	align-items: center;
 	justify-content: center;
@@ -10,8 +11,9 @@
 }
 
 .mem-folio {
+	/* 玻璃外壳：底色保持原来的「暗纸」观感，只把不透明度降下来，让背后界面透上来 */
 	--folio-bg: #09090b;
-	--folio-sidebar: #0c0c0f;
+	--folio-sidebar: color-mix(in oklab, #0c0c0f 88%, transparent);
 	--folio-surface: rgba(255, 255, 255, 0.03);
 	--folio-surface-hover: rgba(255, 255, 255, 0.06);
 	--folio-border: rgba(255, 255, 255, 0.07);
@@ -23,10 +25,13 @@
 
 	width: min(1380px, 96vw);
 	height: min(900px, 93vh);
-	background: var(--folio-bg);
+	/* 96%：这个面板是「暗纸」固定配色（不跟亮色主题），再多透一点背后亮色界面就会
+	   在正文区留下可见重影；玻璃感由圆角、内高光与外侧遮罩模糊承担。 */
+	background: color-mix(in oklab, var(--folio-bg) 96%, transparent);
+	backdrop-filter: blur(42px) saturate(1.55);
 	color: var(--folio-text);
-	border: 1px solid var(--folio-border-strong);
-	border-radius: 12px;
+	border: 1px solid transparent;
+	border-radius: 28px;
 	display: flex;
 	overflow: hidden;
 	font-family:
@@ -37,7 +42,10 @@
 		"Microsoft YaHei",
 		sans-serif;
 	-webkit-font-smoothing: antialiased;
-	box-shadow: 0 28px 80px rgba(0, 0, 0, 0.7);
+	box-shadow:
+		0 40px 90px -30px rgba(0, 0, 0, 0.75),
+		0 2px 8px rgba(0, 0, 0, 0.25),
+		inset 0 1px 0 rgba(255, 255, 255, 0.1);
 }
 
 /* Sidebar */

@@ -11,6 +11,7 @@ import {
 	type MemoryEmbeddingConfigPatch,
 	type MemoryEmbeddingPublicConfig,
 } from "./config.js";
+import { installLocalEmbeddingRuntime } from "./embeddings.js";
 import { MemoryIndexDb } from "./index-db.js";
 import {
 	assertCallerScopeAccess,
@@ -114,7 +115,7 @@ export class MemoryService {
 		const embedder =
 			options.embedder !== undefined
 				? options.embedder
-				: buildEmbeddingProviderFromConfig(loadMemoryEmbeddingConfig(options.dataDir));
+				: buildEmbeddingProviderFromConfig(loadMemoryEmbeddingConfig(options.dataDir), options.dataDir);
 		this.db = new MemoryIndexDb(options.dataDir, embedder);
 	}
 
@@ -123,13 +124,20 @@ export class MemoryService {
 	}
 
 	getConfig(): MemoryEmbeddingPublicConfig {
-		return toPublicMemoryConfig(loadMemoryEmbeddingConfig(this.dataDir));
+		return toPublicMemoryConfig(loadMemoryEmbeddingConfig(this.dataDir), this.dataDir);
 	}
 
 	async updateConfig(patch: MemoryEmbeddingConfigPatch): Promise<MemoryEmbeddingPublicConfig> {
 		const saved = await saveMemoryEmbeddingConfig(this.dataDir, patch);
-		this.db.setEmbedder(buildEmbeddingProviderFromConfig(saved));
-		return toPublicMemoryConfig(saved);
+		this.db.setEmbedder(buildEmbeddingProviderFromConfig(saved, this.dataDir));
+		return toPublicMemoryConfig(saved, this.dataDir);
+	}
+
+	async installLocalRuntime(): Promise<MemoryEmbeddingPublicConfig> {
+		await installLocalEmbeddingRuntime(this.dataDir);
+		const current = loadMemoryEmbeddingConfig(this.dataDir);
+		this.db.setEmbedder(buildEmbeddingProviderFromConfig(current, this.dataDir));
+		return toPublicMemoryConfig(current, this.dataDir);
 	}
 
 	close(): void {

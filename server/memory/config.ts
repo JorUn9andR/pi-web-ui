@@ -1,20 +1,29 @@
 import { join, resolve } from "node:path";
 import { openVersionedDoc } from "../../packages/keel/src/versioned-doc.js";
-import { createOpenAiEmbeddingProvider } from "./embeddings.js";
+import {
+	DEFAULT_LOCAL_EMBED_MODEL,
+	createLocalTransformersEmbeddingProvider,
+	createOpenAiEmbeddingProvider,
+	isLocalEmbeddingRuntimeReady,
+} from "./embeddings.js";
 import type { EmbeddingProvider } from "./types.js";
 
 /**
  * 全局记忆 Embedding 配置（`<dataDir>/memory-config.json`）。
- * 走 `openVersionedDoc` 单源读写，不依赖环境变量。
+ * 走 `openVersionedDoc` 单源读写，默认关闭且不下载任何模型。
  */
+
+export type MemoryEmbeddingProviderKind = "openai" | "local";
 
 export interface MemoryEmbeddingConfig {
 	enabled: boolean;
-	/** 是否在普通对话开局自动把 `global/MEMORY.md` 与当前工作区 `MEMORY.md` 注入系统提示词（默认关闭）。 */
 	autoInject: boolean;
+	provider: MemoryEmbeddingProviderKind;
 	baseUrl: string;
 	model: string;
 	apiKey?: string;
+	localModel: string;
+	hfMirror: boolean;
 	timeoutMs?: number;
 	batchSize?: number;
 }
@@ -27,10 +36,14 @@ export interface MemoryEmbeddingConfigDoc extends MemoryEmbeddingConfig {
 export interface MemoryEmbeddingPublicConfig {
 	enabled: boolean;
 	autoInject: boolean;
+	provider: MemoryEmbeddingProviderKind;
 	baseUrl: string;
 	model: string;
 	hasApiKey: boolean;
 	apiKeyMasked: string;
+	localModel: string;
+	hfMirror: boolean;
+	localRuntimeReady: boolean;
 	timeoutMs?: number;
 	batchSize?: number;
 	updatedAt: number;
@@ -39,10 +52,13 @@ export interface MemoryEmbeddingPublicConfig {
 export interface MemoryEmbeddingConfigPatch {
 	enabled?: boolean;
 	autoInject?: boolean;
+	provider?: MemoryEmbeddingProviderKind;
 	baseUrl?: string;
 	model?: string;
 	apiKey?: string;
 	clearApiKey?: boolean;
+	localModel?: string;
+	hfMirror?: boolean;
 	timeoutMs?: number;
 	batchSize?: number;
 }
@@ -51,8 +67,11 @@ const DEFAULT_CONFIG_DOC = (): MemoryEmbeddingConfigDoc => ({
 	version: 1,
 	enabled: false,
 	autoInject: false,
+	provider: "openai",
 	baseUrl: "",
 	model: "",
+	localModel: DEFAULT_LOCAL_EMBED_MODEL,
+	hfMirror: true,
 	updatedAt: 0,
 });
 
@@ -75,12 +94,18 @@ function openMemoryConfigDoc(dataDir: string) {
 			) {
 				return null;
 			}
+			const provider: MemoryEmbeddingProviderKind = obj.provider === "local" ? "local" : "openai";
+			const localModel =
+				typeof obj.localModel === "string" && obj.localModel.trim() ? obj.localModel.trim() : DEFAULT_LOCAL_EMBED_MODEL;
 			return {
 				version: 1,
 				enabled: obj.enabled,
-				autoInject: obj.autoInject === true,
+				autoInject: typeof obj.autoInject === "boolean" ? obj.autoInject : false,
+				provider,
 				baseUrl: obj.baseUrl,
 				model: obj.model,
+				localModel,
+				hfMirror: typeof obj.hfMirror === "boolean" ? obj.hfMirror : true,
 				...(typeof obj.apiKey === "string" && obj.apiKey ? { apiKey: obj.apiKey } : {}),
 				...(typeof obj.timeoutMs === "number" ? { timeoutMs: obj.timeoutMs } : {}),
 				...(typeof obj.batchSize === "number" ? { batchSize: obj.batchSize } : {}),
@@ -98,15 +123,19 @@ function maskApiKey(key?: string): string {
 	return `${raw.slice(0, 4)}****${raw.slice(-4)}`;
 }
 
-export function toPublicMemoryConfig(doc: MemoryEmbeddingConfigDoc): MemoryEmbeddingPublicConfig {
+export function toPublicMemoryConfig(doc: MemoryEmbeddingConfigDoc, dataDir: string): MemoryEmbeddingPublicConfig {
 	const hasApiKey = Boolean(doc.apiKey && doc.apiKey.trim());
 	return {
 		enabled: doc.enabled,
-		autoInject: doc.autoInject === true,
+		autoInject: doc.autoInject,
+		provider: doc.provider,
 		baseUrl: doc.baseUrl,
 		model: doc.model,
 		hasApiKey,
 		apiKeyMasked: maskApiKey(doc.apiKey),
+		localModel: doc.localModel,
+		hfMirror: doc.hfMirror,
+		localRuntimeReady: isLocalEmbeddingRuntimeReady(dataDir),
 		...(doc.timeoutMs !== undefined ? { timeoutMs: doc.timeoutMs } : {}),
 		...(doc.batchSize !== undefined ? { batchSize: doc.batchSize } : {}),
 		updatedAt: doc.updatedAt,
@@ -125,9 +154,16 @@ export async function saveMemoryEmbeddingConfig(
 	const prev = handle.assertWritable();
 
 	const enabled = typeof patch.enabled === "boolean" ? patch.enabled : prev.enabled;
-	const autoInject = typeof patch.autoInject === "boolean" ? patch.autoInject : prev.autoInject === true;
+	const autoInject = typeof patch.autoInject === "boolean" ? patch.autoInject : prev.autoInject;
+	const provider: MemoryEmbeddingProviderKind =
+		patch.provider === "local" || patch.provider === "openai" ? patch.provider : prev.provider;
 	const baseUrl = typeof patch.baseUrl === "string" ? patch.baseUrl.trim() : prev.baseUrl;
 	const model = typeof patch.model === "string" ? patch.model.trim() : prev.model;
+	const localModel =
+		typeof patch.localModel === "string"
+			? patch.localModel.trim() || DEFAULT_LOCAL_EMBED_MODEL
+			: prev.localModel || DEFAULT_LOCAL_EMBED_MODEL;
+	const hfMirror = typeof patch.hfMirror === "boolean" ? patch.hfMirror : prev.hfMirror;
 
 	if (baseUrl) {
 		let parsed: URL;
@@ -140,8 +176,8 @@ export async function saveMemoryEmbeddingConfig(
 			throw new Error(`Embedding baseUrl must use http/https: ${baseUrl}`);
 		}
 	}
-	if (enabled && (!baseUrl || !model)) {
-		throw new Error("Enabling embedding requires both baseUrl and model");
+	if (enabled && provider === "openai" && (!baseUrl || !model)) {
+		throw new Error("Enabling openai embedding requires both baseUrl and model");
 	}
 
 	let apiKey = prev.apiKey;
@@ -165,8 +201,11 @@ export async function saveMemoryEmbeddingConfig(
 		version: 1,
 		enabled,
 		autoInject,
+		provider,
 		baseUrl,
 		model,
+		localModel,
+		hfMirror,
 		...(apiKey ? { apiKey } : {}),
 		...(timeoutMs !== undefined ? { timeoutMs } : {}),
 		...(batchSize !== undefined ? { batchSize } : {}),
@@ -177,8 +216,19 @@ export async function saveMemoryEmbeddingConfig(
 	return next;
 }
 
-export function buildEmbeddingProviderFromConfig(config: MemoryEmbeddingConfig): EmbeddingProvider | null {
+export function buildEmbeddingProviderFromConfig(
+	config: MemoryEmbeddingConfig,
+	dataDir?: string,
+): EmbeddingProvider | null {
 	if (!config.enabled) return null;
+	if (config.provider === "local") {
+		if (!dataDir) return null;
+		return createLocalTransformersEmbeddingProvider({
+			dataDir,
+			model: config.localModel,
+			hfMirror: config.hfMirror,
+		});
+	}
 	const baseUrl = config.baseUrl.trim();
 	const model = config.model.trim();
 	if (!baseUrl || !model) return null;

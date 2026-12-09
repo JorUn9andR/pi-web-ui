@@ -174,13 +174,25 @@ export function registerMemoryRoutes(app: Express, service: MemoryService): void
 			const config = await service.updateConfig({
 				...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
 				...(typeof body.autoInject === "boolean" ? { autoInject: body.autoInject } : {}),
+				...(body.provider === "local" || body.provider === "openai" ? { provider: body.provider } : {}),
 				...(typeof body.baseUrl === "string" ? { baseUrl: body.baseUrl } : {}),
 				...(typeof body.model === "string" ? { model: body.model } : {}),
 				...(typeof body.apiKey === "string" ? { apiKey: body.apiKey } : {}),
 				...(body.clearApiKey === true ? { clearApiKey: true } : {}),
+				...(typeof body.localModel === "string" ? { localModel: body.localModel } : {}),
+				...(typeof body.hfMirror === "boolean" ? { hfMirror: body.hfMirror } : {}),
 				...(body.timeoutMs !== undefined ? { timeoutMs: Number(body.timeoutMs) } : {}),
 				...(body.batchSize !== undefined ? { batchSize: Number(body.batchSize) } : {}),
 			});
+			res.json({ ok: true, config });
+		} catch (err) {
+			handleMemoryError(res, err);
+		}
+	});
+
+	app.post("/api/memory/install-local", async (_req: Request, res: Response) => {
+		try {
+			const config = await service.installLocalRuntime();
 			res.json({ ok: true, config });
 		} catch (err) {
 			handleMemoryError(res, err);
