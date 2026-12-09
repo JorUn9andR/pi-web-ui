@@ -3,6 +3,7 @@ import type { ClientId, ConversationId, SessionFile } from "../../contracts/ids.
 import type { UiApprovalPolicyState } from "../../protocol.js";
 import { isApprovalPolicyEmpty, type ApprovalPolicy } from "../../tool-approval.js";
 import { acceptsTurns, transition } from "./phase.js";
+import { isRunKind } from "./kind.js";
 import { ConversationQueues } from "./queues.js";
 import type { ConversationKind, ConversationMeta, ConversationPhase } from "./types.js";
 
@@ -124,9 +125,21 @@ export class Conversation {
 		return this.meta.ephemeral === true;
 	}
 
-	/** 临时对话转正：删掉标记（唯一一处翻转；快照 / 运行列表都读它）。 */
-	markPersisted(): void {
+	/** 派发出来的东西（`subagent` / `child`）：家谱、账本、并发、连带关都问它，不问 `kind`。 */
+	get isRun(): boolean {
+		return isRunKind(this.meta.kind);
+	}
+
+	/**
+	 * 转正（`persist_conversation`）：从此有转录 —— 快照 / 运行列表 / 行归属都读它。
+	 *
+	 * **这是「一致性子代理呢」的唯一翻转点**：派发的子代理一转正就是一条派生对话（`child`）。
+	 * 不然它就成了「子代理而且有转录」的第三态 —— 那正是 #1135 的根：左栏拿目录里有没有转录判行，
+	 * 于是这种对话在子代理行与历史行之间两头不是。`child` 仍然是运行（`isRun`），`get_result` /`wait_all` 不断。
+	 */
+	promoteToConversation(): void {
 		delete this.meta.ephemeral;
+		if (this.meta.kind === "subagent") this.meta.kind = "child";
 	}
 
 	setSessionFile(file: SessionFile | undefined): void {

@@ -9,3 +9,4 @@ export { acceptsTurns, canTransition, ConversationPhaseError, isTerminal, transi
 export { ConversationQueues, type PendingQueueToken, type QueueEntryOptions, type QueueKind } from "./queues.js";
 export { ConversationRegistry, ConversationRegistryError, type ConversationRegistryOptions } from "./registry.js";
 export type { ConversationKind, ConversationMeta, ConversationPhase } from "./types.js";
+export { dispatchedConversationOf, isDraftEphemeral, isRunKind } from "./kind.js";
