@@ -20,6 +20,7 @@ import { makePersistentTerminalTools, type PersistentTerminalToolsOptions, type 
 import { makeWorktreeTool } from "./worktree-tool.js";
 import { makeSandboxTool, type SandboxToolHost } from "./sandbox-tool.js";
 import { makeMcpManageTool, type McpManageToolHost } from "./mcp-agent-tool.js";
+import { makeEnginePluginTool } from "./engine-plugin-tool.js";
 import { makePhoneTool } from "./phone-tool.js";
 import { makeSubagentTool, type SubagentToolHost } from "./subagents.js";
 import type { PhoneCallFn } from "../packages/keel/src/contracts/phone.js";
@@ -56,6 +57,8 @@ export interface KeelHostToolsOptions {
 	mcpManage?: McpManageToolHost;
 	/** 手机操控的发起端（会话自己的挂起表）；缺省 = 不注册 `phone`。 */
 	phoneCall?: PhoneCallFn;
+	/** 引擎自带插件行（DSH profile 组合树 + 我们自己的覆盖层）；缺省 = 不注册 `engine_plugin`。 */
+	enginePlugin?: { dataDir: () => string; executablePath?: () => string | undefined };
 	/**
 	 * 宿主子代理：外部引擎通过 MCP 桥看到的**就是**标准引擎那个 `conversation`（同一份 schema、
 	 * 同一套校验与回执），只是挂上 `hostBridge` 让说明写明「宿主侧模板 / keel 侧模型」，
@@ -144,6 +147,8 @@ export function buildKeelHostTools(options: KeelHostToolsOptions): ToolDefinitio
 		...(options.sandbox ? [makeSandboxTool(options.sandbox, options.getLang)] : []),
 		// MCP 配置按引擎各接一份（pi / DSH）；Claude/Codex 不传，工具就不出现。
 		...(options.mcpManage ? [makeMcpManageTool(options.mcpManage, options.getLang)] : []),
+		// 引擎自带插件行（DSH profile）：组合树与覆盖层全在宿主，外部引擎经 MCP 桥调同一支。
+		...(options.enginePlugin ? [makeEnginePluginTool(options.enginePlugin, options.getLang)] : []),
 		...(options.phoneCall ? [makePhoneTool({ phoneCall: options.phoneCall }, options.conversationId)] : []),
 		/**
 		 * 定时任务：调度器只有一个（宿主 `SchedulerStore`），所以 `list` / `cancel` 与标准引擎看到的是

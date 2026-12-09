@@ -60,6 +60,14 @@ export interface ManualCompactionSink {
 	enqueue(request: { instructions: string; focus: string; keepRecentTokens?: number; summary?: string }): void;
 }
 
+/**
+ * 每轮请求前的尾部提醒（宿主现算）：返回 `undefined` / 空串 = 这一轮不追加。
+ *
+ * `messages` 是这一轮的请求投影（不落盘）：需要「这条对话已经改过哪些文件」的端口用
+ * `extractTouches()` 自己算，内核不替它解析。
+ */
+export type HostRequestReminder = (input: { messages: readonly unknown[] }) => string | undefined;
+
 export interface HostToolPorts {
 	/** 定时任务（宿主叶子 `server/schedule-agent-tool.ts`）。 */
 	schedule?(ctx: HostToolMountContext): unknown;
@@ -73,6 +81,12 @@ export interface HostToolPorts {
 	browserDesign?(ctx: HostToolMountContext, pageCall: PageCallFn): unknown;
 	/** 并行认领表（宿主叶子 `server/claim-files-tool.ts`；认领表实例是全局单源）。 */
 	claimFiles?(ctx: HostToolMountContext & { title: string }): unknown;
+	/**
+	 * 认领表的**读侧出口**（`server/claim-files-tool.ts` 的 `claimBriefingText`）：每轮开工前把
+	 * 「这个项目里别人认领了什么」交给内核，由内核追加成最后一条 system 消息。
+	 * 缺省 = 不注入（工具照旧能 claim / list，只是模型不会自己想到去问）。
+	 */
+	claimReminder?(ctx: HostToolMountContext & { title: string }): HostRequestReminder | undefined;
 	/**
 	 * 取回被上下文打包层（Sol-Pi observation pack）外置的工具输出原文
 	 * （宿主叶子 `server/obs-recall-tool.ts`）：objects 目录在 agentDir 下，内核不碰文件系统。
@@ -107,4 +121,9 @@ export interface HostToolPorts {
 	 * universal/dsh 会话自己的 `phoneCall`；工具定义归宿主，内核只把发起端递进来。
 	 */
 	phone?(ctx: HostToolMountContext, phoneCall: PhoneCallFn): unknown;
+	/**
+	 * 引擎自带插件体系的行开关（宿主叶子 `server/engine-plugin-tool.ts`）：
+	 * profile 组合树与我们的覆盖层都在宿主（`server/dsh-plugin-overlay.ts`），内核不碰文件系统。
+	 */
+	enginePlugin?(ctx: HostToolMountContext): unknown;
 }

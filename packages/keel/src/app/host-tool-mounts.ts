@@ -8,7 +8,7 @@
  */
 import type { Conversation } from "../kernel/conversation/index.js";
 import type { LspPort } from "../contracts/lsp.js";
-import type { HostToolAskApproval, HostToolPorts } from "../contracts/host-tools.js";
+import type { HostToolAskApproval, HostToolMountContext, HostToolPorts } from "../contracts/host-tools.js";
 import type { PageCallFn } from "../contracts/page.js";
 import type { PhoneCallFn } from "../contracts/phone.js";
 
@@ -29,6 +29,30 @@ export interface HostToolMounts {
 	askApproval?: HostToolAskApproval;
 }
 
+/**
+ * 宿主工具的挂载上下文（工具与「每轮提醒」共用同一份形状）：只装对话元数据，不碰 IO。
+ *
+ * 为什么要抽出来：`claim_files`（工具）与 `claimReminder`（每轮提醒）是同一张认领表的两端，
+ * 分在两处各拼一份 ctx 只会慢慢长歪（少个 `botId`、`sessionFile` 变成值而不是取数函数）。
+ */
+export function hostToolMountContext(input: {
+	conv: Conversation;
+	lang(): string;
+	askApproval?: HostToolAskApproval;
+}): HostToolMountContext {
+	const { conv } = input;
+	return {
+		clientId: conv.meta.clientId,
+		cwd: conv.meta.cwd,
+		conversationId: conv.id,
+		...(conv.meta.botId ? { botId: conv.meta.botId } : {}),
+		// 转录地址延迟读：开会话那一刻 `meta.sessionFile` 可能还没分配。
+		sessionFile: () => conv.meta.sessionFile,
+		lang: input.lang,
+		...(input.askApproval ? { askApproval: input.askApproval } : {}),
+	};
+}
+
 /** 返回该对话应该挂上的宿主工具定义（数组元素走 `unknown`：形状由 SDK 保证）。 */
 export function hostOwnedToolsOf(mounts: HostToolMounts): unknown[] {
 	const { conv } = mounts;
@@ -41,16 +65,7 @@ export function hostOwnedToolsOf(mounts: HostToolMounts): unknown[] {
 	const makeLspTool = mounts.lsp?.tool;
 	if (makeLspTool) tools.push(makeLspTool({ cwd: conv.meta.cwd, lang: mounts.lang }));
 
-	const ctx = {
-		clientId: conv.meta.clientId,
-		cwd: conv.meta.cwd,
-		conversationId: conv.id,
-		...(conv.meta.botId ? { botId: conv.meta.botId } : {}),
-		// 转录地址延迟读：开会话那一刻 `meta.sessionFile` 可能还没分配。
-		sessionFile: () => conv.meta.sessionFile,
-		lang: mounts.lang,
-		...(mounts.askApproval ? { askApproval: mounts.askApproval } : {}),
-	};
+	const ctx = hostToolMountContext({ conv, lang: mounts.lang, askApproval: mounts.askApproval });
 
 	/**
 	 * 对话级工具（子代理也要）：并行认领表与画布编辑。子代理正是「并行跑」的那批，
@@ -97,7 +112,12 @@ export function hostOwnedToolsOf(mounts: HostToolMounts): unknown[] {
 	 * 子代理 / Bot 执行不是稳定的「把工作区切到哪、把哪台手机交给谁」的地址，在那儿注册只会
 	 * 让模型做出一件投不回去的破坏性操作。
 	 */
-	for (const make of [mounts.hostTools?.worktree, mounts.hostTools?.sandbox, mounts.hostTools?.mcpManage]) {
+	for (const make of [
+		mounts.hostTools?.worktree,
+		mounts.hostTools?.sandbox,
+		mounts.hostTools?.mcpManage,
+		mounts.hostTools?.enginePlugin,
+	]) {
 		const tool = make?.(ctx);
 		if (tool) tools.push(tool);
 	}

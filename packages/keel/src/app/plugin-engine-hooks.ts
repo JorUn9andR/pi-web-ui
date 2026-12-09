@@ -356,20 +356,40 @@ export async function chatFromPlugin(
 	if (engine.isQuiesced()) throw new QuiesceRejectedError("插件无头调用被拒绝，请等服务器恢复后重试");
 	const runId = `pr-${randomUUID()}`;
 	const target = String(req?.conversationId ?? "").trim();
-	if (target) {
+	// 稳定身份只有会话文件：`conversationId` 是本进程运行时的自增句柄（`c-1`…），重启就没了。
+	// 插件要把「同一个聊天对象 = 同一段对话」存盘，就得拿 `sessionId` 回传，这里先续开它。
+	const targetSession = String(req?.sessionId ?? "").trim();
+	const keepTitle = (runtime: ClientRuntime, conv: Conversation) => {
+		const title = String(req.title ?? "").trim();
+		if (!title) return;
+		// 插件要一条固定名字的对话（例如 QQ 对话）：标题落在会话文件里，重启/续开都还在。
+		try {
+			void runtime.options.persistSessionTitle?.(conv.meta.sessionFile ?? conv.id, title);
+		} catch {
+			// 命名失败不影响本轮对话
+		}
+	};
+	const openConv = async (ownerId: string, runtime: ClientRuntime, conv: Conversation) => {
+		keepTitle(runtime, conv);
+		if (req.model) await runtime.handlers().setModel(req.model);
+		if (req.thinkingLevel)
+			runtime
+				.handlers()
+				.setThinking(req.thinkingLevel as Parameters<ReturnType<ClientRuntime["handlers"]>["setThinking"]>[0]);
+		void runtime.handlers().prompt(text);
+		return {
+			conversationId: conv.id,
+			clientId: ownerId,
+			sessionId: conv.meta.sessionFile ?? conv.id,
+			runId,
+		};
+	};
+	if (target || targetSession) {
 		for (const [ownerId, runtime] of engine.runtimes) {
-			const conv = runtime.registry.get(target);
-			if (conv) {
-				if (req.model) await runtime.handlers().setModel(req.model);
-				if (req.thinkingLevel) runtime.handlers().setThinking(req.thinkingLevel as any);
-				void runtime.handlers().prompt(text);
-				return {
-					conversationId: conv.id,
-					clientId: ownerId,
-					sessionId: conv.meta.sessionFile ?? conv.id,
-					runId,
-				};
-			}
+			const conv =
+				(target ? runtime.registry.get(target) : undefined) ??
+				(targetSession ? runtime.registry.bySessionFile(targetSession) : undefined);
+			if (conv) return openConv(ownerId, runtime, conv);
 		}
 	}
 	let runtime = engine.runtimes.get(clientId);
@@ -378,6 +398,15 @@ export async function chatFromPlugin(
 		runtime = engine.runtimes.get(clientId);
 	}
 	if (!runtime) throw new Error(`chatFromPlugin: failed to attach client ${clientId}`);
+	// 没开着但插件给了会话文件：先在该账号自己的运行时里续开。开关失败（文件没了 / 正在
+	// 别处跑）就落到本账号的新对话，绝不把 QQ 的消息倒进「碰巧是当前活动」的别人的会话。
+	if (targetSession && !runtime.registry.bySessionFile(targetSession)) {
+		try {
+			await runtime.handlers().switchSession(targetSession);
+		} catch {
+			// 续开失败不是致命错误：下面会新建一条并照常作答。
+		}
+	}
 	if (req.cwd) {
 		await runtime.handlers().setCwd(req.cwd);
 	}
@@ -387,7 +416,11 @@ export async function chatFromPlugin(
 	if (req.thinkingLevel) {
 		runtime.handlers().setThinking(req.thinkingLevel as any);
 	}
-	const conv = runtime.registry.activeConv() ?? runtime.createConversation();
+	const conv =
+		(targetSession ? runtime.registry.bySessionFile(targetSession) : undefined) ??
+		(target || targetSession ? undefined : runtime.registry.activeConv()) ??
+		runtime.createConversation();
+	keepTitle(runtime, conv);
 	void runtime.handlers().prompt(text);
 	return { conversationId: conv.id, clientId, sessionId: conv.meta.sessionFile ?? conv.id, runId };
 }

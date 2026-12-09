@@ -1,6 +1,7 @@
 import type { Conversation } from "../kernel/conversation/index.js";
 import { openTurnSession, type OpenedSession } from "../adapters/sdk/index.js";
 import type { PromptRenderHost } from "../contracts/prompt-render.js";
+import type { RequestReminder } from "../adapters/sdk/request-reminder.js";
 import { resolveWorkspaceSessionDir } from "../remote-workspace.js";
 import { transcriptPlacementOf } from "../domains/sessions/placement.js";
 import type { TranscriptClaims, TranscriptLease, TranscriptOwner } from "./transcript-claims.js";
@@ -17,6 +18,11 @@ export interface SessionRegistryOptions {
 	toolsFor?(conversation: Conversation): readonly string[] | undefined;
 	/** 开会话时注册哪些自定义工具；由 app 层按对话装配。 */
 	customToolsFor?(conversation: Conversation): readonly unknown[] | undefined;
+	/**
+	 * 这条对话的每轮尾部提醒（宿主现算，例如并行认领简报）：缺省 = 不挂 `context` 钩子；
+	 * 返回 `undefined` 的对话这一轮不追加。**开会话时算一次，内容在每轮请求时现算**。
+	 */
+	requestReminderFor?(conversation: Conversation): RequestReminder | undefined;
 	/** Bot 私聊转录的存放目录（单源在宿主侧：`<agentDir>/bot-sessions/<botId>`）。 */
 	botSessionDir?(botId: string): string | undefined;
 	/** 会话打开时绑定 Bot 身份与转录锚点（停用/降级/孤儿拦截/重绑锚点）。 */
@@ -139,7 +145,11 @@ export class SessionRegistry {
 		}
 		other.byConversation.delete(sourceId);
 		this.byConversation.set(targetId, { opened, lease: nextLease });
+		// 先搬（目标侧把该接的资源接过去），再让**来源**收口：`onTransferred` 只把要搬的搬走，
+		// 搬不走的那部分（宿主 UI 上下文里的 statuses / widgets、残留订阅 / claim）必须由来源释放 ——
+		// 否则它们在来源里没有任何人会再碰（来源注册表已经没有这条对话，`close()` 也找不到条目）。
 		this.options.onTransferred?.(other, sourceId, targetId);
+		other.options.onClosed?.(sourceId);
 		return opened;
 	}
 
@@ -196,6 +206,8 @@ export class SessionRegistry {
 			conv,
 			this.options.botSessionDir ? { botSessionDir: this.options.botSessionDir } : {},
 		);
+		// 每轮提醒只在「这条对话真有」的时候才进选项：没给 = 适配器一个扩展都不挂。
+		const requestReminder = this.options.requestReminderFor?.(conv);
 		const opened = await openTurnSession({
 			// 远程工作区的 SDK 会话目录与 cwd 分离（`cwd` 是 URI，会话落本地镜像目录）。
 			cwd: sessionCwd,
@@ -204,6 +216,7 @@ export class SessionRegistry {
 			sessionFile: conv.meta.sessionFile,
 			tools: this.options.toolsFor?.(conv),
 			customTools: this.options.customToolsFor?.(conv),
+			...(requestReminder ? { requestReminder } : {}),
 			...(this.options.uiContextOf ? { uiContext: this.options.uiContextOf(conv) } : {}),
 			// 派发出来的（`subagent` / `child`）提示词完全由 loader 的模板槽位决定，组合模板不接进去
 			// （老实现 `pi-webui-persona` 钩子里的 `if (apply) return undefined` 同一语义）。

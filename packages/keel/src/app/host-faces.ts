@@ -224,8 +224,16 @@ export interface CoreScmCommitMessageSinks {
 }
 
 export interface UiBridgeHostContext {
+	/**
+	 * 当前活动对话（宿主只接这一个推送侧事实）。
+	 *
+	 * 这里曾经还有 `isConversationAlive`（供快照层轮询清理已关闭对话的 widget）：那是一个
+	 * **被几十个语义无关事件采样的谓词**，用来删“只能由写者重建”的条目，结果就是 issue #1130
+	 * （会话重建中途 / 过户一侧暂时不在注册表 → 条目被永久删除，扩展毫不知情）。
+	 * 条目寿命现在归事件：内核 `SessionRegistry.onClosed` / `onTransferred` → `UiBridgePort
+	 * .releaseConversation / .transferConversation`。
+	 */
 	activeConversationId: () => string | null;
-	isConversationAlive: (conversationId: string) => boolean;
 }
 
 /** 宿主面工厂全表：`CoreEngineOptions` 直接 `extends` 这一份，装配只认它。 */
@@ -520,7 +528,6 @@ export function createHostFaces(deps: HostFaceDeps): HostFaces {
 	// UI 桥（每客户端一份）：dialog / overlay 表归宿主那份 `WebUIContext`，页面 / 手机挂起表归内核。
 	const uiBridge = deps.uiBridge?.(clientId, (msg) => transport.send(msg), {
 		activeConversationId: () => runtime.registry.activeId() || null,
-		isConversationAlive: (conversationId) => runtime.registry.has(conversationId),
 	});
 	// 引擎专属面（claude 权限模式）：这个端口本来就不是本引擎的语义，
 	// 「这条连接跑的是哪个引擎」只有宿主答得上来，所以只把 clientId 递进去，判定在适配器里。

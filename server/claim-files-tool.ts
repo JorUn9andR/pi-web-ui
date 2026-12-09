@@ -1,12 +1,29 @@
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { relative, sep } from "node:path";
 import { Type } from "typebox";
 import { pick, type ServerLang } from "./i18n.js";
 import { CLAIM_FILES_TOOL_NAME } from "./tool-manager.js";
-import { CLAIM_TTL_MS, resolveClaimPath, type ClaimStore } from "./claim-store.js";
+import { CLAIM_TTL_MS, matchClaims, resolveClaimPath, type Claim, type ClaimStore } from "./claim-store.js";
+import type { TouchedFile } from "./conversation-touches.js";
 
 export { CLAIM_FILES_TOOL_NAME };
 
 export const CLAIM_FILES_ACTIONS = ["claim", "release", "list"] as const;
+
+/**
+ * 工具提示词（纯英文精简，三处职责分离）：description 说这是什么，snippet 说何时想起它，
+ * 这里说「怎么做 / 顺序 / 禁区」。
+ *
+ * 现实一点：**主对话的提示词是宿主渲染的**（`server/prompt-composer.ts`，`{{guidelines}}` 那段
+ * 已经下线），所以 guidelines 真正落地的地方是子代理（走 SDK 默认提示词）与工具提示词编辑器；
+ * 主对话的行为触发点靠两件事：snippet（进工具列表）+ 每轮尾部提醒
+ * （`claimBriefingText` → `HostToolPorts.claimReminder`）。两处都改了，才叫「改提示词」。
+ */
+export const CLAIM_FILES_PROMPT_GUIDELINES = [
+	"Claim before your first edit once you know the paths: this table is how a parallel run sees you coming",
+	"Conflicting paths come back as conflicts (first-wins): steer around them or ask the user, never overwrite",
+	"Claims are advisory and short-lived (run end / TTL): a stale table is not permission to edit someone else's file",
+];
 
 type ClaimFilesAction = (typeof CLAIM_FILES_ACTIONS)[number];
 
@@ -31,7 +48,8 @@ export function makeClaimFilesTool(host: ClaimFilesHost, lang?: () => ServerLang
 		name: CLAIM_FILES_TOOL_NAME,
 		label: "Claim files to avoid parallel conflicts",
 		description: "Advisory file reservation for parallel runs (auto-releases on run end).",
-		promptSnippet: "reserve files you are about to edit (parallel-run guard)",
+		promptSnippet: "claim paths before your first edit when the project may run in parallel",
+		promptGuidelines: [...CLAIM_FILES_PROMPT_GUIDELINES],
 		parameters: Type.Object({
 			action: Type.Optional(Type.Unsafe<ClaimFilesAction>({ type: "string", enum: [...CLAIM_FILES_ACTIONS] })),
 			paths: Type.Optional(Type.Array(Type.String())),
@@ -209,4 +227,108 @@ export function makeClaimFilesTool(host: ClaimFilesHost, lang?: () => ServerLang
 			);
 		},
 	});
+}
+
+export interface ParallelPeerView {
+	title: string;
+	isSubagent?: boolean;
+}
+
+export interface ClaimBriefingInput {
+	cwd: string;
+	self: { convId: string; title: string };
+	claims: readonly Claim[];
+	/** 同项目里当前正在运行的其他对话（不含自己）；缺省 = 无。 */
+	peers?: readonly ParallelPeerView[];
+	/** 本对话已经写过的文件（`extractTouches` 的结果）；惰性求值：没有别人的认领时一次都不算。 */
+	touches?: () => readonly TouchedFile[];
+}
+
+/** 简报最多列几条认领：覆盖常规多文件重构（30 条），仅防极端情况撑爆上下文。 */
+const BRIEFING_MAX_CLAIMS = 30;
+const BRIEFING_MAX_PEERS = 5;
+
+/** 简报里的路径一律项目相对：模型读的是相对路径，绝对路径只是白烧 token。 */
+function briefingPath(cwd: string, path: string): string {
+	try {
+		const rel = relative(cwd, path);
+		if (!rel || rel.startsWith("..") || rel.startsWith(sep)) return path;
+		return rel.split(sep).join("/");
+	} catch {
+		return path;
+	}
+}
+
+function capBriefTitle(title: string): string {
+	const clean = title.replace(/\s+/g, " ").trim() || "untitled";
+	return clean.length <= 40 ? clean : `${clean.slice(0, 39)}…`;
+}
+
+function formatPeerNames(peers: readonly ParallelPeerView[]): string {
+	const labels = peers
+		.map((p) => (p.isSubagent ? `subagent "${capBriefTitle(p.title)}"` : `"${capBriefTitle(p.title)}"`))
+		.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+	const shown = labels.slice(0, BRIEFING_MAX_PEERS);
+	return labels.length > shown.length
+		? `${shown.join(", ")} (+${labels.length - shown.length} more)`
+		: shown.join(", ");
+}
+
+const PARALLEL_ASK_CUE =
+	"assess conflict risk first; if you need the same file, coordinate with the owner or use ask_user_question (continue in parallel / wait / watch read-only).";
+
+/**
+ * 每轮开工前的「认领简报」（认领表与并行运行者的**统一读侧出口**）：
+ *
+ * - 只列**别人持有**的认领与**正在并行**的其他对话：自己的认领不构成「需要绕行」的信息；
+ * - 既无别人认领、也无并行运行者 = 返回 `undefined` = 这一轮完全不多一段话（零成本，不动前缀缓存）；
+ * - 自己已经认领过路径时，省略重复的 `claim_files` 引导句，节省上下文；
+ * - 文案必须**确定**（排序、不带剩余 TTL）：同一份状态每轮渲染出同一个字符串，缓存前缀才不会被抖碎。
+ */
+export function claimBriefingText(input: ClaimBriefingInput): string | undefined {
+	const others = input.claims
+		.filter((c) => c.ownerConvId !== input.self.convId)
+		.slice()
+		.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+	const peers = input.peers ?? [];
+	if (others.length === 0 && peers.length === 0) return undefined;
+
+	const selfHasClaims = input.claims.some((c) => c.ownerConvId === input.self.convId);
+
+	if (others.length === 0) {
+		const peerNames = formatPeerNames(peers);
+		if (selfHasClaims) {
+			return `[Parallel runs] ${peers.length} active: ${peerNames}. ${PARALLEL_ASK_CUE}`;
+		}
+		return `[Parallel runs] ${peers.length} active: ${peerNames}. Claim target paths (claim_files) before editing; ${PARALLEL_ASK_CUE}`;
+	}
+
+	const shown = others.slice(0, BRIEFING_MAX_CLAIMS);
+	const lines = shown.map(
+		(c) => `- ${briefingPath(input.cwd, c.path)} — "${capBriefTitle(c.ownerTitle)}"${c.note ? `: ${c.note}` : ""}`,
+	);
+	if (others.length > shown.length) lines.push(`- … ${others.length - shown.length} more`);
+	const out = [
+		`[Parallel claims] ${others.length} path(s) here are claimed by other conversations (advisory, first-wins):`,
+		...lines,
+	];
+	if (peers.length > 0) {
+		out.push(`Active parallel runs: ${formatPeerNames(peers)}.`);
+	}
+	out.push(
+		selfHasClaims
+			? `Steer around the claimed paths above; ${PARALLEL_ASK_CUE}`
+			: `Before editing this project, state your own paths (claim_files, action="claim"); steer around the list above, and ${PARALLEL_ASK_CUE}`,
+	);
+	// 已经写过的文件撞上别人的认领：这是唯一需要现在就打断的信号（其余只是「知道一下」）。
+	const clashes = matchClaims([...(input.touches?.() ?? [])], others, input.cwd);
+	if (clashes.length > 0) {
+		const paths = clashes.map(
+			(c) => `${briefingPath(input.cwd, c.claim.path)} ("${capBriefTitle(c.claim.ownerTitle)}")`,
+		);
+		out.push(
+			`⚠ You already wrote ${paths.join(", ")} — re-read before touching again, and use ask_user_question to confirm (continue in parallel / wait / watch read-only).`,
+		);
+	}
+	return out.join("\n");
 }

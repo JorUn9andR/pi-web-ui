@@ -185,6 +185,28 @@ describe("app · SessionRegistry 转录所有权", () => {
 		expect(claims.ownerOf("/tmp/shared.jsonl")).toEqual({ clientId: "B", conversationId: "c-a2" });
 	});
 
+	it("transferFrom 之后来源侧也收口：先搬（onTransferred）、再放（来源 onClosed）", async () => {
+		const opened = fakeOpened({ sessionFile: "/tmp/shared.jsonl" });
+		openTurnSession.mockResolvedValue(opened.value);
+		const order: string[] = [];
+		const a = new SessionRegistry({
+			agentDir: "/agent",
+			clientId: "A",
+			onClosed: (id) => order.push(`closed:${id}`),
+		});
+		const b = new SessionRegistry({
+			agentDir: "/agent",
+			clientId: "B",
+			onTransferred: (_source, from, to) => order.push(`moved:${from}->${to}`),
+		});
+		await a.ensure(makeConv({ id: "c-a", sessionFile: "/tmp/shared.jsonl" }));
+
+		b.transferFrom(a, "c-a", "c-a2");
+
+		// 顺序不能反：来源收口的前提是目标已经把要搬的搬走了（否则连资源带 UI 一起丢）。
+		expect(order).toEqual(["moved:c-a->c-a2", "closed:c-a"]);
+	});
+
 	it("空白对话落盘后补登记所有权", async () => {
 		const claims = new TranscriptClaims();
 		const opened = fakeOpened({ sessionFile: "/tmp/new.jsonl" });
@@ -246,5 +268,18 @@ describe("app · SessionRegistry 工具装载透传", () => {
 		const arg = openTurnSession.mock.calls[0][0] as Record<string, unknown>;
 		expect(arg.tools).toBeUndefined();
 		expect(arg.customTools).toBeUndefined();
+	});
+
+	it("每轮提醒（requestReminder）按对话注入，未给端口就不出现在选项里", async () => {
+		openTurnSession.mockResolvedValue(fakeOpened().value);
+		const reminder = () => "[Parallel claims]";
+		const registry = new SessionRegistry({
+			agentDir: "/agent",
+			requestReminderFor: (conv) => (conv.id === "c1" ? reminder : undefined),
+		});
+		await registry.ensure(makeConv({ id: "c1" }));
+		await registry.ensure(makeConv({ id: "c2" }));
+		expect(openTurnSession.mock.calls[0][0]).toEqual(expect.objectContaining({ requestReminder: reminder }));
+		expect(openTurnSession.mock.calls[1][0]).not.toHaveProperty("requestReminder");
 	});
 });

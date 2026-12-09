@@ -18,6 +18,7 @@ import type { TurnCapableSession } from "../../contracts/session.js";
 import type { TranscriptPlacement } from "../../contracts/transcript.js";
 import type { PromptRenderBinding } from "../../contracts/prompt-render.js";
 import { createPromptRenderExtension } from "./prompt-render.js";
+import { createRequestReminderExtension, type RequestReminder } from "./request-reminder.js";
 
 export interface OpenSessionOptions {
 	cwd: string;
@@ -37,6 +38,7 @@ export interface OpenSessionOptions {
 	 * 本次要注的工具名（由 `domains/tools` 的装载域给出）；缺省 = SDK 自己的默认集。
 	 */
 	tools?: readonly string[];
+
 	/**
 	 * 宿主自定义工具（审批、提问、子代理等能力的唯一入口）；缺省 = 不注册。
 	 * 类型故意收成 `unknown`：app 层不许依赖 SDK，形状在这里收回 `ToolDefinition`。
@@ -52,6 +54,11 @@ export interface OpenSessionOptions {
 	 * 按需加载生效时把整份系统提示词换成宿主渲染的那一份；**缺省 = 行为与今天逐字节一致**。
 	 */
 	promptRender?: PromptRenderBinding;
+	/**
+	 * 每轮请求前的尾部提醒（宿主现算的一段话）：给了才挂 `context` 钩子，把它作为最后一条 system 消息
+	 * 追加进本次请求；**缺省 = 行为与今天逐字节一致**。空返回 = 这一轮不追加。
+	 */
+	requestReminder?: RequestReminder;
 }
 
 export interface OpenedSession {
@@ -187,13 +194,18 @@ export async function openTurnSession(opts: OpenSessionOptions): Promise<OpenedS
 
 	let session: AgentSession;
 	try {
+		/**
+		 * 内联扩展（两个都是「宿主给端口才挂」）：提示词覆写（`before_agent_start`）与每轮尾部提醒
+		 * （`context`）。两个端口都没给 = 一个扩展都不加，提示词与请求维持 SDK 默认。
+		 */
+		const extensionFactories = [
+			...(opts.promptRender ? [createPromptRenderExtension(opts.promptRender)] : []),
+			...(opts.requestReminder ? [createRequestReminderExtension(() => opts.requestReminder)] : []),
+		];
 		const services = await createAgentSessionServices({
 			cwd,
 			agentDir,
-			// 提示词覆写只走扩展（`before_agent_start`）：没给端口就一个扩展都不加，提示词维持 SDK 默认。
-			...(opts.promptRender
-				? { resourceLoaderOptions: { extensionFactories: [createPromptRenderExtension(opts.promptRender)] } }
-				: {}),
+			...(extensionFactories.length > 0 ? { resourceLoaderOptions: { extensionFactories } } : {}),
 		});
 		const extensionToolNames = [...(services?.resourceLoader?.getExtensions?.()?.extensions ?? [])].flatMap((ext) =>
 			ext.tools instanceof Map ? [...ext.tools.keys()] : [],
