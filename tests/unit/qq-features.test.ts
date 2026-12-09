@@ -1992,7 +1992,7 @@ describe("QQ 真实事件形状（无插件侧 runId）", () => {
 			host: { chat },
 			getConfig: () => ({ allowAllSenders: true }),
 		});
-		const reply = vi.fn(async () => {});
+		const reply = vi.fn(async (_target: Record<string, unknown>, _text: string) => {});
 		bridge.replyMessage = reply;
 		/**
 		 * 引擎侧真实事件：没有插件侧 runId。注意 `sessionId` 与 receipt 的**不同形**——

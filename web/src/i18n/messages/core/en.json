@@ -709,6 +709,7 @@
 	"pluginCheckUpdates": "Check plugin updates",
 	"pluginUpdateAvailableBadge": "Updatable",
 	"pluginUpdateAvailableDetail": "Update available: {version}",
+	"pluginStaleCodeHint": "Plugin code updated to v{version} (still running the old build): restart the service to apply",
 	"updatesAllRefresh": "Re-check all",
 	"updateCheckFailed": "Check failed",
 	"piEngineName": "pi engine",

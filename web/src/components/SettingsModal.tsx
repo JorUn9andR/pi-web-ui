@@ -197,6 +197,12 @@ function LoadedSettingsModal({
 	const pluginUpdates = chat.pluginUpdates;
 	const hasBuiltinPluginUpdate = Object.values(pluginUpdates ?? {}).some((u) => u.updatable && (u.builtin ?? false));
 	const hasAnyPluginUpdate = Object.values(pluginUpdates ?? {}).some((u) => u.updatable);
+	/**
+	 * 插件文件换了但内核没重载（`staleVersion`）：也要点红点。两种情况对用户是同一件事——
+	 * 「这里的代码不是正在跑的那份」，都得重启服务才生效。
+	 */
+	const hasStalePluginCode = (chat.plugins ?? []).some((p) => Boolean(p.staleVersion));
+	const hasPluginAttention = hasBuiltinPluginUpdate || hasAnyPluginUpdate || hasStalePluginCode;
 	const inDesktopShell = isDesktopShell();
 
 	const [tabSearchQuery, setTabSearchQuery] = useState("");
@@ -233,7 +239,7 @@ function LoadedSettingsModal({
 		settings,
 		chat,
 		disabledToolsCount,
-		hasPluginUpdate: hasBuiltinPluginUpdate || hasAnyPluginUpdate,
+		hasPluginUpdate: hasPluginAttention,
 		tabSearchQuery,
 	});
 
@@ -587,7 +593,7 @@ function LoadedSettingsModal({
 											settings={settings}
 											chat={chat}
 											managed={managed}
-											hasPluginUpdate={hasBuiltinPluginUpdate || hasAnyPluginUpdate}
+											hasPluginUpdate={hasPluginAttention}
 											pageEntries={uiSlots["settings.pages"]}
 											onPatch={setPartial}
 											onRunTerminalCommand={runTerminalCommand}

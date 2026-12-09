@@ -42,6 +42,8 @@ interface Row {
 	inventory?: UiExtensionInventoryEntry;
 	updatable?: boolean;
 	jobRunning?: boolean;
+	/** 磁盘版本 ≠ 正在跑的版本：内核还没重载（重启服务后生效）。 */
+	staleVersion?: string;
 }
 
 export interface InstalledPluginsPanelProps {
@@ -129,6 +131,7 @@ export function InstalledPluginsPanel({
 				plugin: p,
 				updatable: upd?.updatable === true,
 				jobRunning,
+				...(p.staleVersion ? { staleVersion: p.staleVersion } : {}),
 			});
 		}
 
@@ -282,6 +285,9 @@ export function InstalledPluginsPanel({
 					</span>
 				</div>
 				{r.error ? <div className="ip-note ip-note-error">{r.error}</div> : null}
+				{r.staleVersion ? (
+					<div className="ip-note ip-note-warn">{t("pluginStaleCodeHint", { version: r.staleVersion })}</div>
+				) : null}
 				{p?.permissions?.length ? (
 					<div className="ip-chips">
 						{p.permissions.map((perm) => (
@@ -591,6 +597,13 @@ export function InstalledPluginsPanel({
 									</span>
 									<span className="ip-scope">{r.scope}</span>
 									<span className={`ip-dot ip-dot-${r.health}`} title={r.health} aria-hidden />
+									{r.staleVersion ? (
+										<span
+											className="ip-dot ip-dot-warn"
+											title={t("pluginStaleCodeHint", { version: r.staleVersion })}
+											aria-label={t("pluginStaleCodeHint", { version: r.staleVersion })}
+										/>
+									) : null}
 									<button
 										type="button"
 										className={`ip-switch${r.enabled ? " on" : ""}`}

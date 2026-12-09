@@ -1488,6 +1488,11 @@ function saveSettingsValues(
 
 export class PluginManager {
 	private loaded = new Map<string, LoadedPlugin>();
+	/**
+	 * 已经 warn 过的「代码已更新但内核没重载」：键 `id@loaded->disk`。
+	 * 不靠用户记得重启：磁盘上的版本变了就一定要在界面上说清楚，日志只负责给一条追查线索。
+	 */
+	private staleCodeWarned = new Set<string>();
 	private attempted = new Set<string>();
 	private senders = new Set<Sender>();
 	/**
@@ -2810,8 +2815,20 @@ export class PluginManager {
 		}
 		this.cascadeRequiresRefusals(found, lang);
 		return found.map((f) => {
-			const base = this.loaded.get(f.id)?.info ?? f;
-			const withPhase = { ...base, active: this.loaded.has(f.id) };
+			const loaded = this.loaded.get(f.id);
+			const base = loaded?.info ?? f;
+			const withPhase: UiPluginInfo = { ...base, active: Boolean(loaded) };
+			// 磁盘上的 manifest 版本 ≠ 正在跑这份代码的版本 = 内核还没重载它（用户换了插件文件 / 热修）。
+			// 版本号就是「代码变了没有」的合约：`plugin-version-bump-guard` 强制改代码必递增版本，
+			// 所以比版本就够，不必逐文件算 hash（这是每次列插件都会走的热路径）。
+			if (loaded && f.version && base.version && f.version !== base.version) {
+				withPhase.staleVersion = f.version;
+				const warnKey = `${f.id}@${base.version}->${f.version}`;
+				if (!this.staleCodeWarned.has(warnKey)) {
+					this.staleCodeWarned.add(warnKey);
+					console.warn(`[plugin:${f.id}] 代码已更新到 v${f.version}（当前运行 v${base.version}）：重启服务后生效`);
+				}
+			}
 			const agentTools = this.agentToolsSnapshot(f.id);
 			if (agentTools.length) return { ...withPhase, agentTools };
 			const { agentTools: _drop, ...rest } = withPhase as UiPluginInfo & { agentTools?: unknown };

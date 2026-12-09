@@ -2446,6 +2446,11 @@ export interface UiPluginInfo {
 	error?: string;
 	active?: boolean;
 	alwaysOn?: boolean;
+	/**
+	 * 磁盘上的 manifest 版本 ≠ 正在跑的这份代码的版本：内核还没重载它（改了插件文件/热修之后）。
+	 * 界面据此提示「重启服务后生效」——否则用户会以为改动没起作用（issue：QQ 插件换成新代码后仍在跑旧逻辑）。
+	 */
+	staleVersion?: string;
 	permissions?: string[];
 	netAllowlist?: string[];
 	engines?: Record<string, string>;
