@@ -792,3 +792,30 @@
 		margin-left: 0;
 	}
 }
+
+/* ── bare chrome：宿主只留遮罩与叠层，面板本体由插件自绘 ──
+   `chrome: "bare"` 的插件弹窗（如 QQ 工作台）在这里被剥掉默认外壳：
+   无标题栏、无默认关闭键、无内边距与底色，连 `.modal` 自带的边框/阴影/宽度上限一起去掉，
+   免得插件的玻璃壳再裹一层宿主的方盒子。Esc、点遮罩关闭、叠层号、滚动锁仍然由宿主出。 */
+.modal.plugin-modal-bare {
+	width: auto;
+	max-width: none;
+	max-height: none;
+	padding: 0;
+	gap: 0;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	box-shadow: none;
+	overflow: visible;
+}
+.modal.plugin-modal-bare > .plugin-view {
+	min-height: 0;
+}
+/* 遮罩只换皮不搬家：点击关闭、Esc 与层号都挂在宿主的 backdrop 上，
+   插件因此不需要自己再写一层 position:fixed + z-index。 */
+.modal-backdrop.plugin-modal-bare-backdrop {
+	background: color-mix(in oklab, var(--bg) 30%, transparent);
+	backdrop-filter: blur(6px) saturate(1.06);
+	-webkit-backdrop-filter: blur(6px) saturate(1.06);
+}

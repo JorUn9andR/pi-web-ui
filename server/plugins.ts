@@ -209,6 +209,10 @@ export interface PluginChatRequest {
 	accountId?: string;
 	cwd?: string;
 	conversationId?: string;
+	/** 稳定身份 = 会话文件；插件存盘后回传，重启也能接回同一段对话（见 `chatFromPlugin`）。 */
+	sessionId?: string;
+	/** 会话标题：插件要「固定的一条对话」（如 QQ 对话）时用它把标题钉住，宿主负责落盘。 */
+	title?: string;
 	model?: string;
 	thinkingLevel?: string;
 }
@@ -974,6 +978,7 @@ export function parseUiItem(raw: unknown, slot: string, diagnostics?: string[]):
 	if (wasTruncated(actionStr, 64)) diag(`ui item "${id}": action truncated to 64 chars`);
 	if (wasTruncated(view, 64)) diag(`ui item "${id}": view truncated to 64 chars`);
 	if (wasTruncated(o.badge, 24)) diag(`ui item "${id}": badge truncated to 24 chars`);
+	if (wasTruncated(o.opens, 64)) diag(`ui item "${id}": opens truncated to 64 chars`);
 	if (typeof o.value === "string" && o.value.length > 500) diag(`ui item "${id}": value truncated to 500 chars`);
 	if (typeof o.progress === "number" && Number.isFinite(o.progress) && (o.progress < 0 || o.progress > 100))
 		diag(`ui item "${id}": progress out of range, clamped to 0-100`);
@@ -1004,6 +1009,8 @@ export function parseUiItem(raw: unknown, slot: string, diagnostics?: string[]):
 			? { progress: Math.max(0, Math.min(100, o.progress)) }
 			: {}),
 		...(options ? { options } : {}),
+		...(o.chrome === "bare" ? { chrome: "bare" } : {}),
+		...(trimStr(o.opens, 64) ? { opens: trimStr(o.opens, 64) } : {}),
 	};
 }
 
@@ -3730,6 +3737,10 @@ export class PluginManager {
 			if (cwd) passthrough.cwd = cwd.slice(0, 1024);
 			const conversationId = String(r.conversationId ?? "").trim();
 			if (conversationId) passthrough.conversationId = conversationId.slice(0, 128);
+			const title = String(r.title ?? "").trim();
+			if (title) passthrough.title = title.slice(0, 60);
+			const sessionId = String(r.sessionId ?? "").trim();
+			if (sessionId) passthrough.sessionId = sessionId.slice(0, 4096);
 			const model = String(r.model ?? "").trim();
 			if (model) passthrough.model = model.slice(0, 256);
 			const thinkingLevel = String(r.thinkingLevel ?? "").trim();

@@ -17,7 +17,9 @@ export function resolvePluginBarButton(params: {
 
 	if (entry.kind === "view") {
 		const target = entry.view ?? "";
-		const isActive = view === target;
+		// 声明了 `opens` 的入口不是标签页：点击交给 onUiAction 去开弹窗，不切视图。
+		const isModalLauncher = Boolean((entry.opens ?? "").trim());
+		const isActive = !isModalLauncher && view === target;
 		const pluginList = plugins ?? chat.plugins ?? [];
 		const meta = pluginList.find((p) => `plugin:${p.id}` === entry.source);
 		const isBroken = Boolean(meta?.error);
@@ -33,10 +35,10 @@ export function resolvePluginBarButton(params: {
 			labelText: entry.label,
 			badgeNode: null,
 			isActive,
-			isTab: true,
-			extraClasses: `plugin-tab${isBroken ? " broken" : ""}`,
+			isTab: !isModalLauncher,
+			extraClasses: `${isModalLauncher ? "chip" : "plugin-tab"}${isBroken ? " broken" : ""}`,
 			tipOverride: meta?.error ? `${entry.label}: ${meta.error}` : undefined,
-			onClick: () => onViewChange?.(target as ViewName),
+			onClick: () => (isModalLauncher ? onUiAction?.(entry) : onViewChange?.(target as ViewName)),
 		};
 	}
 

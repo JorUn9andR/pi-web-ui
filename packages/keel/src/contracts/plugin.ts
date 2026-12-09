@@ -16,7 +16,21 @@ export interface PluginChatRequest {
 	text: string;
 	accountId?: string;
 	cwd?: string;
+	/**
+	 * 本次进程内的对话句柄（`c-1` 这种自增 id）：重启就变，**不能**当稳定身份存盘。
+	 * 传了就先找开着的这条对话复用；找不到会退化到本插件账号下的活动对话 / 新建。
+	 */
 	conversationId?: string;
+	/**
+	 * 稳定身份 = 会话文件（`meta.sessionFile`）。插件想让「同一个聊天对象始终是同一段对话」
+	 * （跨进程重启也一样）就把上次拿到的 `sessionId` 回传：没开着时宿主会先续开它。
+	 */
+	sessionId?: string;
+	/**
+	 * 会话标题：插件要「固定的一条对话」（例如所有 QQ 消息都进同一段「QQ 对话」）时用它把标题钉住，
+	 * 宿主负责写进会话文件，重启续开也还在。
+	 */
+	title?: string;
 	model?: string;
 	thinkingLevel?: string;
 }

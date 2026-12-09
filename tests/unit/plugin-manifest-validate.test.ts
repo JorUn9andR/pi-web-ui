@@ -241,3 +241,37 @@ describe("P1-6 manifest 校验失败即拒", () => {
 		expect(statusItem?.hint).toBe("点击打开 Discord 工作台");
 	});
 });
+
+describe("弹窗入口：chrome / opens 只认白名单值", () => {
+	it("bare chrome 与 opens 透传，非法 chrome 丢弃", () => {
+		const diags: string[] = [];
+		const ok = parseUiItem(
+			{
+				id: "pane",
+				label: "Pane",
+				kind: "view",
+				view: "plugin:x",
+				slot: "modal.dialog",
+				chrome: "bare",
+				opens: "x-pane",
+			},
+			"modal.dialog",
+			diags,
+		);
+		expect(ok?.chrome).toBe("bare");
+		expect(ok?.opens).toBe("x-pane");
+		// 只认 "bare"：别的值当没写，而不是把未知字符串带进渲染层。
+		const bogus = parseUiItem({ id: "pane2", label: "Pane", chrome: "fancy" }, "modal.dialog", []);
+		expect(bogus?.chrome).toBeUndefined();
+	});
+
+	it("QQ 工作台声明了可被顶栏直接打开的 bare 弹窗", async () => {
+		const manifest = JSON.parse(readFileSync(join(PLUGINS_DIR, "qq", "manifest.json"), "utf8")) as {
+			ui?: Record<string, Array<{ id: string; opens?: string; chrome?: string; slot?: string }>>;
+		};
+		const modal = (manifest.ui?.["modal.dialog"] ?? []).find((x) => x.id === "qq-workspace");
+		expect(modal?.chrome).toBe("bare");
+		const topbar = (manifest.ui?.["topbar"] ?? []).find((x) => x.id === "__view");
+		expect(topbar?.opens).toBe("qq-workspace");
+	});
+});

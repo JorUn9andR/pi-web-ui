@@ -220,6 +220,22 @@ export function usePluginHostBridge({
 				}
 				return;
 			}
+			// 声明了 opens 的入口直接开弹窗，不切工作区视图：关掉之后回到原来的界面。
+			const opensTarget = (item.opens ?? "").trim();
+			if (opensTarget) {
+				const modalEntries = uiSlotsRef.current["modal.dialog"];
+				const target =
+					modalEntries.find((e) => !e.hidden && e.id === opensTarget) ??
+					(() => {
+						const hits = modalEntries.filter((e) => !e.hidden && e.id.endsWith(`:${opensTarget}`));
+						return hits.length === 1 ? hits[0] : undefined;
+					})();
+				if (target) {
+					setOpenModalId(target.id);
+					return;
+				}
+				// 目标不存在（插件被禁用/未注册）就退回原本的视图跳转，不吞掉这次点击。
+			}
 			const action = (item.action ?? "").trim();
 			if (item.kind === "view" || ((!action || action === "view") && item.source !== "host")) {
 				setView((item.view ?? `plugin:${item.source.startsWith("plugin:") ? item.source.slice(7) : ""}`) as ViewName);
@@ -339,9 +355,17 @@ export function usePluginHostBridge({
 				openModal: (id) => {
 					const target = String(id ?? "").trim();
 					if (!target) return false;
-					const entry = uiSlotsRef.current["modal.dialog"].find((e) => e.id === target);
-					if (!entry || entry.hidden) return false;
-					setOpenModalId(target);
+					const entries = uiSlotsRef.current["modal.dialog"];
+					// 条目 id 在槽里是 `<pluginId>:<itemId>` 命名空间化的；插件宁可直接写自己的 itemId，
+					// 所以精确匹配失败时按后缀唯一匹配（有歧义就不猜，返回 false）。
+					const entry =
+						entries.find((e) => e.id === target && !e.hidden) ??
+						(() => {
+							const hits = entries.filter((e) => !e.hidden && e.id.endsWith(`:${target}`));
+							return hits.length === 1 ? hits[0] : undefined;
+						})();
+					if (!entry) return false;
+					setOpenModalId(entry.id);
 					return true;
 				},
 				closeModal: () => setOpenModalId(null),

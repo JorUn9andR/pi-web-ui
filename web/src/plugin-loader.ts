@@ -9,6 +9,11 @@ export interface PluginViewContext {
 	pluginId: string;
 	/** 宿主要求渲染的插件页 id（`ui.settings[].id`）；通用「插件页」标签下为 undefined */
 	page?: string;
+	/**
+	 * 挂载面：`view` = 工作区面板（默认），`modal` = 宿主弹窗内。
+	 * 弹窗面由宿主提供遮罩、叠层、Esc 与滚动锁，插件只画面板本体。
+	 */
+	surface?: "view" | "modal";
 	send: (payload: unknown) => void;
 	onData: (cb: (payload: unknown) => void) => () => void;
 }
@@ -345,12 +350,14 @@ export async function syncPluginViews(plugins: UiPluginInfo[], epoch: number): P
 export function makePluginContext(
 	pluginId: string,
 	send: (msg: { type: "plugin_message"; pluginId: string; payload: unknown }) => void,
-	options?: { page?: string },
+	options?: { page?: string; surface?: "view" | "modal" },
 ): PluginViewContext {
 	const page = options?.page;
+	const surface = options?.surface;
 	return {
 		pluginId,
 		...(page ? { page } : {}),
+		...(surface ? { surface } : {}),
 		send: (payload) => send({ type: "plugin_message", pluginId, payload }),
 		onData: (cb) =>
 			subscribeAll((pid, payload) => {

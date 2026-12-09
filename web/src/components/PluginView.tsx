@@ -6,9 +6,11 @@ import { appSend } from "../app-globals";
 
 interface PluginViewProps {
 	entry: LoadedPluginView;
+	/** 挂载面：工作区面板 or 宿主弹窗（弹窗面由宿主出遮罩/叠层，插件只画面板） */
+	surface?: "view" | "modal";
 }
 
-export function PluginView({ entry }: PluginViewProps) {
+export function PluginView({ entry, surface }: PluginViewProps) {
 	const ref = useRef<HTMLDivElement>(null);
 	const { t, locale } = useI18n();
 	useEffect(() => {
@@ -20,7 +22,7 @@ export function PluginView({ entry }: PluginViewProps) {
 		try {
 			cleanup = entry.module.mount(
 				container,
-				makePluginContext(entry.info.id, (msg) => appSend(msg)),
+				makePluginContext(entry.info.id, (msg) => appSend(msg), surface ? { surface } : undefined),
 			);
 		} catch (err) {
 			console.error(`[plugin:${entry.info.id}] mount failed:`, err);
@@ -36,6 +38,6 @@ export function PluginView({ entry }: PluginViewProps) {
 			}
 			containerCleanup();
 		};
-	}, [entry]);
+	}, [entry, surface]);
 	return <div className="plugin-view" ref={ref} />;
 }
