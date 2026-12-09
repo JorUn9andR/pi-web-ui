@@ -1,0 +1,20 @@
+{
+	"name": "@keel/engine",
+	"version": "0.1.0",
+	"description": "Keel standalone Agent Engine — DSH-style micro-kernel + Pi-style runtime primitives over @earendil-works/pi-ai",
+	"type": "module",
+	"license": "MIT",
+	"exports": {
+		".": {
+			"types": "./src/index.ts",
+			"default": "./src/index.ts"
+		}
+	},
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"dependencies": {
+		"@earendil-works/pi-ai": "^1.8.0",
+		"@earendil-works/pi-codemode": "^1.8.0"
+	}
+}

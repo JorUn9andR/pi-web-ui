@@ -57,6 +57,25 @@ export const DEFAULT_DURABLE_CAPABILITIES: Readonly<AgentEngineCapabilities> = O
 	ephemeralChat: true,
 });
 
+export const DEFAULT_KEEL_CAPABILITIES: Readonly<AgentEngineCapabilities> = Object.freeze({
+	remoteSsh: false,
+	sandboxes: false,
+	workspaceRoots: true,
+	conversationRef: true,
+	pageRef: true,
+	presentFiles: true,
+	planMode: true,
+	delegateMode: true,
+	subagents: true,
+	toolPromptOverride: true,
+	lazyTools: true,
+	softCap: true,
+	treeFork: true,
+	messageEdit: true,
+	steer: true,
+	ephemeralChat: true,
+});
+
 export function resolveEngineCapabilities(
 	caps?: Partial<AgentEngineCapabilities> | null,
 	base: AgentEngineCapabilities = DEFAULT_UNIVERSAL_CAPABILITIES,

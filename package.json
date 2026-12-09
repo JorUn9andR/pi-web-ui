@@ -30,6 +30,7 @@
 		"dist/server/",
 		"dist/shared/",
 		"dist/packages/",
+		"dist/keel-engine/",
 		"web/dist/",
 		"web/public/",
 		"themes/",

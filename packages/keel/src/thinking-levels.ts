@@ -15,3 +15,22 @@ export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
 export function isThinkingLevel(value: unknown): value is ThinkingLevel {
 	return typeof value === "string" && (THINKING_LEVELS as readonly string[]).includes(value);
 }
+
+/**
+ * 把想要的档位收窄到模型支持集：先往后找最近的更强档位，再往前找更弱档位。
+ *
+ * 收窄规则属于「档位词表」本身：曾经散在各调用点各写一遍顺序，加档位时漏改一处就会静默降成 `off`。
+ * 纯函数，不依赖任何驱动。
+ */
+export function clampThinkingLevelToSupported(supported: readonly string[], current: string): string {
+	if (supported.includes(current)) return current;
+	const curIdx = THINKING_LEVELS.indexOf(current as ThinkingLevel);
+	if (curIdx === -1) return supported[0] ?? "off";
+	for (let i = curIdx; i < THINKING_LEVELS.length; i++) {
+		if (supported.includes(THINKING_LEVELS[i])) return THINKING_LEVELS[i];
+	}
+	for (let i = curIdx - 1; i >= 0; i--) {
+		if (supported.includes(THINKING_LEVELS[i])) return THINKING_LEVELS[i];
+	}
+	return supported[0] ?? "off";
+}

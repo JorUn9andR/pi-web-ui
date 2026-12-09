@@ -342,4 +342,24 @@ describe("DSH ACP engine wiring & driver", () => {
 		]);
 		await driver.dispose();
 	});
+	it("hands our plugin-row overlay to `dsh acp` as the last --patch layer", async () => {
+		const root = tempDir();
+		const bin = stubExecutable(join(root, "bin", "dsh"));
+		const driver = new DshAcpDriver(root, { executablePath: bin.base, dataDir: root });
+
+		// No overlay file yet: no extra layer, so the engine boots exactly as configured.
+		const bare = await (driver as any).resolveLaunchAsync(root);
+		expect(bare.args).toEqual(["acp"]);
+
+		const { writeDshOverlay } = await import("../../server/dsh-plugin-overlay.js");
+		await writeDshOverlay(root, [{ id: "hmr", disabled: false }]);
+		const launch = await (driver as any).resolveLaunchAsync(root);
+		expect(launch.args[0]).toBe("acp");
+		expect(launch.args[1]).toBe("--patch");
+		const overlayPath = launch.args[2];
+		expect(JSON.parse(readFileSync(overlayPath, "utf8"))).toEqual([{ id: "hmr", disabled: false }]);
+
+		await driver.dispose();
+		expect(existsSync(overlayPath)).toBe(false);
+	});
 });

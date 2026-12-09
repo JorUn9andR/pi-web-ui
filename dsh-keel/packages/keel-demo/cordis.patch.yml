@@ -1,0 +1,5 @@
+# dsh web 的补丁层：把这个 bundle 插进 profile 的插件树。
+# id 是自己起的行 id，name 是会被 Node/pnpm 解析的包名（不是相对路径）。
+- insert:
+    - id: keel-demo
+      name: dsh-keel-demo

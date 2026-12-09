@@ -440,6 +440,12 @@ export interface EngineService {
 	 * 缺省 = 不支持这条判据，调用方退回「有该客户端的第一个引擎」。
 	 */
 	holdsConversation?(clientId: string, convId: string): boolean;
+	/** 列出同项目当前正在运行的并行对话（含同窗口多对话与子代理），供并行提醒与文件认领简报使用。 */
+	listParallelProjectPeers?(
+		cwd: string,
+		excludeConvId?: string,
+		excludeClientId?: string,
+	): Array<{ title: string; isSubagent?: boolean; sameClient?: boolean }>;
 	disposeAll(): Promise<void>;
 	recordInterruptedRuns(): void;
 	noteSocketOpen(): void;

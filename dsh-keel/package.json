@@ -1,0 +1,13 @@
+{
+	"name": "dsh-keel",
+	"private": true,
+	"type": "module",
+	"description": "把 pi-web-ui(keel) 的差异化能力以 dsh web 插件（bundle）形式移植过来的工作区",
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"build:watch": "node scripts/build.mjs --watch",
+		"add:demo": "dsh plugin --profile keeldev add ./packages/keel-demo",
+		"verify": "node scripts/verify.mjs",
+		"boot:demo": "dsh --profile keeldev --no-open --port 3199"
+	}
+}

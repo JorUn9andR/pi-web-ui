@@ -213,6 +213,8 @@ export async function probeEngine(
 		};
 	} else if (id === "durable") {
 		result = await probeDurable(force);
+	} else if (id === "keel") {
+		result = { id: "keel", installed: true, version: "0.1.0" };
 	} else {
 		result = { id: id as any, installed: false };
 	}
@@ -250,7 +252,7 @@ export async function probeAllEngines(force = false): Promise<EngineStatus[]> {
 	if (!force && allFresh && entries.length > 0) {
 		return entries.map(toPublicStatus);
 	}
-	await Promise.all([...Object.keys(ENGINE_PACKAGES), "agy"].map((id) => probeEngine(id, force)));
+	await Promise.all([...Object.keys(ENGINE_PACKAGES), "agy", "keel"].map((id) => probeEngine(id, force)));
 	return Array.from(engineRegistry.values()).map(toPublicStatus);
 }
 

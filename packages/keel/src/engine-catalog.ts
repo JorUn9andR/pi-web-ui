@@ -76,6 +76,17 @@ export const ENGINE_CATALOG = {
 		cliModelArgs: null,
 		cliRequiresArgs: false,
 	},
+	keel: {
+		id: "keel",
+		name: "Keel",
+		packageName: null,
+		cliPackageName: null,
+		acpPackageName: null,
+		installCommand: "",
+		cliCommand: null,
+		cliModelArgs: null,
+		cliRequiresArgs: false,
+	},
 } as const;
 
 export type NativeCliEngineId = keyof typeof ENGINE_CATALOG;
