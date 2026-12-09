@@ -923,6 +923,38 @@ describe("AcpAgentDriver", () => {
 		expect(meta.usage.contextWindow).toBe(200_000);
 	});
 
+	it("在 onTurnComplete 里立刻开下一回合时，等上一连接关闭后再开新连接", async () => {
+		const children: Array<ReturnType<typeof makeFakeChild>> = [];
+		spawnMock.mockImplementation(() => {
+			const child = makeFakeChild((msg) => {
+				if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: {} };
+				if (msg.method === "session/new") return { sessionId: `acp-next-${children.length}` };
+				if (msg.method === "session/prompt") return { stopReason: "end_turn" };
+				if (msg.method === "session/load") return { sessionId: msg.params?.sessionId };
+				return undefined;
+			});
+			children.push(child);
+			return child;
+		});
+
+		const driver = new TestAcpDriver(process.cwd());
+		const secondSink = makeSink();
+		let second: Promise<void> | undefined;
+		const firstSink = makeSink({
+			onTurnComplete: () => {
+				// 宿主就是这样把排队的问题顺延下去的：回调里就发下一回合。
+				second = driver.sendPrompt("second", undefined, secondSink as unknown as AgentEventSink);
+			},
+		});
+		await driver.sendPrompt("first", undefined, firstSink as unknown as AgentEventSink);
+		await vi.waitFor(() => expect(second).toBeDefined());
+		await second;
+		expect(firstSink.onError).not.toHaveBeenCalled();
+		expect(secondSink.onError).not.toHaveBeenCalled();
+		expect(secondSink.onTurnComplete).toHaveBeenCalledTimes(1);
+		expect(children).toHaveLength(2);
+	});
+
 	it("forks natively when sessionCapabilities.fork is advertised and returns empty string otherwise", async () => {
 		const supportedChild = makeFakeChild((msg) => {
 			if (msg.method === "initialize") {
