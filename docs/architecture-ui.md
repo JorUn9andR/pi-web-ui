@@ -96,7 +96,7 @@ React + Capacitor 手机客户端、Hub 账号隔离推送与设备切换见 [`m
 
 「运行中对话」（`conversations`）和「历史会话」（`sessions`）是两个通道，但常常指向同一批会话，左栏必须把它们认成同一条，否则同一条会话会渲染成两行。分工：**行归属由引擎裁定、身份由客户端归一**。
 
-- 行归属：`ConversationSummary.rowKind`（`packages/keel/src/conversation-rows.ts`★ 单源）—— `open` = 对话自占一行（运行中 / 等回答 / 子代理 / 固定 / 临时 / 原生 CLI / 未落盘），`history` = 已由历史行代表。三个引擎（pi `agent-service`、claude/codex `universal`、`dsh`）都在推送前算好；客户端只读 `rowKind !== "history"`，**不再自己按 `sessionFile` / `pinned` / 磁盘索引猜**。`hasHistoryRow` 未声明时默认 `open`（宁可多一行也不让对话凭空消失）。
+- 行归属：`ConversationSummary.rowKind`（`packages/keel/src/conversation-rows.ts`★ 单源）—— `open` = 对话自占一行（运行中 / 等回答 / 一次性子代理 / 固定 / 临时草稿 / 原生 CLI / 未落盘），`history` = 已由历史行代表。**`parentId` 不参与判定**：它是树边（缩进 / 家谱），不是身份；`persist: true` 派发出来的派生对话也是“有父对话”的，但它有转录、要回历史（#1135）。三个引擎（pi `agent-service`、claude/codex `universal`、`dsh`）都在推送前算好；客户端只读 `rowKind !== "history"`，**不再自己按 `sessionFile` / `pinned` / 磁盘索引猜**。`hasHistoryRow` 未声明时默认 `open`（宁可多一行也不让对话凭空消失）。
 - 身份：`web/src/session-identity.ts` 的强键（对话 id / sessionId 或规范文件名推导的 uuid / 会话文件路径）；裸 token 的 path 视为会话 id（universal 底座就是这种形态），所以引擎即使漏发 `sessionId` 也不会重复。弱键 `fn:`（裸文件名）只用于关联状态点、未读与停止按钮，不能参与去重（不同目录可能同名）。
 - 引擎侧的 `conversations` 摘要必须带 `sessionId`（= 会话 id）与 `modified`，否则客户端既认不出身份、也显示不出时间、排序也不对。
 
@@ -229,6 +229,7 @@ pi 的 `schedule` 创建任务时单独持久化创建来源（稳定 SDK 会话
 - 缓存按会话 id 存 localStorage（`keel.recap.cache.v1`），带生成时的 `revision`（`stats.totalMessages`）；与当前值不同即显示「待更新」，切回会话先出缓存再补生成。空会话（`revision <= 0`）不渲染这一行，也不发注定 404 的请求；服务端同样在 0 轮对话时直接 404。
 - 展开态与开关/模型同住一份设置（`expanded`），组件重挂载不会丢；关掉开关时顺手清空本机缓存。生成中点击整行不会重复触发刷新。
 - 布局单源：`RecapBar` 是 ChatInput 里的第一条流内行（`.recap-slot`），高度由 `use-composer-resize.ts` 与附件行/快捷短语行一起量进 `--quick-row-h`，再由它算 `--composer-strip`。**不要再加 goalbar 式独立 slot**：那会为 `.messages-wrap` / `.scroll-bottom` 再造一套 `:has()` 特例。
+- **进行中的上传也属于这条带子**：`attachmentProgress` 只作为附件行里的 pending 芯片出现（`ComposerAttachmentChips` 的 `pendingUploads`，虚线 + 细进度条），在原地从「准备中」变成成品芯片。禁把它另渲染成消息区的一行——那里没有输入区的 `--chat-inset` 水平内衬、也不计进 `--composer-strip`，粘贴图片时「image.png」会先贴聊天列左缘（侧栏收起时就是窗口最左），准备好后再瞬移到输入框上方。守卫：`tests/unit/composer-pending-upload-in-strip.test.ts`。
 - 手机端行高不变，热区用伪元素撑到 40px；展开卡是流内卡片（不做浮层，避免压住输入框上沿），每段最多 3 行。
 
 验证：`tests/unit/recap.test.ts`（请求校验、单行化截断、转录预算、JSON 容错与整段回落、过期判定、租约窗口）。

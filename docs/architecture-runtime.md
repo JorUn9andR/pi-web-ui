@@ -126,6 +126,24 @@
 
 ## 子代理完成证据、结算边沿与派发预算
 
+### 派发出来的东西只有两态：子代理（一次性运行）或派生对话（#1135）
+
+`conversation(action="spawn")` 的 `persist` **不是一个“要不要写文件”的开关，而是“这条东西是哪一类”**：
+
+| `persist`      | `kind`     | 转录放哪                                                | 左栏行                                           |
+| -------------- | ---------- | ------------------------------------------------------- | ------------------------------------------------ |
+| 缺省 / `false` | `subagent` | 内存（`SessionManager.inMemory`），一条 `.jsonl` 都不写 | 运行列表里挂在父对话下面，随父结束               |
+| `true`         | `child`    | 项目会话目录（就是历史）                                | 有转录后交给历史行（`rowKind: history`），可续聊 |
+
+两条判定各只有一个单源，**都不允许调用点自说一套**：
+
+- **身份** `packages/keel/src/kernel/conversation/kind.ts` 的 `dispatchedConversationOf()` —— `kind` 与 `ephemeral` 一起产出。老 bug 的根因就是它们各说一套：工厂建的是 `subagent`，却因为没传 `ephemeral` 而落了盘，历史列表只认目录里有没有 `.jsonl`，于是转录冒充成用户对话。
+- **放置** `packages/keel/src/domains/sessions/placement.ts` 的 `transcriptPlacementOf()` —— 全函数，只读对话自己的事实（`ephemeral` / `kind` / `botId` / `sessionFile`），调用方传什么不参与判定，所以没有“忘传”这一类 bug。它同时吃掉原先分居两处的两个 `if`（Bot 私聊目录在 `SessionRegistry`，临时对话的内存开关在 SDK 适配器），`OpenSessionOptions` 因此只剩一个 `placement` 旋钮。
+
+`persisted` 只有一个派生：`!conv.ephemeral`（`snapshotOf` / 账本 / `dismiss` 的 `includePersisted` 守卫都读它）。**别从 `sessionFile` 有没有值反推** —— 那是运行观测，会话一开就有值，会把账本和守卫一起骗过去（本 issue 的另一半）。账本的 `sessionFile` 也在同一处补写，`get_result` / `resume` / ��跑提示词里“旧记录可在历史里回看”那句话才成立。
+
+`parentId` 是**树边**（缩进 / 家谱 / 连带搬运 / 删父对话前挡住在跑的孩子），不是身份：行归属只对 `kind === "subagent"` 固定出行；派生对话照普通对话的规矩走（`hasHistoryRow` 有就交给历史行）。`isRunKind()`（`subagent | child`）是**派发面**的唯一谓词（快照 / 账本 / `get_result` / `steer` / `wait_all` / 家谱搬运 / 删父遮挡 / 只读记忆），别在调用点另写 `kind === "subagent"` 的组合。守卫：`tests/unit/subagent-persistence-placement.test.ts`、`tests/unit/conversation-rows.test.ts`、`tests/unit/core-app-subagent-runtime.test.ts`。
+
 子代理自述「做完了」不算证据。`conversation(action="complete")` 除 `summary` 外要求同时给 `evidence`：`{files:[], commands:[]}`（改过的文件、跑过的验证命令）、`{none:true}`（只读任务，声明没有文件改动）或 `{blocked:"原因"}`（做不完，如实报）。归一只在 `packages/keel/src/subagent-evidence.ts`：路径按 `/` 归一、命令压空白、去重并限量（50 文件 / 20 命令 / 单条 400 字符），空对象判非法。
 
 对账不接受自述：`collectTranscriptFacts()` 从子代理自己的转录里抽**真改过的文件**（写入类工具调用的 path/file_path/paths/files，名单复用 `subagent-security-gate.ts` 的 `SUBAGENT_WRITE_TOOL_NAMES`）与**真跑过的命令**（bash/powershell 调用的 command、`bashExecution` 的 command+exitCode、`toolResult.isError` 回落标失败）。只有可证伪的冲突才驳回：声称跑过的命令在转录里找不到 / 那条命令在转录里失败 / 声称 `none` 但转录有写入；改过但未声明的文件、声称改过却找不到写入调用的文件只记疑点并降级 `partial`（bash 里 `sed`/`mv` 也会改文件，不能一票否决）。驳回时 `complete` 抛错并把矛盾列给子代理，让它先修正再登记；通过后证据存到 `conv.subagentEvidence`，裁决 `pass / partial / unverified / blocked` 随 `wait_all`、`get_result`、`list` 一并呈现（完成通知只带结果尾部，不带裁决）；同一裁决经 `ConversationSummary.subagentVerdict` 进左栏，`unverified / partial / blocked` 显示证据角标（`pass` 不占位），别让「没验证」看起来像「已验证」。缺证据不阻塞收口，但状态必须显示 `unverified`，父代理据此决定是否复核——宁可显式未验证，不要假成功。
@@ -456,7 +474,12 @@ pointer-events:none、2.2s 淡出），避免用户以为页面自己在动。�
 
 扩展的 `setWidget/setStatus/notify/select/confirm/input` → `widgets/statuses/notice/dialog` 消息；对话框经 `dialog_response` 回传，Esc 视为取消。`Dialog.tsx`（扩展对话框）与 `QuestionDialog.tsx`（共用模型问卷）的正文/选项/详情/预览都走 `Markdown(rawHtml)` 富渲染（markdown + 原始 HTML 混排，模型自选、信任模型；默认 `rawHtml=false` 的聊天正文渲染不受影响），可选项 `preview` 展示「选项预览」框。
 
-**widget / status 按会话归属（issue #952）**：整个进程只有一个 `WebUIContext`，所有会话的扩展都往它上面 `setWidget`，早先只按 key 存 → 同名 key last-writer-wins，切会话时 `refresh()` 又是「内容没变就不发」，于是右侧面板会一直挂着上一个会话的清单（issue 报的「Todo list 不同步」就是这个）。现在：条目带 `convId`（`null` = 全局，只有内置 `markers` 这类渲染时自读 `activeId` 的组件用），每个会话的扩展经 `webUi.forConversation(conv.id)` 拿到打了归属的门面（必须是 own 属性覆盖：SDK 拿到 uiContext 会 `{...ui}` 复制一遍，Proxy 的拦截会被 spread 抹掉）；`snapshot()/refresh()` 只渲染当前会话 + 全局条目，**切换会话时强制重推一次 widgets + statuses**（切到没有 widget 的会话也要把面板清空），轮询里顺手清掉已关闭会话的条目（`isConversationAlive`）。根 context 上的 `setWidget` 归属「当前会话」，不再当全局。回归：`tests/unit/webui-context.test.ts`（「跨会话 widget / status 隔离」7 条）。
+**widget / status 按会话归属 + 寿命归写者（issue #952 / #1130）**：整个进程只有一个 `WebUIContext`，所有会话的扩展都往它上面 `setWidget`。两件事必须分开，混在一起就是两个 bug：
+
+- **投给哪一屏**（`convId`）：早先只按 key 存 → 同名 key last-writer-wins，切会话时 `refresh()` 又是「内容没变就不发」，于是右侧面板一直挂着上一个会话的清单（#952 的「Todo list 不同步」）。现在每个会话的扩展经 `webUi.forConversation(conv.id)` 拿到打了归属的门面（必须是 own 属性覆盖：SDK 拿到 uiContext 会 `{...ui}` 复制一遍，`wrapUIPromptContext` 之后 Proxy 的拦截就没了）；`snapshot()/refresh()` 只渲染「当前会话 + 全局」条目，**切换会话时强制重推一次 widgets + statuses**（切到没有条目的会话也要把面板清空）。根 context 上的 `setWidget` / `setStatus` 是**全局**条目（TUI 语义：状态栏是进程级的）——串台的成因是「扩展拿到根 context」，那条路已在 `uiContextFor(convId)` 收口。
+- **活多久**（写者）：SDK 的 `setStatus` / `setWidget` 没有读回、也没有失效通知，宿主这张表就是**唯一副本**，删掉就是永久丢失且扩展毫不知情。所以回收只认一个事件：**会话的扩展绑定结束**（内核 `SessionRegistry.onClosed` → `UiBridgePort.releaseConversation`；过户先 `onTransferred` → `transferConversation` 搬然后来源 `onClosed` 释放）。`refresh()` / `syncCurrent()` 是**纯投影，不删任何条目**。
+
+被换掉的那套（#952 引入、#1130 报的根因）：条目上挂 `isConversationAlive`，在 `refresh()` 里按「会话还在不在注册表里」顺手 prune。两个错：那是个**谓词**而不是事件（列表变化 / 投递一轮 / 过户 / 重连都会采样它，采样为假的时刻不等于写者死亡）；`convId` 一个字段既当可见性又当寿命。代价与契约：面板是**绑定期物化**的 —— 切走再回来靠扩展重放 `session_start` 恢复；不重放（只写变更）的进程级写入者必须走全局语义，否则丢了是写者的错。回归：`tests/unit/webui-context.test.ts`、`tests/unit/ui-release-wiring.test.ts`、`tests/unit/core-app-session-registry.test.ts`（过户先搬后放）。通用引擎（claude / codex / …）走同一套契约的另一份装配：`server/universal/session-ui-bridge.ts`（活动对话驱动投影、对话消失才 `release`，插件命令拿到的是**跑它那条对话**的门面），回归 `tests/unit/universal-ui-scope.test.ts`。已知缺口：**跨客户端的过户**只搬会话与转录所有权，目标那份 `WebUIContext` 拿不到源侧条目（两侧引擎都一样，源侧则按“离开即释放”收掉）。
 
 `snapshot` 里 `streamingMessage` 是进行中的消息（60ms 粒度流式），`messages` 是已落盘的。
 
