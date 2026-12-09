@@ -25,7 +25,12 @@ export interface ConversationRowInput {
 	isStreaming?: boolean;
 	completionPending?: boolean;
 	hasQuestion?: boolean;
+	/** 一次性子代理（`kind: "subagent"`）：自占一行、不进历史。**不是**「有父对话」的同义词。 */
 	isSubagent?: boolean;
+	/**
+	 * @deprecated 不参与判定：`parentId` 是树边（缩进 / 家谱），不是身份。
+	 * 只在 `universal-session` 的旧调用点还在传；那份代码改完后删掉这个字段（#1135）。
+	 */
 	parentId?: string;
 	pinned?: boolean;
 	isEphemeral?: boolean;
@@ -40,7 +45,10 @@ export interface ConversationRowInput {
 export function conversationRowKind(input: ConversationRowInput): ConversationRowKind {
 	if (input.forceOpen) return "open";
 	if (input.isStreaming || input.completionPending || input.hasQuestion) return "open";
-	if (input.isSubagent || input.parentId) return "open";
+	// 只有**一次性子代理**固定自占一行：它不会有历史行（不落盘）。
+	// `parentId` 不参与判定——那是树边（缩进 / 家谱），不是身份：`persist: true` 派生的普通对话
+	// 也是「有父对话」的，但它有转录、要回历史（#1135）。
+	if (input.isSubagent) return "open";
 	if (input.pinned || input.isEphemeral || input.nativeCli) return "open";
 	// 未声明有历史行时宁可多一行，也不让对话凭空消失
 	return input.hasHistoryRow === true ? "history" : "open";

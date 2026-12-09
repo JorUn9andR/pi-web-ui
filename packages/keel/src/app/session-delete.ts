@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import type { ServerMessage } from "../protocol.js";
 import type { TransportPort } from "../contracts/ports.js";
 import type { Conversation, ConversationRegistry } from "../kernel/conversation/index.js";
+import { isRunKind } from "../kernel/conversation/index.js";
 import { scanHistory } from "../domains/history/index.js";
 import { canDeleteSessionPath, deleteSessionFile, dismissConversation } from "../domains/sessions/index.js";
 import { readCwdFromSessionHeader } from "../session-search.js";
@@ -93,7 +94,7 @@ export async function deleteSession(deps: DeleteSessionDeps, path: string): Prom
 		Boolean(deps.isBackgroundActive?.(conv)) ||
 		deps.registry
 			.list()
-			.some((sub) => sub.meta.kind === "subagent" && sub.meta.parentId === conv.id && sub.phase === "running");
+			.some((sub) => isRunKind(sub.meta.kind) && sub.meta.parentId === conv.id && sub.phase === "running");
 
 	if (holder && holder.id !== activeId) {
 		if (isRunningHolder(holder)) {
@@ -190,7 +191,7 @@ export async function deleteProjectSessions(deps: DeleteProjectSessionsDeps, pro
 		conv.phase === "running" ||
 		deps.registry
 			.list()
-			.some((sub) => sub.meta.kind === "subagent" && sub.meta.parentId === conv.id && sub.phase === "running");
+			.some((sub) => isRunKind(sub.meta.kind) && sub.meta.parentId === conv.id && sub.phase === "running");
 
 	for (const conv of deps.registry.list()) {
 		if (!samefile(conv.meta.cwd, projectCwd)) continue;

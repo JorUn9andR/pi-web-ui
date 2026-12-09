@@ -67,7 +67,8 @@ export function hostOwnedToolsOf(mounts: HostToolMounts): unknown[] {
 		// 全局持久化记忆：主对话可读写工作区+全局，子代理默认只读检索（Bot 会话走 botFaceOf 的统一工具面）。
 		const memory = mounts.hostTools?.memory?.({
 			...ctx,
-			...(conv.meta.kind === "subagent" ? { readOnly: true } : {}),
+			// 派发出去的工作（子代理 / 派生对话）只能读记忆：它就是「替父对话干活」的那只手。
+			...(conv.isRun ? { readOnly: true } : {}),
 		});
 		if (memory) tools.push(memory);
 	}

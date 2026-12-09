@@ -8,6 +8,7 @@
 import type { SnapshotConversationView } from "../contracts/snapshot-view.js";
 import type { NativeCliConversation, PlanState } from "../protocol.js";
 import type { Conversation } from "../kernel/conversation/index.js";
+import { isDraftEphemeral } from "../kernel/conversation/index.js";
 
 export interface ConversationViewInputs {
 	conv: Conversation;
@@ -37,7 +38,7 @@ export function projectConversationView(input: ConversationViewInputs): Snapshot
 	const nativeCli = hostView.nativeCli ?? input.kernelNativeCli;
 	return {
 		...hostView,
-		isEphemeral: conv.ephemeral,
+		isEphemeral: isDraftEphemeral(conv.meta.kind, conv.ephemeral),
 		bot,
 		plan: input.plan,
 		...(stats ? { stats } : {}),

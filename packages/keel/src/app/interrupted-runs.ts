@@ -10,7 +10,9 @@ export function interruptedRunsOf(runtime: ClientRuntime, at = Date.now()): Inte
 	const out: InterruptedRunRecord[] = [];
 	for (const conv of runtime.registry.list()) {
 		if (conv.phase !== "running") continue;
-		if (conv.meta.kind === "subagent" || conv.meta.parentId) continue;
+		// 只看「是不是一次性子代理」：`parentId` 是树边，不是身份——`persist: true` 派生的
+		// 普通对话（`kind: "child"`）有转录，应当像普通对话一样被记入续跑候选（#1135）。
+		if (conv.meta.kind === "subagent") continue;
 		out.push({
 			title: conv.meta.title,
 			cwd: conv.meta.cwd,

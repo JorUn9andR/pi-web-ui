@@ -85,7 +85,6 @@ export function buildConversationRows(input: ConversationRowsInput): Conversatio
 			row: conversationRowKind({
 				isStreaming: conv.isStreaming,
 				isSubagent,
-				parentId: conv.parentId,
 				hasHistoryRow: disk !== undefined,
 			}),
 			title: conv.title,

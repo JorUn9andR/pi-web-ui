@@ -92,18 +92,16 @@ export async function executeTakeOverConversation(
 			deps.notifyExternalRunning();
 			return false;
 		}
-		if (conv.meta.kind === "subagent") {
+		if (conv.isRun) {
 			fail(
-				"只能过户主对话（子代理随主对话一起搬）",
-				"Only main conversations can be taken over (subagents move with their parent).",
+				"只能过户主对话（派生出来的对话随主对话一起搬）",
+				"Only main conversations can be taken over (dispatched conversations move with their parent).",
 			);
 			return false;
 		}
 
 		const allSourceConvs = source.registry.list();
-		const descendants = allSourceConvs.filter(
-			(c) => c.meta.kind === "subagent" && isSubagentDescendant(c, convId, allSourceConvs),
-		);
+		const descendants = allSourceConvs.filter((c) => c.isRun && isSubagentDescendant(c, convId, allSourceConvs));
 		const moveConvs = [conv, ...descendants];
 		const moveIds = new Set(moveConvs.map((c) => c.id));
 
@@ -117,8 +115,7 @@ export async function executeTakeOverConversation(
 		// 第一步：如果来源当前正处于被搬走的对话，先换到其他对话
 		if (moveIds.has(source.registry.activeId())) {
 			const remaining =
-				allSourceConvs.find((c) => !moveIds.has(c.id) && c.meta.kind !== "subagent") ??
-				allSourceConvs.find((c) => !moveIds.has(c.id));
+				allSourceConvs.find((c) => !moveIds.has(c.id) && !c.isRun) ?? allSourceConvs.find((c) => !moveIds.has(c.id));
 			if (remaining) {
 				source.registry.activate(remaining.id);
 				source.publisher.switchConversation(remaining.id);
@@ -173,7 +170,7 @@ export async function executeTakeOverConversation(
 					c.meta.id = newId;
 					deps.subagentsRegistry?.remap(oldId, newId, c.meta.parentId);
 				}
-				if (c.meta.kind !== "subagent" && remap.has(oldId)) {
+				if (!c.isRun && remap.has(oldId)) {
 					deps.subagentsRegistry?.updateParentId(oldId, newId);
 				}
 				c.meta.clientId = target.options.clientId;

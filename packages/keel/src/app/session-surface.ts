@@ -8,6 +8,7 @@ import type { SandboxPort } from "../contracts/sandbox.js";
 import type { SettingsStorePort } from "../contracts/settings-store.js";
 import type { WorkspaceHostPort } from "../contracts/workspace.js";
 import type { Conversation, ConversationKind, ConversationRegistry } from "../kernel/conversation/index.js";
+import { isDraftEphemeral } from "../kernel/conversation/index.js";
 import { createSessionEditor, type EditSessionHost } from "../adapters/sdk/session-edits.js";
 import { createBranchFile } from "../adapters/sdk/session-opener.js";
 import {
@@ -235,7 +236,9 @@ export function createSessionSurface(options: SessionSurfaceOptions): SessionSur
 					messageCount > 0 &&
 					(options.hasSentHistoryRow ? options.hasSentHistoryRow(conv.meta.sessionFile) : true),
 				...(options.hasQuestionOf?.(conv.id) ? { hasQuestion: true } : {}),
-				...(conv.ephemeral ? { isEphemeral: true } : {}),
+				// 「临时对话」是**用户草稿**这个概念（左栏临时徽标 + 画顶「不会保存」横幅）。
+				// 派发出去的一次性运行也不落盘，但它不是草稿 → 不给这个标记（`isDraftEphemeral` 单源）。
+				...(isDraftEphemeral(conv.meta.kind, conv.ephemeral) ? { isEphemeral: true } : {}),
 				...(nativeCli ? { nativeCli } : {}),
 				...(conv.meta.parentId ? { parentId: conv.meta.parentId } : {}),
 				...(opened?.sessionId ? { sessionId: opened.sessionId } : {}),
