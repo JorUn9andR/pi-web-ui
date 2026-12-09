@@ -42,7 +42,15 @@ describe("app · SessionRegistry", () => {
 		const second = await registry.ensure(conv);
 
 		expect(openTurnSession).toHaveBeenCalledTimes(1);
-		expect(openTurnSession).toHaveBeenCalledWith({ cwd: "/work", agentDir: "/agent", sessionFile: undefined });
+		expect(openTurnSession).toHaveBeenCalledWith({
+			cwd: "/work",
+			agentDir: "/agent",
+			// 放置只由对话自己的事实算出来（`transcriptPlacementOf`）：普通对话 = 项目会话目录。
+			placement: { kind: "dir" },
+			sessionFile: undefined,
+			tools: undefined,
+			customTools: undefined,
+		});
 		expect(first).toBe(second);
 		expect(registry.has("c1")).toBe(true);
 		expect(registry.openCount()).toBe(1);
@@ -107,7 +115,10 @@ describe("app · SessionRegistry", () => {
 		expect(openTurnSession).toHaveBeenCalledWith({
 			cwd: "/work",
 			agentDir: "/agent",
+			placement: { kind: "dir" },
 			sessionFile: "/tmp/existing.jsonl",
+			tools: undefined,
+			customTools: undefined,
 		});
 	});
 

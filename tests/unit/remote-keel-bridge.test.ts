@@ -117,7 +117,7 @@ describe("remote SSH workspace bridge in keel", () => {
 		const opened = await openTurnSession({
 			cwd: REMOTE_URI,
 			agentDir: join(root, "agent"),
-			ephemeral: true,
+			placement: { kind: "memory" },
 		});
 		try {
 			expect(opened.sessionId).toBeTruthy();

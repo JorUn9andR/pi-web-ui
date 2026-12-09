@@ -144,6 +144,7 @@ describe("app · 子代理派发的运行态", () => {
 			{ name: "inheritor", description: "跟随主对话", enabled: true, model: "", thinkingLevel: "" },
 			{ name: "retired", description: "已停用", enabled: false, model: "", thinkingLevel: "max" },
 		];
+		const spawnedChildren: Array<{ persist?: boolean }> = [];
 		const runtime = {
 			clientId: "client-1",
 			registry,
@@ -159,12 +160,14 @@ describe("app · 子代理派发的运行态", () => {
 				resolveModel: async (provider: string, id: string) => modelMap.get(`${provider}/${id}`),
 			},
 			activeConversationId: () => "parent",
-			openChildConversation: (init: { parentId: string; title: string; cwd?: string }) => {
+			openChildConversation: (init: { parentId: string; title: string; cwd?: string; persist?: boolean }) => {
+				spawnedChildren.push({ persist: init.persist });
 				const conv = new Conversation({
 					id: `sa-${++seq}`,
 					clientId: "client-1",
 					cwd: init.cwd ?? "/work",
-					kind: "subagent",
+					kind: init.persist === true ? "child" : "subagent",
+					...(init.persist === true ? {} : { ephemeral: true }),
 					createdAt: 1,
 					parentId: init.parentId,
 					title: init.title,
@@ -197,12 +200,36 @@ describe("app · 子代理派发的运行态", () => {
 			childSession,
 			sessions,
 			callOrder,
+			spawnedChildren,
 			parentModel,
 			templateModel,
 			explicitModel,
 			defaultSubagentModel,
 		};
 	}
+
+	it("派发把 `persist` 原样交给工厂：缺省 = 一次性运行，true = 派生普通对话（#1135）", async () => {
+		const plain = makeSpawn();
+		await plain.tool.execute("t1", { action: "spawn", prompt: "干活" }, undefined, undefined, { cwd: "/work" });
+		expect(plain.spawnedChildren).toEqual([{ persist: undefined }]);
+		expect(plain.subagents.registry.list()[0]?.state).toBeDefined();
+
+		const persisted = makeSpawn();
+		await persisted.tool.execute("t2", { action: "spawn", prompt: "干活", persist: true }, undefined, undefined, {
+			cwd: "/work",
+		});
+		expect(persisted.spawnedChildren).toEqual([{ persist: true }]);
+		// 派生的普通对话仍然是「运行」（`get_result` / `wait_all` / 账本靠它），只是不再是子代理。
+		expect(persisted.subagents.registry.list()).toHaveLength(1);
+	});
+
+	it("派发意图不被静默改写：spawn 的 `persist: false` 与缺省同口径", async () => {
+		const s = makeSpawn();
+		await s.tool.execute("t1", { action: "spawn", prompt: "干活", persist: false }, undefined, undefined, {
+			cwd: "/work",
+		});
+		expect(s.spawnedChildren).toEqual([{ persist: undefined }]);
+	});
 
 	it("模板档位落到子代理会话上", async () => {
 		const { tool, childSession, templateModel, callOrder } = makeSpawn();
