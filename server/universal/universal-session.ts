@@ -95,6 +95,7 @@ import {
 	getLiveSubagentsCount,
 	makeAcpSubagentCard,
 	markAcpSubagentDescendantsUnknown,
+	noteAcpSubagentTurnEnd,
 	removeAcpSubagentConversations,
 	scheduleAcpReplay,
 	subagentContentText,
@@ -2107,6 +2108,8 @@ export class UniversalSession implements DispatchSession {
 			at: Date.now(),
 		});
 		this.activeTurns.delete(turn.conv.id);
+		// 在 settle 之前数：settle 会把仍 streaming 的原生子行标成 unknown。
+		noteAcpSubagentTurnEnd(this.acpHost(), turn.conv.id);
 		turn.settleSubagents?.();
 		if (this.activeTurns.size === 0 && this.snapshotTimer) {
 			clearTimeout(this.snapshotTimer);
