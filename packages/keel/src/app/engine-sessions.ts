@@ -23,6 +23,7 @@ import { gateConversationPreset } from "./preset-handlers.js";
 import { subscribePluginSessionEvents } from "./plugin-engine-hooks.js";
 import { bindSessionFileWithNotice, subscribeSessionCompactionAndRetry } from "./session-compaction.js";
 import { createToolGating } from "./tool-gating.js";
+import { compactionKeysChanged, gatingKeysChanged, pluginKeysChanged } from "./engine-sessions-settings-keys.js";
 import { SessionRegistry } from "./session-registry.js";
 import { resolveWorkspaceSessionDir } from "../remote-workspace.js";
 import type { OpenedSession } from "../adapters/sdk/session-opener.js";
@@ -30,7 +31,6 @@ import type { Conversation } from "../kernel/conversation/index.js";
 import type { BotChatPort, BotChatSessionEntry } from "../contracts/bots.js";
 import type { TransportPort } from "../contracts/ports.js";
 import type { SettingsStorePort } from "../contracts/settings-store.js";
-import type { ClientSettings } from "../settings-schema.js";
 import type { RemoteSdkOperationsFactory } from "../contracts/remote-ops.js";
 import type { SubagentRuntime } from "./subagent-runtime.js";
 import type { HostFaces } from "./host-faces.js";
@@ -103,29 +103,6 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 	const unsubscribers = new Map<string, () => void>();
 	/** JIT 自动激活那一份订阅（与插件事件的订阅分开，关会话时各自注销）。 */
 	const jitUnsubscribers = new Map<string, () => void>();
-	/** 门控相关的设置键（老实现 `applySharedSettings` 的 `changed(...)` 同一批）。 */
-	const gatingKeysChanged = (before: Partial<ClientSettings>, after: Partial<ClientSettings>): boolean =>
-		(
-			[
-				"disabledAgentTools",
-				"toolOnDemandTools",
-				"disabledPluginTools",
-				"disabledPlugins",
-				"toolPromptOverrides",
-				"toolLazyLoading",
-				"terminalToolsEnabled",
-				"questionnaireEnabled",
-			] as const
-		).some((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
-
-	const pluginKeysChanged = (before: Partial<ClientSettings>, after: Partial<ClientSettings>): boolean =>
-		(["disabledPluginTools", "disabledPlugins"] as const).some(
-			(key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]),
-		);
-
-	const compactionKeysChanged = (before: Partial<ClientSettings>, after: Partial<ClientSettings>): boolean =>
-		before.softCapTokens !== after.softCapTokens ||
-		JSON.stringify(before.softCapByModel) !== JSON.stringify(after.softCapByModel);
 
 	const askApprovalFor = (conv: Conversation): AskApprovalFn => {
 		return async (_toolCallId, toolName, params, reason, reasonEn, _conversationId, category) => {

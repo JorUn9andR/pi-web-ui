@@ -709,6 +709,7 @@
 	"pluginCheckUpdates": "检查插件更新",
 	"pluginUpdateAvailableBadge": "可更新",
 	"pluginUpdateAvailableDetail": "可更新：{version}",
+	"pluginStaleCodeHint": "插件代码已更新到 v{version}（当前仍在跑旧版本）：重启服务后生效",
 	"updatesAllRefresh": "重新检查全部",
 	"updateCheckFailed": "检查失败",
 	"piEngineName": "pi 引擎",

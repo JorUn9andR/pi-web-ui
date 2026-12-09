@@ -301,7 +301,10 @@ export function createConversationDispatchHandlers(options: ConversationDispatch
 						displayName: conversation.meta.title,
 						firstMessage: conversation.meta.title,
 						messageCount,
-						modified: conversation.meta.lastActiveAt || options.now(),
+						// 补丁帧代表的是「历史行」：时间是**真实编辑时间**，不是物化/打开时刻（否则
+						// 关掉一条刚从历史打开的会话会把它顶到最上面）。客户端对已存在的行只取 name/pinned，
+						// 这个时间只在行还没出现过（例如本进程新建的对话）时用来插入。
+						modified: conversation.meta.lastEditedAt ?? options.now(),
 						cwd: targetCwd,
 					},
 				});

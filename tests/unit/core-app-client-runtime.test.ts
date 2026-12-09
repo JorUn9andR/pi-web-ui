@@ -5,6 +5,8 @@ import { applyQueueUpdateEvent } from "../../packages/keel/src/app/session-compa
 import type { ClockPort } from "../../packages/keel/src/contracts/ports.js";
 import type { ServerMessage } from "../../server/protocol.js";
 import type { SnapshotBuilders } from "../../packages/keel/src/domains/snapshots/index.js";
+import { WebUIContext } from "../../server/webui-context.js";
+import { fakeUiBridgePort } from "../helpers/ui-bridge.js";
 
 function fakeClock(): ClockPort & { advance(ms: number): void } {
 	let now = 1_000;
@@ -894,5 +896,48 @@ describe("app · 结构化旁述（noteConversation 带 structured）", () => {
 
 		expect(sendCustomMessage).toHaveBeenCalledTimes(1);
 		expect(sendCustomMessage.mock.calls[0]?.[1]).toEqual({ triggerTurn: false });
+	});
+});
+
+describe("app · ClientRuntime × 宿主桌面部（issue #1130：推帧不销毁扩展写的 UI）", () => {
+	it("切会话 / 摘出注册表 / 反复推帧都不删条目；只有会话关闭事件（releaseConversation）才收", () => {
+		const frames: ServerMessage[] = [];
+		const holder: { runtime?: ClientRuntime } = {};
+		// 真宿主实现（不是假体）：这条回归要证明的是「内核的推帧不会把宿主那份唯一副本删掉」。
+		const webUi = new WebUIContext((msg) => frames.push(msg), {
+			activeConversationId: () => holder.runtime?.activeConversationId() ?? null,
+		});
+		const lastStatuses = () => frames.filter((m) => m.type === "statuses").at(-1);
+		const { runtime } = makeRuntime({
+			uiBridge: () =>
+				({
+					...fakeUiBridgePort({ dialogs: webUi.dialogs, overlays: webUi.overlays }),
+					refresh: () => webUi.refresh(),
+					releaseConversation: (id: string) => webUi.releaseConversation(id),
+				}) as never,
+		});
+		holder.runtime = runtime;
+
+		runtime.createConversation({ id: "a", kind: "user", createdAt: 1 });
+		webUi.forConversation("a").setStatus("my-ext", "ready");
+		expect(lastStatuses()).toEqual({ type: "statuses", statuses: [{ key: "my-ext", text: "ready" }] });
+		expect(webUi.entryCount("a")).toBe(1);
+
+		// 切到 b：这一屏清空（#952 的契约），但 a 的条目还在
+		runtime.createConversation({ id: "b", kind: "user", createdAt: 2 });
+		runtime.pushConversations();
+		expect(lastStatuses()).toEqual({ type: "statuses", statuses: [] });
+		expect(webUi.entryCount("a")).toBe(1);
+
+		// 摘出注册表（过户离开 / 注册表换代的那个瞬间），会话本身没关：
+		// 旧实现正是在这里按「不在注册表里」把条目永久删掉；新契约一条都不许少。
+		runtime.registry.remove("a");
+		runtime.pushConversations();
+		runtime.pushConversations();
+		expect(webUi.entryCount("a")).toBe(1);
+
+		// 内核 onClosed → 端口 release：条目到此为止
+		webUi.releaseConversation("a");
+		expect(webUi.entryCount("a")).toBe(0);
 	});
 });

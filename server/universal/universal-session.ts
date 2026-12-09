@@ -29,7 +29,6 @@ import type {
 	UiVisionBridgeModel,
 	UiContentBlock,
 	UiTextBlock,
-	UiToolCallBlock,
 	UiModelConfigEntry,
 	WorktreeInfo,
 	SlashCommandInfo,
@@ -58,9 +57,7 @@ import { WebUIContext } from "../webui-context.js";
 import { createUniversalUiBridge, type UniversalUiBridge } from "./session-ui-bridge.js";
 import type {
 	AgentEventSink,
-	AgentSubagentInfo,
 	AgentSubagentMessage,
-	AgentSubagentSink,
 	AgentTurnMeta,
 	BaseAgentDriver,
 	SteerOutcome,
@@ -83,6 +80,28 @@ import { CodexDriver, probeCodex } from "./drivers/codex.js";
 import type { UniversalSessionStore } from "./session-store.js";
 import type { UniversalConversation, UniversalConversationStats } from "./universal-types.js";
 import {
+	applyToolCallArgs,
+	buildRebuiltContext,
+	canSteerTurn,
+	closeOrphanToolCalls,
+	makeToolCallBlock,
+	type ActiveUniversalTurn,
+} from "./turn-plan.js";
+import {
+	createAcpReplayState,
+	createAcpSubagentSink,
+	ensureAcpSubagentConversation,
+	getLiveSubagentsCount,
+	makeAcpSubagentCard,
+	markAcpSubagentDescendantsUnknown,
+	removeAcpSubagentConversations,
+	scheduleAcpReplay,
+	subagentContentText,
+	type AcpSubagentCard,
+	type AcpSubagentCardHost,
+	type AcpSubagentRuntimeHost,
+} from "./acp-subagent-runtime.js";
+import {
 	type ClientStateStore,
 	normalizePathKey,
 	normalizeUiLayout,
@@ -96,7 +115,6 @@ import {
 	saveModelThinkingLevelToSettings,
 } from "../model-resolver.js";
 import { DEFAULT_UNIVERSAL_CAPABILITIES } from "../engine-capabilities.js";
-import { formatToolArgumentsText } from "../../packages/keel/src/tool-args-text.js";
 import { DEFAULT_PROMPT_DISABLED, DEFAULT_PROMPT_TEMPLATE } from "../prompt-composer.js";
 import { currentCorePluginsHandle } from "../core-plugins-handle.js";
 import { unsupportedToolInfo } from "../tool-info.js";
@@ -153,11 +171,10 @@ import type {
 import { PluginTurnTimer } from "../../packages/keel/src/plugin-run-timing.js";
 import { generateScmCommitMessageWithInference } from "../scm-commitmsg.js";
 import { toWireModel } from "../../packages/keel/src/domains/models/catalog.js";
-import { danglingToolResultText, findDanglingToolCalls } from "../../packages/keel/src/dangling-tools.js";
 import { commitSettingsPatch, type SettingsCommitInput } from "../settings-commit.js";
 import { getAppVersion } from "../pkg-info.js";
 import { createUpdateChecker, type UpdateChecker } from "../update-service.js";
-import { createQueuedEntry, removeQueuedEntry, toQueuedPromptItems, type QueuedMessageEntry } from "../queue-utils.js";
+import { createQueuedEntry, removeQueuedEntry, toQueuedPromptItems } from "../queue-utils.js";
 import {
 	SubagentTemplatesStore,
 	DEFAULT_TEMPLATES,
@@ -197,222 +214,12 @@ import {
 } from "../preset-share.js";
 
 const SNAPSHOT_INTERVAL_MS = 60;
-const MAX_REBUILT_CONTEXT_CHARS = 64_000;
-
-/**
- * Formats prior local messages into a bounded context prefix used when an engine session
- * must be rebuilt from scratch (after rollback, edit, retry, or fallback fork).
- */
-function buildRebuiltContext(messages: readonly UiMessage[]): string {
-	const lines: string[] = [];
-	for (const message of messages) {
-		const body = messageTextWithQuotes(message).trim();
-		if (!body) continue;
-		lines.push(`[${message.role}] ${body}`);
-	}
-	if (lines.length === 0) return "";
-	let joined = lines.join("\n");
-	if (joined.length > MAX_REBUILT_CONTEXT_CHARS) {
-		joined = `...[earlier context truncated]\n${joined.slice(-MAX_REBUILT_CONTEXT_CHARS)}`;
-	}
-	return `Previous conversation context:\n${joined}`;
-}
-
 /**
  * A browser refresh or a short network drop detaches the last sink for a moment. Pending
  * approvals/questions wait this long for a reattach instead of being denied/cancelled at
  * once. A session that never had a client (plugin:/scheduler: runs) still fails fast.
  */
 const DETACHED_CLIENT_GRACE_MS = 30_000;
-
-/**
- * `argumentsText` 字段本身：没有入参时**不写这个键**（`{}` 会让「无参」与「参数没送到」同形，#1136）。
- * 判定与格式化单源在 `packages/keel/src/tool-args-text.ts`。
- */
-function argumentsField(args: unknown): { argumentsText?: string } {
-	const text = formatToolArgumentsText(args);
-	return text === undefined ? {} : { argumentsText: text };
-}
-
-/** A toolCall block that follows the same "no arguments ⇒ no field" rule. */
-function makeToolCallBlock(id: string, name: string, args: unknown): UiToolCallBlock {
-	return { type: "toolCall", id, name, ...argumentsField(args) };
-}
-
-/** Update an existing toolCall block's formatted arguments when streamed input refines. */
-function applyToolCallArgs(
-	blocks: UiContentBlock[] | undefined,
-	callId: string,
-	args: Record<string, unknown>,
-): boolean {
-	const block = blocks?.find((item): item is UiToolCallBlock => item.type === "toolCall" && item.id === callId);
-	if (!block) return false;
-	const next = argumentsField(args);
-	if (next.argumentsText === undefined) delete block.argumentsText;
-	else block.argumentsText = next.argumentsText;
-	return true;
-}
-
-/** Stable host-side conversation id for one engine-side native subagent session. */
-function acpSubagentConversationId(sessionId: string): string {
-	return `acp-sa-${sessionId}`;
-}
-
-/** Text of the ACP `session_message` content blocks the transcript can render today. */
-function subagentContentText(content: unknown[]): string {
-	const parts: string[] = [];
-	for (const block of content) {
-		if (!block || typeof block !== "object") continue;
-		const item = block as Record<string, unknown>;
-		if (item.type === "text" && typeof item.text === "string" && item.text.trim()) parts.push(item.text);
-	}
-	return parts.join("\n").trim();
-}
-
-/** ACP child work state -> the host's conversation flags. */
-function subagentStateFlags(info: AgentSubagentInfo): {
-	streaming: boolean;
-	state: SubagentState;
-	error?: string;
-	unknown?: boolean;
-} {
-	const state = info.state;
-	if (!state?.state || state.state === "running" || state.state === "requires_action") {
-		return { streaming: true, state: "running" };
-	}
-	if (state.state === "unknown") return { streaming: false, state: "unknown", unknown: true };
-	if (state.state === "idle") {
-		if (state.stopReason === "cancelled") return { streaming: false, state: "canceled" };
-		if (state.stopReason === "error") {
-			return { streaming: false, state: "done", error: state.error?.message ?? "Subagent failed" };
-		}
-		return { streaming: false, state: "done" };
-	}
-	return { streaming: false, state: "done" };
-}
-
-interface AcpSubagentCardHost {
-	append(block: UiContentBlock): void;
-	pushResult(message: UiMessage): void;
-	touch(): void;
-}
-
-/** The parent transcript's card for one native subagent (the Task call the adapter hides). */
-interface AcpSubagentCard {
-	replied: boolean;
-	setPrompt(text: string): void;
-	reply(text: string): void;
-	finish(output?: string, error?: string): void;
-	/** The connection ended while the child still ran: settle the card without claiming success. */
-	finishUnknown(): void;
-}
-
-/**
- * Synthesize the card the engine no longer sends: with native subagent sessions the adapter
- * replaces the Agent/Task tool call with `session_message`s. The card keeps the delegation
- * visible in the parent transcript and its `convId` is what the existing subagent inspector
- * uses for its "switch conversation" action.
- */
-function makeAcpSubagentCard(host: AcpSubagentCardHost, childConvId: string, info: AgentSubagentInfo): AcpSubagentCard {
-	const cardId = `sa-${info.sessionId}`;
-	const args: Record<string, unknown> = {
-		action: "spawn",
-		prompt: "",
-		type: info.description?.trim() || "general",
-		convId: childConvId,
-	};
-	const block: UiContentBlock = {
-		type: "toolCall",
-		id: cardId,
-		name: CONVERSATION_TOOL_NAME,
-		...argumentsField(args),
-	};
-	host.append(block);
-	let finished = false;
-	let result: UiMessage | null = null;
-	const card: AcpSubagentCard = {
-		replied: false,
-		setPrompt(text) {
-			const prompt = text.trim();
-			if (!prompt) return;
-			args.prompt = prompt;
-			const next = argumentsField(args);
-			if (next.argumentsText === undefined) delete block.argumentsText;
-			else block.argumentsText = next.argumentsText;
-			host.touch();
-		},
-		reply(text) {
-			card.replied = true;
-			// 子代理的最终答复可能晚于 idle 到达（hand-back / launch result）；优先用它覆盖
-			// 已经按子代理最后一段文本结算过的卡片输出。
-			if (result) {
-				const body = text.trim();
-				result.content = body ? [{ type: "text", text: body }] : [];
-				result.isError = false;
-				host.touch();
-				return;
-			}
-			card.finish(text);
-		},
-		finish(output, error) {
-			if (finished) return;
-			finished = true;
-			const text = (output ?? error ?? "").trim();
-			result = {
-				id: `t-${cardId}`,
-				role: "toolResult",
-				toolCallId: cardId,
-				content: text ? [{ type: "text", text }] : [],
-				isError: Boolean(error),
-				timestamp: Date.now(),
-			};
-			host.pushResult(result);
-			host.touch();
-		},
-		finishUnknown() {
-			if (finished || card.replied) return;
-			finished = true;
-			host.pushResult({
-				id: `t-${cardId}`,
-				role: "toolResult",
-				toolCallId: cardId,
-				content: [],
-				isError: false,
-				timestamp: Date.now(),
-			});
-			host.touch();
-		},
-	};
-	return card;
-}
-
-interface ActiveUniversalTurn {
-	conv: UniversalConversation;
-	cwd: string;
-	driver: BaseAgentDriver;
-	streamingMessage: UiMessage | null;
-	streamingThinking: string;
-	streamingText: string;
-	streamingBlockRaw: string;
-	/** All assistant text emitted in this turn, across steering-split stretches. */
-	markerText: string;
-	/** True while a mid-turn `steerActiveTurn` async attempt is in flight for this turn. */
-	steeringInFlight: boolean;
-	/**
-	 * 本回合落进转录的**第一段** assistant 消息 id。插队会把一个回合切成多段，
-	 * 收口孤儿工具调用必须从第一段往后扫——只看最后一段会漏掉前面几段里没拿到结果的调用。
-	 */
-	stretchStartId?: string;
-	pendingToolResults: UiMessage[];
-	steeringQueue: QueuedMessageEntry[];
-	followUpQueue: QueuedMessageEntry[];
-	pendingToolCalls: number;
-	runId: string;
-	turnTimer: PluginTurnTimer;
-	abortController: AbortController;
-	checkpointTimer?: ReturnType<typeof setTimeout> | null;
-	settleSubagents?: () => void;
-}
 
 /** 把一份完整状态拆成「出帧闸要的输入」：light 参与内容键，messages 单独走（全量带上 / 增量切片）。 */
 function snapshotProductOf(state: UiState): SnapshotProduct {
@@ -475,14 +282,10 @@ export class UniversalSession implements DispatchSession {
 	private readonly conversationDrivers = new Map<string, BaseAgentDriver>();
 	private readonly activeTurns = new Map<string, ActiveUniversalTurn>();
 	private readonly conversationAborts = new Map<string, Promise<void>>();
-	/** `session/load` replays in flight / already done, keyed by root conv + driver session. */
-	private readonly acpReplayInFlight = new Set<string>();
-	private readonly acpReplayAttempts = new Set<string>();
-	/** Prompts wait for an in-flight replay so they do not race the transient ACP run. */
-	private readonly acpReplayPromises = new Map<string, Promise<unknown>>();
-	/** Debounce: switching through rows should not spawn a replay per intermediate chat. */
-	private acpReplayTimer: NodeJS.Timeout | null = null;
-	private acpReplayPending: string | null = null;
+	/** `session/load` 重放运行态（在途 / 已试 / 待 wait 的 promise / 抖动定时器）单源在 `acp-subagent-runtime.ts`。 */
+	private readonly acpReplay = createAcpReplayState();
+	/** 上面那份端口的缓存：只在第一次用到时装配，之后复用。 */
+	private acpHostCache: AcpSubagentRuntimeHost | null = null;
 
 	public get isStreaming(): boolean {
 		return this.activeTurns.has(this.activeConvId);
@@ -1601,7 +1404,7 @@ export class UniversalSession implements DispatchSession {
 			};
 			let effectivePlan: LiveDeliveryPlan = planLiveDelivery({
 				...liveInput,
-				canInject: this.canSteerTurn(activeTurn),
+				canInject: canSteerTurn(activeTurn),
 			});
 			let turnStillActive = true;
 			if (effectivePlan === "inject") {
@@ -1642,7 +1445,7 @@ export class UniversalSession implements DispatchSession {
 		}
 		// A historical conversation may still be replaying its native children; the
 		// transient ACP run owns the driver, so wait instead of failing "already running".
-		const pendingReplay = this.acpReplayPromises.get(targetConv.id);
+		const pendingReplay = this.acpReplay.promises.get(targetConv.id);
 		if (pendingReplay) {
 			try {
 				await pendingReplay;
@@ -1863,7 +1666,7 @@ export class UniversalSession implements DispatchSession {
 			};
 			const settleAcpSubagents = () => {
 				for (const card of rootSubagentCards.values()) card.finishUnknown();
-				this.markAcpSubagentDescendantsUnknown(conv.id);
+				markAcpSubagentDescendantsUnknown(this.acpHost(), conv.id);
 			};
 			turn.settleSubagents = settleAcpSubagents;
 
@@ -1976,16 +1779,16 @@ export class UniversalSession implements DispatchSession {
 				},
 				onSubagentReset: () => {
 					rootSubagentCards.clear();
-					this.removeAcpSubagentConversations(conv.id);
+					removeAcpSubagentConversations(this.acpHost(), conv.id);
 				},
 				onSubagentSpawned: (info) => {
-					const childConv = this.ensureAcpSubagentConversation(conv, info);
+					const childConv = ensureAcpSubagentConversation(this.acpHost(), conv, info);
 					let card: AcpSubagentCard | null = null;
 					if (!info.replaying && turn.streamingMessage) {
 						card = makeAcpSubagentCard(rootCardHost, childConv.id, info);
 						rootSubagentCards.set(info.sessionId, card);
 					}
-					return this.createAcpSubagentSink(childConv, info, isCurrent, card);
+					return createAcpSubagentSink(this.acpHost(), childConv, info, isCurrent, card);
 				},
 				onSubagentMessage: (message) => {
 					// The parent transcript is already in keel's store; replaying it would duplicate it.
@@ -2097,39 +1900,6 @@ export class UniversalSession implements DispatchSession {
 			this.finalizeTurn(turn);
 			this.emitNotice("error", String(err), String(err));
 		}
-	}
-
-	/**
-	 * 回合被中断（stop / 驱动报错 / ACP 超时）时，已经发出去的 toolCall 拿不到结果。
-	 * 转录里留一条没有 `toolResult` 的调用，前端就会永远显示「运行中」，与左栏「已完成」矛盾（#1113）；
-	 * 这里补一条终态结果，保证落盘数据自洽。正常收尾的回合已有配对结果，是纯 no-op。
-	 * 判据与文案单源在 `packages/keel/src/dangling-tools.ts`（pi 侧修转录文件用的是同一套），
-	 * 本层只负责把合成结果当场落进会话，不另写第二套「哪些调用没结果」的规则。
-	 */
-	private closeOrphanToolCalls(conv: UniversalConversation, turnStartId?: string): number {
-		// 只扫**本回合**（从本轮 assistant 消息到转录末尾）：历史回合的孤儿不在每次收尾时重扫——
-		// 把陈年结果补在转录末尾会破坏「调用后面紧跟结果」的配对语义（重建上下文尤其敏感），
-		// 历史数据交给前端判 `interrupted` 兜底（#1113）。
-		const start = turnStartId ? conv.messages.findIndex((m) => m.id === turnStartId) : -1;
-		if (start < 0) return 0;
-		const dangling = findDanglingToolCalls(conv.messages.slice(start));
-		if (dangling.length === 0) return 0;
-		const text = danglingToolResultText("interrupted");
-		for (const call of dangling) {
-			conv.messages.push({
-				id: `t-${call.toolCallId}`,
-				role: "toolResult",
-				toolCallId: call.toolCallId,
-				content: [{ type: "text", text }],
-				isError: true,
-				timestamp: Date.now(),
-			});
-		}
-		return dangling.length;
-	}
-
-	private canSteerTurn(turn: ActiveUniversalTurn): boolean {
-		return turn.driver.getEngineCapabilities?.().steer !== false;
 	}
 
 	/**
@@ -2334,7 +2104,7 @@ export class UniversalSession implements DispatchSession {
 		this.flushAssistantStretch(turn);
 		// 从**本回合第一段** assistant 消息往后扫（只收本回合，不重扫历史）。
 		// 插队会把回合切成多段，用最后一段当起点会漏掉前面几段里的孤儿调用（#1113 的老形态）。
-		this.closeOrphanToolCalls(conv, turn.stretchStartId);
+		closeOrphanToolCalls(conv, turn.stretchStartId);
 
 		const stats = this.ensureStats(conv);
 
@@ -4927,231 +4697,36 @@ export class UniversalSession implements DispatchSession {
 		});
 	}
 
-	private getLiveSubagentsCount(): number {
-		let count = 0;
-		for (const conv of this.conversations.values()) {
-			if (conv.isSubagent && conv.subagentStreaming) {
-				count++;
-			}
-		}
-		return count;
-	}
-
-	/** Create (or reuse) the host conversation for one ACP native child session. */
-	private ensureAcpSubagentConversation(
-		parentConv: UniversalConversation,
-		info: AgentSubagentInfo,
-	): UniversalConversation {
-		const id = acpSubagentConversationId(info.sessionId);
-		const existing = this.conversations.get(id);
-		if (existing) {
-			let changed = false;
-			const title = info.title?.trim();
-			if (title && existing.title !== title) {
-				existing.title = title;
-				changed = true;
-			}
-			if (existing.subagentParentId !== parentConv.id) {
-				existing.subagentParentId = parentConv.id;
-				changed = true;
-			}
-			if (existing.subagentAcpSessionId !== info.sessionId) {
-				existing.subagentAcpSessionId = info.sessionId;
-				changed = true;
-			}
-			if (info.capabilities) {
-				const cancelable = Boolean(info.capabilities.cancel);
-				if (existing.subagentCancelable !== cancelable) {
-					existing.subagentCancelable = cancelable;
-					changed = true;
-				}
-			}
-			if (changed) this.emitConversations();
-			return existing;
-		}
-		const now = Date.now();
-		const conv: UniversalConversation = {
-			id,
-			// 子代理可以在 worktree 里跑，但点开它的只读转录不能把用户的工作区切走。
-			cwd: parentConv.cwd ?? this.cwd,
-			title: info.title?.trim() || info.description?.trim() || pick(this.lang, "子代理", "Subagent"),
-			createdAt: now,
-			updatedAt: now,
-			messages: [],
-			isEphemeral: true,
-			isSubagent: true,
-			subagentType: info.description?.trim() || "general",
-			subagentPrompt: "",
-			subagentParentId: parentConv.id,
-			subagentState: info.replaying ? "unknown" : "running",
-			subagentStreaming: !info.replaying,
-			subagentReadOnly: true,
-			subagentAcpSessionId: info.sessionId,
-			subagentCancelable: Boolean(info.capabilities?.cancel),
-			subagentUnknown: Boolean(info.replaying),
-			stats: this.emptyStats(),
-		};
-		this.conversations.set(id, conv);
-		this.emitConversations();
-		return conv;
-	}
-
 	/**
-	 * The event sink for one native child conversation. It owns the child's transcript and
-	 * creates a nested card/sink for each subagent the child itself launches.
+	 * `acp-subagent-runtime.ts` 的端口：状态表直接给（同一张 Map），会变的读时求值——闭包捕获值
+	 * 会在切工作区 / 换模型之后变成旧世界。只在第一次用到时装配一次。
 	 */
-	private createAcpSubagentSink(
-		childConv: UniversalConversation,
-		info: AgentSubagentInfo,
-		isCurrent: () => boolean,
-		card: AcpSubagentCard | null,
-	): AgentSubagentSink {
-		let assistantMsg: UiMessage | null = null;
-		let lastText = "";
-		const startedTools = new Set<string>();
-		const endedTools = new Set<string>();
-		const childCards = new Map<string, AcpSubagentCard>();
-		const touch = () => {
-			childConv.updatedAt = Date.now();
-			if (this.activeConvId === childConv.id) this.scheduleThrottledSnapshot(true);
+	private acpHost(): AcpSubagentRuntimeHost {
+		const cached = this.acpHostCache;
+		if (cached) return cached;
+		const host: AcpSubagentRuntimeHost = {
+			conversations: this.conversations,
+			acpReplay: this.acpReplay,
+			getActiveConvId: () => this.activeConvId,
+			setActiveConvId: (id) => {
+				this.activeConvId = id;
+			},
+			cwd: () => this.cwd,
+			lang: () => this.lang,
+			currentModel: () => this.currentModel,
+			isDisposed: () => this.disposed,
+			defaultDriver: () => this.driver,
+			conversationDriverOf: (convId) => this.conversationDrivers.get(convId),
+			conversationDriver: (conv) => this.conversationDriver(conv),
+			hasActiveTurn: (convId) => this.activeTurns.has(convId),
+			emptyStats: () => this.emptyStats(),
+			emitConversations: () => this.emitConversations(),
+			flushSnapshot: () => this.flushSnapshot(),
+			scheduleThrottledSnapshot: (forceFull) => this.scheduleThrottledSnapshot(forceFull),
+			releaseUiBridge: (convId) => this.uiBridge.release(convId),
 		};
-		const ensureAssistant = (): UiMessage => {
-			if (!assistantMsg) {
-				assistantMsg = {
-					id: `a-${Date.now()}-${randomUUID().slice(0, 6)}`,
-					role: "assistant",
-					content: [],
-					timestamp: Date.now(),
-					model: this.currentModel,
-				};
-				childConv.messages.push(assistantMsg);
-			}
-			return assistantMsg;
-		};
-		const host: AcpSubagentCardHost = {
-			append: (block) => {
-				ensureAssistant().content.push(block);
-			},
-			pushResult: (message) => {
-				childConv.messages.push(message);
-			},
-			touch,
-		};
-
-		return {
-			onState: (next) => {
-				if (!isCurrent()) return;
-				const flags = subagentStateFlags(next);
-				if (next.replaying || flags.unknown) {
-					childConv.subagentStreaming = false;
-					childConv.subagentState = "unknown";
-					childConv.subagentUnknown = true;
-				} else {
-					childConv.subagentStreaming = flags.streaming;
-					childConv.subagentState = flags.state;
-					childConv.subagentUnknown = false;
-					if (flags.error) childConv.subagentError = flags.error;
-					if (flags.state === "canceled") childConv.subagentCanceled = true;
-				}
-				if (next.title?.trim()) childConv.title = next.title.trim();
-				if (next.capabilities) childConv.subagentCancelable = Boolean(next.capabilities.cancel);
-				childConv.updatedAt = Date.now();
-				this.emitConversations();
-				if (this.activeConvId === childConv.id) this.flushSnapshot();
-				// 重放里的 idle 是历史状态，不能据此结算卡片；真正的当前状态在 load 响应之后。
-				if (!flags.streaming && !next.replaying) {
-					if (card && !card.replied) card.finish(lastText || undefined, flags.error);
-					assistantMsg = null;
-					lastText = "";
-				}
-			},
-			onTextDelta: (delta) => {
-				if (!isCurrent() || !delta) return;
-				lastText += delta;
-				const message = ensureAssistant();
-				const last = message.content.at(-1);
-				if (last?.type === "text") (last as UiTextBlock).text += delta;
-				else message.content.push({ type: "text", text: delta });
-				touch();
-			},
-			onThinkingDelta: (delta) => {
-				if (!isCurrent() || !delta) return;
-				const message = ensureAssistant();
-				const last = message.content.at(-1);
-				if (last?.type === "thinking") (last as { thinking: string }).thinking += delta;
-				else message.content.push({ type: "thinking", thinking: delta });
-				touch();
-			},
-			onToolStart: (callId, toolName, args) => {
-				if (!isCurrent() || !callId || startedTools.has(callId)) return;
-				startedTools.add(callId);
-				ensureAssistant().content.push(makeToolCallBlock(callId, toolName, args));
-				touch();
-			},
-			onToolArgs: (callId, args) => {
-				if (!isCurrent() || !callId) return;
-				if (applyToolCallArgs(assistantMsg?.content, callId, args)) touch();
-			},
-			// 子会话目前只保留最终输出；声明该方法避免驱动把每个 partial update 当成新的
-			// tool_call（那会重复调用 onToolStart）。
-			onToolUpdate: () => {},
-			onToolEnd: (callId, result) => {
-				if (!isCurrent() || !callId || endedTools.has(callId)) return;
-				endedTools.add(callId);
-				if (!startedTools.has(callId)) {
-					startedTools.add(callId);
-					ensureAssistant().content.push(makeToolCallBlock(callId, "tool", undefined));
-				}
-				const text = result.output ?? result.error ?? "";
-				childConv.messages.push({
-					id: `t-${callId}`,
-					role: "toolResult",
-					toolCallId: callId,
-					content: text ? [{ type: "text", text }] : [],
-					isError: Boolean(result.error),
-					timestamp: Date.now(),
-				});
-				touch();
-			},
-			onMessage: (message) => {
-				if (!isCurrent()) return;
-				const text = subagentContentText(message.content);
-				const mySession = info.sessionId;
-				const sender = message.senderSessionId;
-				const recipient = message.recipientSessionId;
-				if (recipient === mySession && sender !== mySession) {
-					// 这是父会话发来的委派 prompt（或 steer），在子转录里开一个新回合。
-					if (!text) return;
-					childConv.messages.push({
-						id: `u-${Date.now()}-${randomUUID().slice(0, 6)}`,
-						role: "user",
-						content: [{ type: "text", text }],
-						timestamp: Date.now(),
-					});
-					if (!childConv.subagentPrompt) childConv.subagentPrompt = text;
-					assistantMsg = null;
-					lastText = "";
-					touch();
-					return;
-				}
-				if (sender === mySession && recipient) {
-					childCards.get(recipient)?.setPrompt(text);
-					return;
-				}
-				if (recipient === mySession && sender) {
-					childCards.get(sender)?.reply(text);
-				}
-			},
-			onSubagentSpawned: (next) => {
-				if (!isCurrent()) return undefined;
-				const grandConv = this.ensureAcpSubagentConversation(childConv, next);
-				// 子会话在重放前已被清空并重建，所以重放时补卡片不会重复；主会话则由上方
-				// 的 root 分支跳过，因为它的历史已经在 keel 自己的转录里。
-				const grandCard = makeAcpSubagentCard(host, grandConv.id, next);
-				childCards.set(next.sessionId, grandCard);
-				return this.createAcpSubagentSink(grandConv, next, isCurrent, grandCard);
-			},
-		};
+		this.acpHostCache = host;
+		return host;
 	}
 
 	/**
@@ -5164,162 +4739,7 @@ export class UniversalSession implements DispatchSession {
 	private activateConversation(conv: UniversalConversation): void {
 		this.conversations.set(conv.id, conv);
 		this.activeConvId = conv.id;
-		this.scheduleAcpReplay(conv.id);
-	}
-
-	/** Native child conversation ids the saved root transcript's synthesized cards point at. */
-	private expectedAcpChildConvIds(conv: UniversalConversation): Set<string> {
-		const ids = new Set<string>();
-		for (const message of conv.messages) {
-			for (const block of message.content) {
-				if (block.type !== "toolCall" || block.name !== CONVERSATION_TOOL_NAME) continue;
-				const text = block.argumentsText;
-				if (typeof text !== "string" || !text.includes("acp-sa-")) continue;
-				try {
-					const args = JSON.parse(text) as { convId?: unknown };
-					if (typeof args.convId === "string" && args.convId.startsWith("acp-sa-")) ids.add(args.convId);
-				} catch {}
-			}
-		}
-		return ids;
-	}
-
-	private scheduleAcpReplay(convId: string): void {
-		if (this.disposed) return;
-		if (this.acpReplayTimer) clearTimeout(this.acpReplayTimer);
-		this.acpReplayPending = convId;
-		this.acpReplayTimer = setTimeout(() => {
-			this.acpReplayTimer = null;
-			const id = this.acpReplayPending;
-			this.acpReplayPending = null;
-			if (id) this.maybeReplayAcpSubagents(id);
-		}, 250);
-		this.acpReplayTimer.unref?.();
-	}
-
-	/**
-	 * A historical root conversation references native child rows that no longer exist in
-	 * memory (children are ephemeral). Rebuild them once from `session/load` replay, without
-	 * starting a prompt turn. Skipped while the conversation runs, when the rows are still
-	 * live, when the engine is not ACP, and after one successful/failed attempt per session.
-	 */
-	private maybeReplayAcpSubagents(convId: string): void {
-		if (this.disposed) return;
-		const conv = this.conversations.get(convId);
-		if (!conv || conv.isSubagent || !conv.driverSessionId) return;
-		if (this.activeTurns.has(conv.id)) return;
-		const expected = this.expectedAcpChildConvIds(conv);
-		if (expected.size === 0) return;
-		for (const id of expected) {
-			if (this.conversations.has(id)) return; // rows are still live: nothing to rebuild
-		}
-		const key = `${conv.id}:${conv.driverSessionId}`;
-		if (this.acpReplayInFlight.has(key) || this.acpReplayAttempts.has(key)) return;
-		const known = this.conversationDrivers.get(conv.id) ?? this.driver;
-		if (known.capabilities.supportsSubagents !== true) return;
-		const driver = this.conversationDriver(conv);
-		if (driver.capabilities.supportsSubagents !== true) return;
-		const isCurrent = () => !this.disposed && this.conversations.has(conv.id);
-		const sink: AgentEventSink = {
-			onTextDelta: () => {},
-			onThinkingDelta: () => {},
-			onToolStart: () => {},
-			onToolUpdate: () => {},
-			onToolEnd: () => {},
-			onTurnComplete: () => {},
-			onError: () => {},
-			supportsApproval: false,
-			onSubagentReset: () => {
-				if (isCurrent()) this.removeAcpSubagentConversations(conv.id);
-			},
-			onSubagentSpawned: (info) => {
-				if (!isCurrent()) return undefined;
-				const childConv = this.ensureAcpSubagentConversation(conv, info);
-				return this.createAcpSubagentSink(childConv, info, isCurrent, null);
-			},
-			// The root transcript is keel's own store; replay views must not duplicate it.
-			onSubagentMessage: () => {},
-		};
-		const replay = driver.replaySession?.(conv.driverSessionId, sink);
-		if (!replay) return;
-		this.acpReplayAttempts.add(key);
-		this.acpReplayInFlight.add(key);
-		const tracked = replay
-			.then((ok) => {
-				this.acpReplayInFlight.delete(key);
-				if (ok) {
-					this.emitConversations();
-					this.flushSnapshot();
-					return;
-				}
-				this.acpReplayAttempts.delete(key);
-				this.removeAcpSubagentConversations(conv.id);
-			})
-			.catch(() => {
-				this.acpReplayInFlight.delete(key);
-				this.acpReplayAttempts.delete(key);
-				this.removeAcpSubagentConversations(conv.id);
-			})
-			.finally(() => {
-				if (this.acpReplayPromises.get(conv.id) === tracked) this.acpReplayPromises.delete(conv.id);
-			});
-		this.acpReplayPromises.set(conv.id, tracked);
-	}
-
-	/** Discard the in-memory children of a conversation before its history is replayed. */
-	private removeAcpSubagentConversations(rootConvId: string): void {
-		const remove = new Set<string>();
-		let changed = true;
-		while (changed) {
-			changed = false;
-			for (const conv of this.conversations.values()) {
-				if (!conv.subagentParentId || remove.has(conv.id)) continue;
-				if (conv.subagentParentId === rootConvId || remove.has(conv.subagentParentId)) {
-					remove.add(conv.id);
-					changed = true;
-				}
-			}
-		}
-		if (remove.size === 0) return;
-		for (const id of remove) {
-			this.conversations.delete(id);
-			this.uiBridge.release(id);
-		}
-		// 不走 `activateConversation`：这里是重放/新回合开始前的清场，再排一次重放只会自己打自己。
-		if (remove.has(this.activeConvId)) this.activeConvId = rootConvId;
-		this.emitConversations();
-		this.flushSnapshot();
-	}
-
-	/** The turn ended while a native child still streamed: do not present it as live. */
-	private markAcpSubagentDescendantsUnknown(rootConvId: string): void {
-		const descendants = new Set<string>();
-		let changed = true;
-		while (changed) {
-			changed = false;
-			for (const conv of this.conversations.values()) {
-				if (!conv.subagentParentId || descendants.has(conv.id)) continue;
-				if (conv.subagentParentId === rootConvId || descendants.has(conv.subagentParentId)) {
-					descendants.add(conv.id);
-					changed = true;
-				}
-			}
-		}
-		let touched = false;
-		for (const id of descendants) {
-			const conv = this.conversations.get(id);
-			// 只处理 ACP 原生子会话；pi 引擎的子代理是独立 driver，可能比父回合活得更久。
-			if (!conv?.subagentStreaming || !conv.subagentReadOnly) continue;
-			conv.subagentStreaming = false;
-			conv.subagentState = "unknown";
-			conv.subagentUnknown = true;
-			conv.updatedAt = Date.now();
-			touched = true;
-		}
-		if (touched) {
-			this.emitConversations();
-			this.flushSnapshot();
-		}
+		scheduleAcpReplay(this.acpHost(), conv.id);
 	}
 
 	/**
@@ -5458,7 +4878,7 @@ export class UniversalSession implements DispatchSession {
 			lang: this.lang as ServerLang,
 			engine: this.engine,
 			template,
-			liveCount: this.getLiveSubagentsCount(),
+			liveCount: getLiveSubagentsCount(this.acpHost()),
 			maxLive: Number(process.env.KEEL_MAX_SUBAGENTS) || 8,
 		});
 		if (!plan.ok) throw new Error(plan.error);
@@ -5712,7 +5132,7 @@ export class UniversalSession implements DispatchSession {
 					conv.stats.cost += this.settleTurnCost(conv, subDriver, meta);
 				}
 				// 落盘前先把中断留下的孤儿 toolCall 补成终态（#1113）：左栏与工卡不能对不上。
-				this.closeOrphanToolCalls(conv, assistantMsg.id);
+				closeOrphanToolCalls(conv, assistantMsg.id);
 				if (!conv.isEphemeral) {
 					this.store.queueWrite(cwd, conv);
 				}
@@ -5731,7 +5151,7 @@ export class UniversalSession implements DispatchSession {
 				conv.subagentStreaming = false;
 				conv.subagentState = "done";
 				conv.updatedAt = Date.now();
-				this.closeOrphanToolCalls(conv, assistantMsg.id);
+				closeOrphanToolCalls(conv, assistantMsg.id);
 				if (!conv.isEphemeral) {
 					this.store.queueWrite(cwd, conv);
 				}
@@ -6040,11 +5460,11 @@ export class UniversalSession implements DispatchSession {
 	dispose(): void {
 		this.disposed = true;
 		this.clearDetachGrace();
-		if (this.acpReplayTimer) {
-			clearTimeout(this.acpReplayTimer);
-			this.acpReplayTimer = null;
+		if (this.acpReplay.timer) {
+			clearTimeout(this.acpReplay.timer);
+			this.acpReplay.timer = null;
 		}
-		this.acpReplayPending = null;
+		this.acpReplay.pending = null;
 		for (const item of this.askWaiter.list()) {
 			this.askWaiter.cancelConversation(item.conversationId, "Session disposed");
 		}

@@ -3,6 +3,11 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, ex
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+
+/**
+ * 这些用例每条都要真起 `git` 子进程（init / add / commit / ls-tree）：全量并行（8 fork）时会把
+ * 写死的 20s 预算拖爆（实测假红）。统一交给 `vitest.config.ts` 的全局软上限（60s），别再压更紧。
+ */
 import {
 	createWorkspaceSnapshot,
 	findMatchingWorkspaceSnapshot,
@@ -105,7 +110,7 @@ describe("工作区版本影子快照与双向联动回滚 (Dual-State Rollback)
 		expect(readFileSync(join(testDir, "file1.txt"), "utf8").replace(/\r\n/g, "\n")).toBe("hello v1\n");
 		expect(readFileSync(join(testDir, "file2.txt"), "utf8").replace(/\r\n/g, "\n")).toBe("config v1\n");
 		expect(existsSync(join(testDir, "untracked.txt"))).toBe(false);
-	}, 20000);
+	});
 
 	it("快照只覆盖 cwd 子树：子目录快照的顶层只有该子目录", async () => {
 		copyGitRepo();
@@ -128,7 +133,7 @@ describe("工作区版本影子快照与双向联动回滚 (Dual-State Rollback)
 
 		const snapA = git(["show", `${snapshot}:proj/a.txt`]);
 		expect(snapA.replace(/\r\n/g, "\n")).toBe("a v1\n");
-	}, 20000);
+	});
 
 	it("子目录 cwd 的还原只影响该子树，兄弟目录与仓库根不受影响", async () => {
 		copyGitRepo();
@@ -170,7 +175,7 @@ describe("工作区版本影子快照与双向联动回滚 (Dual-State Rollback)
 
 		const indexFiles = git(["ls-files"]).trim().split("\n").sort();
 		expect(indexFiles).toEqual(["other/keep.txt", "proj/a.txt", "proj/b.txt", "root.txt"]);
-	}, 20000);
+	});
 
 	it("嵌套子目录 cwd 的还原同样只作用于该深层子树", async () => {
 		copyGitRepo();
@@ -196,7 +201,7 @@ describe("工作区版本影子快照与双向联动回滚 (Dual-State Rollback)
 		expect(readFileSync(join(testDir, "proj", "sibling.txt"), "utf8").replace(/\r\n/g, "\n")).toBe(
 			"sibling v2 TOUCHED\n",
 		);
-	}, 20000);
+	});
 
 	it("空子目录快照在有新增文件后能够安全还原为空", async () => {
 		copyGitRepo();
@@ -217,7 +222,7 @@ describe("工作区版本影子快照与双向联动回滚 (Dual-State Rollback)
 		expect(res.error).toBeUndefined();
 		expect(res.success).toBe(true);
 		expect(existsSync(join(subDir, "created.txt"))).toBe(false);
-	}, 20000);
+	});
 
 	it("空仓库根目录快照在有新增文件后能够安全还原为空", async () => {
 		copyGitRepo();
@@ -232,7 +237,7 @@ describe("工作区版本影子快照与双向联动回滚 (Dual-State Rollback)
 		expect(res.error).toBeUndefined();
 		expect(res.success).toBe(true);
 		expect(existsSync(join(testDir, "created.txt"))).toBe(false);
-	}, 20000);
+	});
 
 	it("种入真实 index 后仍只快照 cwd 子树，且不改用户暂存区", async () => {
 		copyGitRepo();
@@ -260,7 +265,7 @@ describe("工作区版本影子快照与双向联动回滚 (Dual-State Rollback)
 
 		const staged = git(["diff", "--cached", "--name-only"]).trim();
 		expect(staged).toBe("other/staged.txt");
-	}, 20000);
+	});
 
 	it("probeGitRepo 一次性获取 gitDir、indexFile 与 prefix", async () => {
 		copyGitRepo();
@@ -301,7 +306,7 @@ describe("工作区版本影子快照与双向联动回滚 (Dual-State Rollback)
 
 		const snap3 = await createWorkspaceSnapshot(testDir);
 		expect(snap3).toBe(snap2);
-	}, 20000);
+	});
 
 	it("影子 index 缓存损坏时自动回退兜底，不阻断快照生成", async () => {
 		clearWorkspaceSnapshotCaches();
@@ -317,7 +322,7 @@ describe("工作区版本影子快照与双向联动回滚 (Dual-State Rollback)
 
 		const snap = await createWorkspaceSnapshot(testDir);
 		expect(snap).toBeTruthy();
-	}, 20000);
+	});
 
 	it("readWorkspaceSnapshotsFromSession 与 appendWorkspaceSnapshotToSession 编解码持久化", () => {
 		const mockEntries: unknown[] = [];

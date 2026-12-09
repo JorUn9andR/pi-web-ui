@@ -1,9 +1,9 @@
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { runProcess } from "../run-process.js";
 import type { EmbeddingProvider } from "./types.js";
 
 /**
@@ -126,22 +126,16 @@ export async function installLocalEmbeddingRuntime(dataDir: string): Promise<voi
 	const runtimeDir = localEmbeddingRuntimeDir(dataDir);
 	await mkdir(runtimeDir, { recursive: true });
 	const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-	await new Promise<void>((resolveInstall, rejectInstall) => {
-		const child = spawn(
-			npmCmd,
-			["install", "--no-save", "--no-audit", "--no-fund", "--prefix", runtimeDir, "@huggingface/transformers"],
-			{ stdio: ["ignore", "pipe", "pipe"] },
-		);
-		let stderr = "";
-		child.stderr.on("data", (d) => {
-			stderr += String(d);
-		});
-		child.on("error", (err) => rejectInstall(err));
-		child.on("close", (code) => {
-			if (code === 0) resolveInstall();
-			else rejectInstall(new Error(`npm install @huggingface/transformers failed (${code}): ${stderr.slice(-400)}`));
-		});
+	// 走子进程出口一（npm 安装是慢命令：等 close、收输出、Windows 上不弹黑窗），
+	// 不再自己 spawn 一遍 stdio/信号收集；stderr 尾部仍原样带进错误信息。
+	const res = await runProcess({
+		cmd: npmCmd,
+		args: ["install", "--no-save", "--no-audit", "--no-fund", "--prefix", runtimeDir, "@huggingface/transformers"],
+		maxBytes: 64 * 1024,
 	});
+	if (res.spawnError) throw new Error(`npm install @huggingface/transformers failed: ${res.spawnError}`);
+	if (res.code !== 0)
+		throw new Error(`npm install @huggingface/transformers failed (${res.code}): ${res.stderr.slice(-400)}`);
 }
 
 type FeatureExtractionPipeline = (

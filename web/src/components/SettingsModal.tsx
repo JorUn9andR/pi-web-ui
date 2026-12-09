@@ -61,6 +61,18 @@ const ApprovalRulesTab = lazy(() =>
 );
 const PresetShareModal = lazy(() => import("./PresetShareModal").then((m) => ({ default: m.PresetShareModal })));
 
+/**
+ * 设置面板的引擎分支判定（唯一一处）：keel 与 pi 是同一套设置分区（同一 SDK、界面同形），
+ * 所以比较前先把 keel 归一成 pi——分区与导航只认这三个布尔量，不会两处走岔。
+ */
+function engineBranches(appEngine: string): { isClaude: boolean; isCodex: boolean; isPi: boolean } {
+	const engine = appEngine === "keel" ? "pi" : appEngine;
+	const isClaude = engine === "claude";
+	const isCodex = engine === "codex";
+	const isPi = engine === "pi";
+	return { isClaude, isCodex, isPi };
+}
+
 export function SettingsModal({ chat, ...props }: SettingsModalProps) {
 	const managedChat = useMemo(
 		() => ({
@@ -115,9 +127,7 @@ function LoadedSettingsModal({
 	} = useSettingsSync(serverSettings, (patch) => appSend({ type: "set_settings", ...patch } as never));
 	const { engine, managed } = useAppGlobals();
 	const engines = useEngineStatuses();
-	const isClaude = engine === "claude";
-	const isCodex = engine === "codex";
-	const isPi = engine === "pi" || engine === "keel";
+	const { isClaude, isCodex, isPi } = engineBranches(engine);
 	const defaultTab: SettingsTab = isPi ? "prompt" : "models";
 	const [tab, setTab] = useState<SettingsTab>(initialSection ?? defaultTab);
 	const modalRef = useRef<HTMLDivElement>(null);
@@ -187,6 +197,12 @@ function LoadedSettingsModal({
 	const pluginUpdates = chat.pluginUpdates;
 	const hasBuiltinPluginUpdate = Object.values(pluginUpdates ?? {}).some((u) => u.updatable && (u.builtin ?? false));
 	const hasAnyPluginUpdate = Object.values(pluginUpdates ?? {}).some((u) => u.updatable);
+	/**
+	 * 插件文件换了但内核没重载（`staleVersion`）：也要点红点。两种情况对用户是同一件事——
+	 * 「这里的代码不是正在跑的那份」，都得重启服务才生效。
+	 */
+	const hasStalePluginCode = (chat.plugins ?? []).some((p) => Boolean(p.staleVersion));
+	const hasPluginAttention = hasBuiltinPluginUpdate || hasAnyPluginUpdate || hasStalePluginCode;
 	const inDesktopShell = isDesktopShell();
 
 	const [tabSearchQuery, setTabSearchQuery] = useState("");
@@ -223,7 +239,7 @@ function LoadedSettingsModal({
 		settings,
 		chat,
 		disabledToolsCount,
-		hasPluginUpdate: hasBuiltinPluginUpdate || hasAnyPluginUpdate,
+		hasPluginUpdate: hasPluginAttention,
 		tabSearchQuery,
 	});
 
@@ -577,7 +593,7 @@ function LoadedSettingsModal({
 											settings={settings}
 											chat={chat}
 											managed={managed}
-											hasPluginUpdate={hasBuiltinPluginUpdate || hasAnyPluginUpdate}
+											hasPluginUpdate={hasPluginAttention}
 											pageEntries={uiSlots["settings.pages"]}
 											onPatch={setPartial}
 											onRunTerminalCommand={runTerminalCommand}

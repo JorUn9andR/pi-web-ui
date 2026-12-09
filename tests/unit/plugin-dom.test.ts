@@ -60,7 +60,7 @@ describe("PluginDomConsent", () => {
 	it("坏 JSON 当空表（不崩、不回写清空）", () => {
 		writeFileSync(join(dir, "plugin-dom.json"), "{oops", "utf8");
 		expect(new PluginDomConsent(dir).list()).toEqual([]);
-		rmSync(dir, { recursive: true, force: true });
+		rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	});
 });
 
@@ -86,7 +86,9 @@ describe("PluginManager 集成：scan 标记 + 门禁 + 授权", () => {
 
 	afterEach(async () => {
 		await mgr.dispose();
-		rmSync(pdir, { recursive: true, force: true });
+		// 临时目录会被 PluginManager 的异步落盘/杀毒软件短暂占着：沿用仓库统一的删除退避口径，
+		// 否则全量并行时会偶发 ENOTEMPTY/EBUSY，表现成「上一个用例的断言失败」。
+		rmSync(pdir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	});
 
 	it("未授权：scan 标 wantsDom + 置灰 error，门禁拦 bundle", async () => {

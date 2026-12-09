@@ -100,7 +100,9 @@ beforeEach(() => {
 afterEach(async () => {
 	vi.restoreAllMocks();
 	await mgr.dispose();
-	rmSync(dir, { recursive: true, force: true });
+	// 与仓库其他临时目录同一口径：dispose 之后的异步落盘 / 杀毒软件可能短暂占着目录，
+	// 删除带退避，否则全量并行时会偶发 ENOTEMPTY 并被算到刚跑完的那个用例头上。
+	rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
 describe("requires 语义判定", () => {
@@ -171,7 +173,7 @@ describe("requires 语义判定", () => {
 		await load("prov", { permissions: ["tools"] });
 		const h0 = await load("cons", { permissions: ["tools"], requires: { plugins: ["prov"] } });
 		expect(h0).toBeTruthy();
-		rmSync(join(dir, "plugins", "prov"), { recursive: true, force: true });
+		rmSync(join(dir, "plugins", "prov"), { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 		await mgr.ensureLoaded();
 		expect(await infoOf("prov")).toBeUndefined();
 		const cons = await infoOf("cons");

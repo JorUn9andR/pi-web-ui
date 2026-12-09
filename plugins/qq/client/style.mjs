@@ -40,8 +40,11 @@ export const QQ_CSS = `
   outline: none;
   display: flex;
   flex-direction: column;
-  width: min(880px, 100%);
-  max-height: min(760px, 100%);
+  /* 宽度按**视口**算，不按父级：bare 外壳的 .modal 是 width:auto（收缩包裹），
+     只要里面有一个不肯收缩的块，整个弹窗就会被撑到超过视口，居中之后左右一起被切
+     ——这就是「有对话记录时工作台跑偏」的根因。 */
+  width: min(880px, calc(100vw - 32px));
+  max-height: min(760px, calc(100vh - 32px));
   border-radius: var(--qq-radius-xl);
   background: var(--qq-surface);
   backdrop-filter: var(--qq-glass);
@@ -202,6 +205,23 @@ export const QQ_CSS = `
   transition: background 200ms var(--qq-ease);
 }
 .qq-recent-list > div:hover { background: var(--qq-surface-1); }
+
+/* 最近对话行：小屏/长 openid/长路径都必须能收缩。
+   以前这里是行内 min-width:200px + nowrap，宽度下限把 bare 弹窗顶宽 → 面板跑偏。 */
+.qq-recent-item { justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.qq-recent-main { flex: 1 1 240px; min-width: 0; }
+.qq-recent-meta {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 11px; color: var(--text-faint);
+  margin-bottom: 4px; min-width: 0; overflow: hidden;
+}
+/* 三段（openid · 时间 · 会话）各自省略，谁也不许把行撑宽 */
+.qq-recent-meta > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qq-recent-meta code { max-width: 42%; }
+.qq-recent-text {
+  font-size: 12.5px; color: var(--text-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 /* ── 底栏 ── */
 .qq-foot {

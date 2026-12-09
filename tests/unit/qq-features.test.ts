@@ -1968,3 +1968,154 @@ describe("QQ 群全量消息下的 @ 过滤", () => {
 		expect(chat.mock.calls[0]?.[0]).toMatchObject({ text: "【小明】看下这个" });
 	});
 });
+
+/**
+ * 真实事件形状的回归守卫（issue：私聊白名单已放行，机器人却一条都不回）。
+ *
+ * 宿主 `chatFromPlugin` 回的 `runId`（`pr-…`）是**插件侧关联句柄**；真正的 `PluginRunEvent`
+ * 由引擎发出，只带 `conversationId` / `clientId` / `sessionId`（pi 引擎连 `runId` 都没有，
+ * universal 引擎带的是**它自己的**轮次 id）。以前路由逻辑把 `pr-…` 当成运行身份铺进
+ * `pendingRuns` / `runIdIndex`，于是真实事件永远匹配不回来：消息进来、白名单放行、
+ * 起轮成功，然后**所有事件被静默丢掉**——不回包，也没有任何 warn 日志。
+ */
+describe("QQ 真实事件形状（无插件侧 runId）", () => {
+	function makeRealisticBridge() {
+		const accountId = peerAccountId("dm:u1");
+		const receipt = {
+			conversationId: "c-real-1",
+			clientId: `plugin:qq:${accountId}`,
+			sessionId: "/data/keel/sessions/2026-12-09T09-00-00-abc.jsonl",
+			runId: "pr-8f2a1c", // 插件侧句柄：事件里永远不会出现
+		};
+		const chat = vi.fn(async () => receipt);
+		const bridge = new QqBotBridge({
+			host: { chat },
+			getConfig: () => ({ allowAllSenders: true }),
+		});
+		const reply = vi.fn(async (_target: Record<string, unknown>, _text: string) => {});
+		bridge.replyMessage = reply;
+		/**
+		 * 引擎侧真实事件：没有插件侧 runId。注意 `sessionId` 与 receipt 的**不同形**——
+		 * receipt 给的是会话文件路径（`conv.meta.sessionFile`），SDK 事件给的是 `manager.getSessionId()`。
+		 */
+		const engineEvent = (type: string, extra: Record<string, unknown> = {}) => ({
+			type,
+			conversationId: receipt.conversationId,
+			clientId: receipt.clientId,
+			sessionId: "3f6c1d20-sdk-session-id",
+			at: Date.now(),
+			...extra,
+		});
+		return { bridge, chat, reply, engineEvent };
+	}
+
+	it("私聊一轮：run_start → message → run_end 能回包", async () => {
+		const { bridge, reply, engineEvent } = makeRealisticBridge();
+		try {
+			await bridge.driveAuthor("u1", "你好", { userOpenid: "u1" });
+			await bridge.handleRunEvent(engineEvent("run_start"));
+			await bridge.handleRunEvent(
+				engineEvent("message", { message: { role: "assistant", content: "你好呀，我是 keel" } }),
+			);
+			await bridge.handleRunEvent(engineEvent("run_end"));
+			expect(reply).toHaveBeenCalledTimes(1);
+			expect(reply.mock.calls[0][1]).toBe("你好呀，我是 keel");
+			expect(bridge.pendingRuns.size).toBe(0);
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("universal 引擎带自己的 runId 时也能回包（用会话身份归属，不拿宿主句柄比对）", async () => {
+		const { bridge, reply, engineEvent } = makeRealisticBridge();
+		try {
+			await bridge.driveAuthor("u1", "你好", { userOpenid: "u1" });
+			await bridge.handleRunEvent(engineEvent("run_start", { runId: "run-engine-1" }));
+			await bridge.handleRunEvent(
+				engineEvent("message", { runId: "run-engine-1", message: { role: "assistant", content: "回答" } }),
+			);
+			await bridge.handleRunEvent(engineEvent("run_end", { runId: "run-engine-1" }));
+			expect(reply).toHaveBeenCalledTimes(1);
+			expect(reply.mock.calls[0][1]).toBe("回答");
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("同一会话里迟到的旧轮事件不许投给新的一轮", async () => {
+		const { bridge, reply, engineEvent } = makeRealisticBridge();
+		try {
+			await bridge.driveAuthor("u1", "第一轮", { userOpenid: "u1" });
+			await bridge.handleRunEvent(engineEvent("run_start", { runId: "run-engine-1" }));
+			await bridge.handleRunEvent(engineEvent("run_end", { runId: "run-engine-1" }));
+			reply.mockClear();
+			await bridge.driveAuthor("u1", "第二轮", { userOpenid: "u1" });
+			await bridge.handleRunEvent(engineEvent("run_start", { runId: "run-engine-2" }));
+			// 上一轮的迟到事件（runId 属于已结束的那一轮）不许混进这一轮
+			await bridge.handleRunEvent(
+				engineEvent("message", { runId: "run-engine-1", message: { role: "assistant", content: "旧答案" } }),
+			);
+			await bridge.handleRunEvent(
+				engineEvent("message", { runId: "run-engine-2", message: { role: "assistant", content: "新答案" } }),
+			);
+			await bridge.handleRunEvent(engineEvent("run_end", { runId: "run-engine-2" }));
+			expect(reply.mock.calls.map((call: any[]) => call[1])).toEqual(["新答案"]);
+		} finally {
+			await bridge.stop();
+		}
+	});
+});
+
+/**
+ * 端到端：**真实**引擎事件发射器（`subscribePluginSessionEvents`）→ **真实** QQ 桥接。
+ *
+ * 这条用例存在的理由：前面那些用例里的"引擎事件"都是手写的，形状一旦写错（多带一个
+ * `runId`、`sessionId` 恰好与 receipt 同形）就会替产品掩盖真 bug —— QQ「一条都不回」
+ * 正是这样活了很久。这里两边都是产品代码，事件形状由发射器说了算。
+ */
+describe("真实发射器 → QQ 桥接（端到端）", () => {
+	it("pi 引擎一轮：agent_start / agent_end 能变成 QQ 回包", async () => {
+		const { subscribePluginSessionEvents } = await import("../../packages/keel/src/app/plugin-engine-hooks.js");
+		const accountId = peerAccountId("dm:u9");
+		const conv = { id: "c-e2e", meta: {} } as any;
+		const chat = vi.fn(async () => ({
+			conversationId: conv.id,
+			clientId: `plugin:qq:${accountId}`,
+			// 真实口味：新会话还没有会话文件时，宿主回的是 conversationId
+			sessionId: conv.id,
+			runId: "pr-e2e",
+		}));
+		const bridge = new QqBotBridge({ host: { chat }, getConfig: () => ({ allowAllSenders: true }) });
+		const reply = vi.fn(async (_target: Record<string, unknown>, _text: string) => {});
+		bridge.replyMessage = reply;
+
+		let emit: ((ev: any) => void) | null = null;
+		const session = {
+			subscribe: (fn: (ev: any) => void) => {
+				emit = fn;
+				return () => {};
+			},
+			getLastAssistantText: () => "你好呀，我是 keel",
+		};
+		const off = subscribePluginSessionEvents({
+			session,
+			conv,
+			clientId: `plugin:qq:${accountId}`,
+			// SDK 侧的会话 id 与上面的 receipt 不同形（真实现就是两套值）
+			sessionId: "sdk-session-xyz",
+			onChange: () => {},
+			onRunEvent: (ev) => void bridge.handleRunEvent(ev),
+		});
+		try {
+			await bridge.driveAuthor("u9", "你好", { userOpenid: "u9" });
+			emit!({ type: "agent_start" });
+			emit!({ type: "agent_end" });
+			expect(reply).toHaveBeenCalledTimes(1);
+			expect(reply.mock.calls[0][1]).toBe("你好呀，我是 keel");
+			expect(bridge.pendingRuns.size).toBe(0);
+		} finally {
+			off();
+			await bridge.stop();
+		}
+	});
+});

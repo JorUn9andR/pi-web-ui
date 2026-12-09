@@ -72,3 +72,48 @@ describe("QQ 工作台挂载面", () => {
 		cleanup?.();
 	});
 });
+
+/**
+ * 「有对话记录时工作台跑偏」的回归守卫（issue：面板被切在左/右）。
+ *
+ * 根因是布局口径，不是数据：宿主给插件弹窗的是 **bare 外壳**（`.modal` 是 `width:auto`，
+ * 收缩包裹、原本 `max-width:none`），只要里面有一个不肯收缩的块（行内 `min-width:200px`、
+ * 长 openid / 长路径 nowrap），弹窗就会被撑到超过视口，居中之后两边被切。
+ * 真实浏览器实测（920/700/560 视口）：旧口径在 560px 下弹窗宽 701px（超视口 141px）。
+ *
+ * 因此两件事都钉住：面板宽度必须按**视口**算（不依赖父级），行内容必须能收缩。
+ */
+describe("QQ 工作台布局不越界", () => {
+	const readFile = (rel: string): string => {
+		const { readFileSync } = require("node:fs") as typeof import("node:fs");
+		const { join } = require("node:path") as typeof import("node:path");
+		return readFileSync(join(__dirname, "../..", rel), "utf8");
+	};
+
+	it("面板宽度按视口算，不靠父级 shrink-to-fit", async () => {
+		const { QQ_CSS } = (await import("../../plugins/qq/client/style.mjs")) as { QQ_CSS: string };
+		expect(QQ_CSS, "面板宽度必须留出视口余量").toMatch(/width:\s*min\(880px,\s*calc\(100vw - 32px\)\)/);
+		expect(QQ_CSS, "最大高度同理").toMatch(/max-height:\s*min\(760px,\s*calc\(100vh - 32px\)\)/);
+	});
+
+	it("最近对话行的伸缩约束住在 CSS 单源里，不再用行内 min-width 撑宽面板", async () => {
+		const { QQ_CSS } = (await import("../../plugins/qq/client/style.mjs")) as { QQ_CSS: string };
+		for (const selector of [".qq-recent-item", ".qq-recent-main", ".qq-recent-meta", ".qq-recent-text"]) {
+			expect(QQ_CSS, `缺 ${selector} 的约束`).toContain(selector);
+		}
+		expect(QQ_CSS).toMatch(/\.qq-recent-main\s*\{[^}]*min-width:\s*0/);
+		// 行内宽度下限会把 bare 弹窗顶宽（就是这次的 bug）：只查真正下发的 cssText，注释里提到不算
+		const entry = readFile("plugins/qq/client/entry.mjs");
+		expect(entry).not.toMatch(/cssText\s*=\s*"[^"]*min-width:\s*200px/);
+		for (const cls of ["qq-recent-item", "qq-recent-main", "qq-recent-meta", "qq-recent-text"]) {
+			expect(entry, `行上没有挂 ${cls}`).toContain(`"${cls}"`);
+		}
+	});
+
+	it("宿主侧 bare 弹窗也留在视口内（防御：别的插件同样会踩）", () => {
+		const css = readFile("web/src/styles/plugins-ui.css");
+		const bare = /\.modal\.plugin-modal-bare\s*\{([\s\S]*?)\}/.exec(css)?.[1] ?? "";
+		expect(bare).toMatch(/max-width:\s*calc\(100vw - 32px\)/);
+		expect(bare).toMatch(/max-height:\s*calc\(100vh - 32px\)/);
+	});
+});
