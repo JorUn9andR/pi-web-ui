@@ -236,6 +236,19 @@ export class WebUIContext {
 	}
 
 	/**
+	 * 某条对话（`null` = 全局）名下现在有多少条目 —— **不经投影**，供宿主自检 / 回归用。
+	 *
+	 * 这个数的不变量就是 issue #1130 的契约：它只随**写入**与**释放**（`releaseConversation` /
+	 * `dispose`）变，推帧 / 切会话 / 重连一律不减少它。
+	 */
+	entryCount(conversationId: string | null): number {
+		let count = 0;
+		for (const entry of this.widgets.values()) if (entry.convId === conversationId) count += 1;
+		for (const entry of this.statuses.values()) if (entry.convId === conversationId) count += 1;
+		return count;
+	}
+
+	/**
 	 * 只做**投影**：当前会话变了强制推一次（切到没有 widget 的会话也要把面板清空），否则重渲染可见条目、
 	 * 内容变了才发帧。
 	 *

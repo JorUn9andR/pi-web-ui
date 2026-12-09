@@ -326,6 +326,7 @@ describe("跨会话 widget / status 隔离（issue #952：切对话后还挂着�
 		h.ui.refresh();
 		h.ui.syncCurrent();
 		h.ui.refresh();
+		expect(h.ui.entryCount("conv-a")).toBe(2);
 		h.switchTo("conv-a");
 
 		expect(h.lastStatuses()).toEqual([{ key: "my-ext", text: "ready" }]);
