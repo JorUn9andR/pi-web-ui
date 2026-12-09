@@ -133,7 +133,7 @@ describe.skipIf(!hasGit)("组装项目（本地 file:// 仓库，零网络）", 
 		expect(onDefault.ok).toBe(true);
 		expect(existsSync(join(ws, "main", "feature-only.txt"))).toBe(false);
 		expect(readText(join(ws, "main", "base.txt"))).toBe("base\n");
-	}, 30000);
+	});
 
 	it("files 写入：自动建中间目录、内容逐字节正确", async () => {
 		const res = await createProject({
@@ -285,7 +285,7 @@ describe.skipIf(!hasGit)("失败即停（ok:false + 可读原因 + 保留日志�
 		const res = await createProject({ dir: ws, repos: [{ url, subdir: "sub" }] }, { gitTimeoutMs: 1 });
 		expect(res.ok).toBe(false);
 		expect(res.error).toContain("超时");
-	}, 30000);
+	});
 
 	it("files 条目数与单文件大小超限 → 拒绝", async () => {
 		const tooMany: Record<string, string> = {};

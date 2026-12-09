@@ -1012,5 +1012,5 @@ describe("defaultCheckGitExtension (issue #665)", () => {
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
-	}, 20_000);
+	});
 });
