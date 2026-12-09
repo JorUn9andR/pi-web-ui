@@ -203,6 +203,12 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 		}
 
 		if (att.uploadPath) {
+			let size = Number.isFinite(att.size) ? att.size : undefined;
+			if (size === undefined) {
+				try {
+					size = statSync(att.uploadPath).size;
+				} catch {}
+			}
 			out.push({
 				id: cardId,
 				role: "custom",
@@ -213,6 +219,8 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 					name: att.name || basename(att.uploadPath),
 					path: att.uploadPath,
 					mode: "reference",
+					...(size !== undefined ? { size } : {}),
+					upload: true,
 					isDir: false,
 				},
 			});
@@ -233,9 +241,12 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 		if (att.path) {
 			const isLines = att.mode === "lines" && att.lines;
 			let isDir = false;
+			let size: number | undefined;
 			try {
 				if (existsSync(att.path)) {
-					isDir = statSync(att.path).isDirectory();
+					const status = statSync(att.path);
+					isDir = status.isDirectory();
+					if (!isDir) size = status.size;
 				}
 			} catch {}
 			const text = isLines
@@ -254,6 +265,7 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 					name: att.name || basename(att.path),
 					path: att.path,
 					mode: isLines ? "lines" : "reference",
+					...(size !== undefined ? { size } : {}),
 					isDir,
 					...(isLines ? { startLine: att.lines!.start, endLine: att.lines!.end } : {}),
 				},

@@ -21,7 +21,22 @@ describe("uploads for native CLI engines", () => {
 		expect(att.uploadPath).toContain(join(dataDir, "uploads", "c1"));
 		expect(fs.readFileSync(att.uploadPath!, "utf8")).toBe("hello");
 		const [card] = createAttachmentUiMessages([att], 1);
-		expect(card.details).toMatchObject({ name: "notes.txt", path: att.uploadPath, mode: "reference" });
+		expect(card.details).toMatchObject({
+			name: "notes.txt",
+			path: att.uploadPath,
+			mode: "reference",
+			size: 5,
+			upload: true,
+		});
+	});
+
+	it("carries size for workspace file references so the card does not show an empty size", () => {
+		const cwd = fs.mkdtempSync(join(tmpdir(), "pi-univ-files-"));
+		dirs.push(cwd);
+		const file = join(cwd, "notes.md");
+		fs.writeFileSync(file, "hello");
+		const [card] = createAttachmentUiMessages([{ path: file, name: "notes.md", mode: "reference" }], 2);
+		expect(card.details).toMatchObject({ name: "notes.md", path: file, mode: "reference", size: 5 });
 	});
 
 	it("renders inline images as expandable image cards (not dead reference cards)", () => {
@@ -40,6 +55,25 @@ describe("uploads for native CLI engines", () => {
 		);
 		expect(bareCard.details).toMatchObject({ name: "a.jpg", mode: "image", size: 5 });
 		expect(bareCard.content).toEqual([{ type: "image", dataUrl: `data:image/jpeg;base64,${bare}` }]);
+	});
+
+	it("emits one previewable card per inline image, even with duplicate names", () => {
+		const a = Buffer.alloc(3, 1).toString("base64");
+		const b = Buffer.alloc(4, 2).toString("base64");
+		const cards = createAttachmentUiMessages(
+			[
+				{ path: "", name: "image.png", imageData: `data:image/png;base64,${a}` },
+				{ path: "", name: "image.png", imageData: `data:image/png;base64,${b}` },
+				{ path: "", name: "third.webp", imageData: `data:image/webp;base64,${a}` },
+				// 名字/扩展名不参与判定：有 imageData 就是图片卡。
+				{ path: "", name: "not-an-image.txt", imageData: `data:image/png;base64,${a}` },
+			],
+			7,
+		);
+		expect(cards).toHaveLength(4);
+		expect(new Set(cards.map((card) => card.id)).size).toBe(4);
+		expect(cards.map((card) => (card.details as { mode?: string }).mode)).toEqual(["image", "image", "image", "image"]);
+		expect(cards.map((card) => (card.details as { size?: number }).size)).toEqual([3, 4, 3, 3]);
 	});
 
 	it("keeps small supported images inline, turns oversized/unsupported ones into files", () => {
