@@ -105,6 +105,11 @@ export const ENV_SPECS: readonly EnvSpec[] = [
 	{ name: "PI_DEVICE_HUB_INSTANCE_ID", scope: "internal" },
 	{ name: "PI_DEVICE_HUB_PACKAGE_ROOT", scope: "internal" },
 	{ name: "PI_DEVICE_HUB_SERVICE_CONFIG", scope: "internal" },
+	{
+		name: "KEEL_ACP_SUBAGENT_CENSUS",
+		scope: "internal",
+		note: "回合收尾的原生子代理普查：设 1/true 时每回合输出一行 JSON 日志；默认静默，不面向部署方。",
+	},
 	{ name: "KEEL_ASSET_AUTO_MIRROR", scope: "internal" },
 	{ name: "KEEL_ASSET_MIRROR", scope: "internal" },
 	{ name: "KEEL_ASYNC_SESSION_OPEN", scope: "internal" },
@@ -129,6 +134,7 @@ export const ENV_SPECS: readonly EnvSpec[] = [
 
 	// ── 对外配置（用户/部署方真的要设）──────────────────────────────────────
 	{ name: "PI_CODING_AGENT_DIR", scope: "public" },
+	{ name: "PI_ACP_PI_COMMAND", scope: "public" },
 	{ name: "PI_DESKTOP_FFMPEG", scope: "public" },
 	{ name: "PI_DESKTOP_KERNEL_SERVICE_FIRST", scope: "public" },
 	{ name: "PI_DESKTOP_RUNTIME_AUTOAPPLY", scope: "public" },

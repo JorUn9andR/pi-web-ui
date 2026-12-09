@@ -124,7 +124,7 @@ describe("Claude 权限桥：宿主侧审批", () => {
 		}
 	});
 
-	it("刷新重连后重新下发未决审批，并按原 request id 回执", async () => {
+	it("刷新重连后从快照恢复未决审批，并按原 request id 回执", async () => {
 		const { driver, sink, send, session } = build("client-refresh");
 		await session.prompt("跑个命令");
 		session.detachSink(send);
@@ -133,11 +133,33 @@ describe("Claude 权限桥：宿主侧审批", () => {
 
 		const restored: ServerMessage[] = [];
 		session.attachSink((msg) => restored.push(msg));
-		const pending = pendingOf(restored);
+		const snapshot = restored.find(
+			(message): message is Extract<ServerMessage, { type: "snapshot" }> => message.type === "snapshot",
+		);
+		const pending = snapshot?.state.pendingApprovals ?? [];
 		expect(pending).toHaveLength(1);
 		expect(pending[0]).toMatchObject({ toolName: "Bash", params: { command: "ls" }, scopeless: true });
 		expect(session.resolveToolApproval(pending[0].id, "approve")).toBe(true);
 		expect(driver.respondApproval).toHaveBeenCalledWith("req-refresh", "approve", undefined, undefined);
+		session.dispose();
+	});
+
+	it("强制全量快照也携带未决审批", async () => {
+		const { sink, sent, session } = build("client-snapshot");
+		await session.prompt("跑个命令");
+		sink().onApprovalRequest("req-snap", "Bash", { command: "pwd" });
+
+		const before = sent.length;
+		session.flushSnapshot(true);
+		const snapshot = sent
+			.slice(before)
+			.find((message): message is Extract<ServerMessage, { type: "snapshot" }> => message.type === "snapshot");
+		expect(snapshot?.state.pendingApprovals).toHaveLength(1);
+		expect(snapshot?.state.pendingApprovals?.[0]).toMatchObject({
+			toolName: "Bash",
+			params: { command: "pwd" },
+			scopeless: true,
+		});
 		session.dispose();
 	});
 

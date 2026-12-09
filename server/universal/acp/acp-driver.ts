@@ -18,7 +18,9 @@ import {
 import { spawnChildPiped } from "../../spawn-child.js";
 import { collectEnabledMcpServers, withInternalMcpServer } from "../engine-mcp.js";
 import { AcpConnection, AcpRpcError } from "./connection.js";
+import { AcpSessionSlot } from "./acp-session-slot.js";
 import {
+	acpCompactionSummaryText,
 	acpElicitationContent,
 	askAcpElicitationQuestions,
 	buildAcpPromptContent,
@@ -75,14 +77,12 @@ interface PendingApprovalEntry {
 }
 
 interface ActiveAcpRun {
-	connection: AcpConnection;
-	sessionId: string;
+	/** Connection/session/child ownership lives in the slot, not in this per-turn handle. */
+	slot: AcpSessionSlot;
 	done: Promise<void>;
 	cancelled: boolean;
 	stopped?: Promise<void>;
 	pendingApprovals: Map<string, PendingApprovalEntry>;
-	/** Native children that advertised `capabilities.cancel`; only these may receive `session/cancel`. */
-	subagentCancel: Set<string>;
 }
 
 export interface AcpDriverBaseOptions {
@@ -336,6 +336,8 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 	protected disposed = false;
 
 	private active?: ActiveAcpRun;
+	/** Connection/session/child ownership for the current (and next) ACP connection. */
+	private readonly slot = new AcpSessionSlot();
 	private nativeSlashCommands: AcpAvailableCommand[] = [];
 	private slashCommandsChanged = false;
 	/** `initialize` advertisement of `session/load`, memoized so a replay never spawns a CLI twice for nothing. */
@@ -666,6 +668,12 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 	async sendPrompt(prompt: string, attachments: PromptAttachment[] | undefined, sink: AgentEventSink): Promise<void> {
 		if (this.disposed) throw new Error(`${this.name} driver disposed`);
 		if (this.active) throw new Error(`${this.name} is already running`);
+		// The previous turn may still be closing (the host starts queued prompts from
+		// `onTurnComplete`, before that turn's `finally`). The slot owns the generation:
+		// wait for it to settle instead of racing `beginOpen()`. No barrier = closed, and
+		// the spawn below stays synchronous.
+		const closeBarrier = this.slot.closeBarrier();
+		if (closeBarrier) await closeBarrier;
 
 		const cwd = this.cwd;
 		const content = buildAcpPromptContent(prompt, attachments, {
@@ -683,12 +691,11 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		});
 
 		let finish!: () => void;
+		this.slot.beginOpen("fresh");
 		const run: ActiveAcpRun = {
-			connection: undefined as unknown as AcpConnection,
-			sessionId: this.sessionId,
+			slot: this.slot,
 			cancelled: false,
 			pendingApprovals: new Map(),
-			subagentCancel: new Set(),
 			done: new Promise<void>((resolve) => {
 				finish = resolve;
 			}),
@@ -733,7 +740,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 				const subagentSessionId = `task:${id}`;
 				const info: AgentSubagentInfo = {
 					sessionId: subagentSessionId,
-					parentSessionId: run.sessionId,
+					parentSessionId: run.slot.sessionId,
 					title: desc ?? (role ? `Subagent (${role})` : "Subagent"),
 					...(role ? { description: role } : {}),
 					state: { state: "running" },
@@ -759,14 +766,14 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			if (promptText && !entry.promptSent) {
 				entry.promptSent = true;
 				const promptMsg: AgentSubagentMessage = {
-					senderSessionId: run.sessionId,
+					senderSessionId: run.slot.sessionId,
 					recipientSessionId: entry.subagentSessionId,
 					content: [{ type: "text", text: promptText }],
 					replaying,
 				};
 				sink.onSubagentMessage?.(promptMsg);
 				entry.childSink.onMessage?.({
-					senderSessionId: run.sessionId,
+					senderSessionId: run.slot.sessionId,
 					recipientSessionId: entry.subagentSessionId,
 					content: [{ type: "text", text: promptText }],
 					replaying,
@@ -792,7 +799,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 				if (summary) {
 					sink.onSubagentMessage?.({
 						senderSessionId: entry.subagentSessionId,
-						recipientSessionId: run.sessionId,
+						recipientSessionId: run.slot.sessionId,
 						content: [{ type: "text", text: summary }],
 						replaying,
 					});
@@ -825,20 +832,24 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		});
 
 		const pendingAsyncElicitations = new Set<Promise<{ replyText: string | null }>>();
-		/** Native subagent sessions announced on this connection, by child session id. */
-		const subagentSinks = new Map<string, AgentSubagentSink>();
-		const subagentInfo = new Map<string, AgentSubagentInfo>();
+		const slot = this.slot;
+		slot.sessionId ||= this.sessionId;
 
 		const noteSession = (sessionId: unknown) => {
 			if (typeof sessionId !== "string" || !sessionId || this.sessionId === sessionId) return;
 			this.sessionId = sessionId;
-			run.sessionId = sessionId;
+			slot.sessionId = sessionId;
 			sink.onSessionStarted?.(sessionId);
 		};
 
 		const finishTurn = (error?: Error) => {
 			if (settled) return;
 			settled = true;
+			slot.endPrompt();
+			// Sealed before `onTurnComplete`: the host drains its queued prompt from that
+			// callback, i.e. before this run's `finally` closes the connection. The next
+			// turn waits on the slot instead of seeing "idle but not closed yet".
+			slot.seal();
 			if (this.active === run) this.active = undefined;
 			const model = this.getCurrentModel();
 			if (run.cancelled) finish();
@@ -851,9 +862,9 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			if (!sink.supportsApproval || typeof sink.onApprovalRequest !== "function") {
 				return formatAcpPermissionResponse(params, "cancel");
 			}
-			const controller = run.connection.createQuestionController();
+			const controller = run.slot.connection!.createQuestionController();
 			if (controller.signal.aborted) {
-				run.connection.finishQuestionController(controller);
+				run.slot.connection!.finishQuestionController(controller);
 				return formatAcpPermissionResponse(params, "cancel");
 			}
 			const requestId = `acp-perm-${++this.approvalSeq}`;
@@ -861,8 +872,8 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			const toolName = extractAcpToolName(toolCall);
 			const toolArgs = extractAcpToolArgs(toolCall);
 			const childSessionId =
-				typeof params.sessionId === "string" && params.sessionId !== run.sessionId ? params.sessionId : undefined;
-			const childInfo = childSessionId ? subagentInfo.get(childSessionId) : undefined;
+				typeof params.sessionId === "string" && params.sessionId !== run.slot.sessionId ? params.sessionId : undefined;
+			const childInfo = childSessionId ? slot.subagentInfo.get(childSessionId) : undefined;
 			const decision = await new Promise<"approve" | "edit" | "deny" | "cancel">((resolve) => {
 				const done = (value: "approve" | "edit" | "deny" | "cancel") => {
 					controller.signal.removeEventListener("abort", onAbort);
@@ -884,19 +895,19 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 						: {}),
 				});
 			});
-			run.connection.finishQuestionController(controller);
+			run.slot.connection!.finishQuestionController(controller);
 			return formatAcpPermissionResponse(params, decision);
 		};
 
 		const handleRequest = async (request: AcpServerRequest): Promise<unknown> => {
 			if (request.method === "elicitation/create") {
 				const isAsync = request.params?._meta?.codex?.delivery === "async";
-				const controller = run.connection.createQuestionController();
+				const controller = run.slot.connection!.createQuestionController();
 				if (!isAsync) {
 					try {
 						return await handleAcpElicitationRequest(request.params, sink, controller);
 					} finally {
-						run.connection.finishQuestionController(controller);
+						run.slot.connection!.finishQuestionController(controller);
 					}
 				}
 				let resolveOutcome!: (outcome: { replyText: string | null }) => void;
@@ -922,15 +933,15 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 					return { action: "cancel" };
 				} finally {
 					pendingAsyncElicitations.delete(pending);
-					run.connection.finishQuestionController(controller);
+					run.slot.connection!.finishQuestionController(controller);
 				}
 			}
 			if (request.method === "session/request_permission") {
 				return handlePermissionRequest(request.params as AcpPermissionRequestParams);
 			}
 			const custom = await this.onCustomRequest(request, {
-				connection: run.connection,
-				sessionId: run.sessionId,
+				connection: run.slot.connection!,
+				sessionId: run.slot.sessionId,
 				sink,
 			});
 			if (custom.handled) return custom.result;
@@ -945,16 +956,16 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		const handleSubagentUpdate = (update: Record<string, any>, parentSessionId: string) => {
 			const childSessionId = typeof update.sessionId === "string" ? update.sessionId : "";
 			if (!childSessionId) return;
-			const merged = mergeSubagentInfo(subagentInfo.get(childSessionId), update, parentSessionId, replaying);
-			subagentInfo.set(childSessionId, merged);
-			if (merged.capabilities?.cancel) run.subagentCancel.add(childSessionId);
-			else run.subagentCancel.delete(childSessionId);
-			let childSink = subagentSinks.get(childSessionId);
+			const merged = mergeSubagentInfo(slot.subagentInfo.get(childSessionId), update, parentSessionId, replaying);
+			slot.subagentInfo.set(childSessionId, merged);
+			if (merged.capabilities?.cancel) run.slot.subagentCancel.add(childSessionId);
+			else run.slot.subagentCancel.delete(childSessionId);
+			let childSink = slot.subagentSinks.get(childSessionId);
 			if (!childSink) {
-				const parentSink = parentSessionId === run.sessionId ? sink : subagentSinks.get(parentSessionId);
+				const parentSink = parentSessionId === run.slot.sessionId ? sink : slot.subagentSinks.get(parentSessionId);
 				childSink = parentSink?.onSubagentSpawned?.(merged);
 				if (!childSink) return;
-				subagentSinks.set(childSessionId, childSink);
+				slot.subagentSinks.set(childSessionId, childSink);
 			}
 			childSink.onState(merged);
 		};
@@ -968,8 +979,8 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 				const update = params.update ?? {};
 				const kind = update.sessionUpdate;
 				const outerSessionId =
-					typeof params.sessionId === "string" && params.sessionId ? params.sessionId : run.sessionId;
-				const isRootSession = outerSessionId === run.sessionId;
+					typeof params.sessionId === "string" && params.sessionId ? params.sessionId : run.slot.sessionId;
+				const isRootSession = outerSessionId === run.slot.sessionId;
 
 				if (kind === "subagent_update") {
 					handleSubagentUpdate(update, outerSessionId);
@@ -979,7 +990,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 				// Traffic of a native child session goes to that child's transcript. The RFD
 				// forbids guessing a parent, so an unannounced child is dropped.
 				if (!isRootSession) {
-					const childSink = subagentSinks.get(outerSessionId);
+					const childSink = slot.subagentSinks.get(outerSessionId);
 					if (!childSink) return;
 					if (kind === "agent_message_chunk" && typeof update.content?.text === "string") {
 						childSink.onTextDelta(update.content.text);
@@ -1044,6 +1055,8 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 						if (id) tools.observeName(outerSessionId, id, update);
 					} else if ((kind === "plan_update" || kind === "plan_removed") && handlePlanSessionUpdate(kind, update)) {
 						// Replay plan_update/plan_removed on session/load while ignoring legacy `plan` replays.
+					} else if (kind === "compaction_update" || kind === "compaction_summary_chunk") {
+						// 根对话的压缩卡已经随 keel 自己的消息存储落盘；重放再插一次会重复。
 					} else {
 						this.onCustomUpdate(update, { sessionId: outerSessionId, replaying, sink });
 					}
@@ -1080,6 +1093,24 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 								: { contextTokens: contextUsed },
 						);
 					}
+				} else if (kind === "compaction_update") {
+					// ACP 的压缩生命周期（`session.compaction` 协商后才发）。宿主用它与
+					// `compaction_summary_chunk` 画横幅/落摘要卡；未知 kind 仍走 onCustomUpdate。
+					const compactionId = typeof update.compactionId === "string" ? update.compactionId : "";
+					if (compactionId) {
+						const summary = acpCompactionSummaryText(update.summary);
+						const error = typeof update.error === "string" && update.error.trim() ? update.error.trim() : "";
+						sink.onCompactionUpdate?.({
+							compactionId,
+							status: typeof update.status === "string" ? update.status : "in_progress",
+							...(summary ? { summary } : {}),
+							...(error ? { error } : {}),
+						});
+					}
+				} else if (kind === "compaction_summary_chunk") {
+					const compactionId = typeof update.compactionId === "string" ? update.compactionId : "";
+					const text = acpCompactionSummaryText([update.content]);
+					if (compactionId && text) sink.onCompactionSummaryChunk?.({ compactionId, text });
 				} else if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
 					this.updateNativeSlashCommands(update.availableCommands);
 				} else if (handlePlanSessionUpdate(kind, update)) {
@@ -1092,7 +1123,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			},
 			handleRequest,
 		);
-		run.connection = connection;
+		run.slot.attachConnection(connection);
 
 		try {
 			const initResult = await connection.initialize(this.getInitializeOptions());
@@ -1104,12 +1135,10 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			const sessionCaps = caps?.sessionCapabilities ?? caps?.session_capabilities;
 			const canLoadSession = caps?.loadSession === true || (caps?.loadSession !== false && !sessionCaps?.resume);
 			const canResumeSession = Boolean(sessionCaps?.resume);
+			slot.origin = this.sessionId ? (canLoadSession ? "replayed" : canResumeSession ? "reused" : "fresh") : "fresh";
 			// A new engine session or a load both discard the host-side child state: the load
 			// replays children parent-first, and a new session has none.
 			sink.onSubagentReset?.();
-			subagentSinks.clear();
-			subagentInfo.clear();
-			run.subagentCancel.clear();
 			let sessionResult: Record<string, any>;
 			if (this.sessionId && canLoadSession) {
 				replaying = true;
@@ -1121,6 +1150,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 				} catch (err) {
 					if (err instanceof AcpRpcError && err.code === -32601) {
 						replaying = false;
+						slot.origin = canResumeSession ? "reused" : "fresh";
 						sessionResult = canResumeSession
 							? ((await connection.request("session/resume", {
 									...sessionParams,
@@ -1134,20 +1164,24 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 					replaying = false;
 				}
 			} else if (this.sessionId && canResumeSession) {
+				slot.origin = "reused";
 				sessionResult = (await connection.request("session/resume", {
 					...sessionParams,
 					sessionId: this.sessionId,
 				})) ?? { sessionId: this.sessionId };
 			} else {
+				slot.origin = "fresh";
 				sessionResult = (await connection.request("session/new", sessionParams)) ?? {};
 			}
-			run.sessionId = String(sessionResult.sessionId ?? run.sessionId);
-			noteSession(run.sessionId);
+			run.slot.sessionId = String(sessionResult.sessionId ?? run.slot.sessionId);
+			noteSession(run.slot.sessionId);
+			slot.opened(run.slot.sessionId);
 			this.onSessionInitialized(initResult, sessionResult);
-			await this.configureSession(connection, run.sessionId, initResult, sessionResult);
+			await this.configureSession(connection, run.slot.sessionId, initResult, sessionResult);
 
 			let nextPromptContent: AcpContentBlock[] | null = content;
 			let lastStopReason: string | undefined;
+			slot.beginPrompt();
 			while (nextPromptContent && !run.cancelled && !settled) {
 				promptInFlight = true;
 				let promptResult: AcpPromptResult;
@@ -1155,7 +1189,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 					promptResult =
 						(await connection.request<AcpPromptResult>(
 							"session/prompt",
-							{ sessionId: run.sessionId, prompt: nextPromptContent },
+							{ sessionId: run.slot.sessionId, prompt: nextPromptContent },
 							0,
 						)) ?? {};
 				} finally {
@@ -1211,7 +1245,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 
 	override async steer(prompt: string, attachments?: PromptAttachment[]): Promise<SteerOutcome> {
 		const run = this.active;
-		if (!run || !run.sessionId) return "idle";
+		if (!run || !run.slot.sessionId) return "idle";
 		// 广告缺席也算没有通道：只有适配器明说 `supported` 才发这次 RPC，
 		// 免得每个 ACP 引擎的第一次「插队」都白等一次 -32601。
 		if (this.steeringState !== "supported") {
@@ -1231,10 +1265,10 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			return "idle";
 		}
 		try {
-			const result = await run.connection.request<{ outcome?: string }>(
+			const result = await run.slot.connection!.request<{ outcome?: string }>(
 				ACP_STEER_METHOD,
 				{
-					sessionId: run.sessionId,
+					sessionId: run.slot.sessionId,
 					prompt: content,
 					_meta: { steering: { idleBehavior: "promptRequired" } },
 				},
@@ -1275,16 +1309,18 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 
 	private stopRun(run: ActiveAcpRun): Promise<void> {
 		if (run.stopped) return run.stopped;
-		run.stopped = (async () => {
-			if (run.cancelled) {
+		const slot = run.slot;
+		run.stopped = slot.release(run.cancelled ? "abort" : "turn-end", async () => {
+			const connection = slot.connection;
+			if (run.cancelled && connection) {
 				for (const entry of run.pendingApprovals.values()) entry.resolve("cancel");
 				run.pendingApprovals.clear();
-				await run.connection.settleRequests();
-				if (run.sessionId) await run.connection.cancel(run.sessionId, this.cancelMode);
+				await connection.settleRequests();
+				if (slot.sessionId) await connection.cancel(slot.sessionId, this.cancelMode);
 			}
-			await run.connection.stop();
+			if (connection) await connection.stop();
 			await run.done;
-		})();
+		});
 		return run.stopped;
 	}
 
@@ -1296,7 +1332,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 	override async cancelSubagent(sessionId: string): Promise<boolean> {
 		const run = this.active;
 		if (!run || run.cancelled || !sessionId) return false;
-		if (!run.subagentCancel.has(sessionId)) return false;
+		if (!run.slot.subagentCancel.has(sessionId)) return false;
 		// The protocol requires pending permission requests of the cancelled session to be
 		// answered with the `cancelled` outcome; resolve them before the engine drops them.
 		for (const [requestId, entry] of run.pendingApprovals) {
@@ -1305,7 +1341,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 				entry.resolve("cancel");
 			}
 		}
-		await run.connection.cancel(sessionId, this.cancelMode);
+		await run.slot.connection!.cancel(sessionId, this.cancelMode);
 		return true;
 	}
 
@@ -1317,6 +1353,9 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 	 */
 	override async replaySession(sessionId: string, sink: AgentEventSink): Promise<boolean> {
 		if (this.disposed || this.active || !sessionId) return false;
+		const closeBarrier = this.slot.closeBarrier();
+		if (closeBarrier) await closeBarrier;
+		if (this.disposed || this.slot.state !== "closed") return false;
 		// The advertisement is a property of the agent binary: once it says "no load", stop paying
 		// for a process spawn on every conversation switch.
 		if (this.replayLoadSupported === false) return false;
@@ -1330,12 +1369,12 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		});
 
 		let finish!: () => void;
+		this.slot.beginOpen("replayed");
+		this.slot.sessionId = sessionId;
 		const run: ActiveAcpRun = {
-			connection: undefined as unknown as AcpConnection,
-			sessionId,
+			slot: this.slot,
 			cancelled: false,
 			pendingApprovals: new Map(),
-			subagentCancel: new Set(),
 			done: new Promise<void>((resolve) => {
 				finish = resolve;
 			}),
@@ -1345,21 +1384,20 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		let settled = false;
 		// 与真回合同一个工具卡生命周期：重放出来的子会话转录必须和活着时一模一样，流式输出也算。
 		const tools = new AcpToolCallRouter(this.name);
-		const subagentSinks = new Map<string, AgentSubagentSink>();
-		const subagentInfo = new Map<string, AgentSubagentInfo>();
+		const slot = this.slot;
 
 		const handleSubagentUpdate = (update: Record<string, any>, parentSessionId: string) => {
 			const childSessionId = typeof update.sessionId === "string" ? update.sessionId : "";
 			if (!childSessionId) return;
-			const merged = mergeSubagentInfo(subagentInfo.get(childSessionId), update, parentSessionId, true);
-			subagentInfo.set(childSessionId, merged);
-			if (merged.capabilities?.cancel) run.subagentCancel.add(childSessionId);
-			let childSink = subagentSinks.get(childSessionId);
+			const merged = mergeSubagentInfo(slot.subagentInfo.get(childSessionId), update, parentSessionId, true);
+			slot.subagentInfo.set(childSessionId, merged);
+			if (merged.capabilities?.cancel) run.slot.subagentCancel.add(childSessionId);
+			let childSink = slot.subagentSinks.get(childSessionId);
 			if (!childSink) {
-				const parentSink = parentSessionId === sessionId ? sink : subagentSinks.get(parentSessionId);
+				const parentSink = parentSessionId === sessionId ? sink : slot.subagentSinks.get(parentSessionId);
 				childSink = parentSink?.onSubagentSpawned?.(merged);
 				if (!childSink) return;
-				subagentSinks.set(childSessionId, childSink);
+				slot.subagentSinks.set(childSessionId, childSink);
 			}
 			childSink.onState(merged);
 		};
@@ -1378,7 +1416,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 					return;
 				}
 				if (outerSessionId !== sessionId) {
-					const childSink = subagentSinks.get(outerSessionId);
+					const childSink = slot.subagentSinks.get(outerSessionId);
 					if (!childSink) return;
 					if (kind === "agent_message_chunk" && typeof update.content?.text === "string") {
 						childSink.onTextDelta(update.content.text);
@@ -1406,7 +1444,8 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 				throw new AcpRpcError(`Unsupported ${this.acpLabel} request during replay: ${request.method}`, -32601);
 			},
 		);
-		run.connection = connection;
+		run.slot.attachConnection(connection);
+		run.slot.opened(sessionId);
 
 		try {
 			const initResult = await connection.initialize(this.getInitializeOptions());
@@ -1433,10 +1472,12 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		} finally {
 			settled = true;
 			if (this.active === run) this.active = undefined;
-			await connection.stop();
-			// Same per-run cleanup a live turn runs (codex's model-rewrite proxy listens on a loopback
-			// port and is only closed here), so a replay cannot outlive its own run state.
-			await this.afterRunCleanup().catch(() => undefined);
+			await slot.release("replay-end", async () => {
+				await connection.stop();
+				// Same per-run cleanup a live turn runs (codex's model-rewrite proxy listens on a loopback
+				// port and is only closed here), so a replay cannot outlive its own run state.
+				await this.afterRunCleanup().catch(() => undefined);
+			});
 			finish();
 		}
 	}
@@ -1450,5 +1491,9 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 	async dispose(): Promise<void> {
 		this.disposed = true;
 		await this.abort();
+		// A connection can outlive `active` only if a previous close failed; make dispose final.
+		await this.slot.release("dispose", async () => {
+			await this.slot.connection?.stop();
+		});
 	}
 }

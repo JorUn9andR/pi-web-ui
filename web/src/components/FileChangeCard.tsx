@@ -1,12 +1,14 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { FiCheck, FiCopy, FiExternalLink, FiFileText, FiMaximize2, FiMinimize2, FiX } from "react-icons/fi";
+import { FiCheck, FiCopy, FiExternalLink, FiMaximize2, FiMinimize2, FiX } from "react-icons/fi";
 import { useT } from "../i18n";
 import { openFilePreview } from "../file-preview-bridge";
 import { useCopyFeedback } from "../use-copy-feedback";
 import { HostIcon } from "../host-icon";
 import { useOverlayZIndex } from "../overlay-stack";
 import { parseFileMutationArgs, type DiffHunk, type DiffLine } from "../file-diff";
+import { changedLineRange } from "../tool-file-preview";
+import { ToolFileLink } from "./ToolFileLink";
 
 export interface FileChangeCardProps {
 	toolName: string;
@@ -36,6 +38,12 @@ export const FileChangeCard = memo(function FileChangeCard({
 		() => parseFileMutationArgs(toolName, argumentsText, details, output),
 		[toolName, argumentsText, details, output],
 	);
+
+	// write 不带行号：让 .md 打开时默认走渲染视图。edit/patch 定位到第一处改动。
+	const lineRange = useMemo(() => {
+		if (!data || data.isWrite) return {};
+		return changedLineRange(data.hunks);
+	}, [data]);
 
 	const formattedDetails = useMemo(() => {
 		if (!details || typeof details !== "object") return "";
@@ -73,7 +81,7 @@ export const FileChangeCard = memo(function FileChangeCard({
 		e.stopPropagation();
 		if (!data?.filePath) return;
 		const name = data.filePath.split("/").pop() || data.filePath;
-		openFilePreview({ path: data.filePath, name });
+		openFilePreview({ path: data.filePath, name, ...lineRange });
 	};
 
 	const handleToggleFullscreen = (e: React.MouseEvent) => {
@@ -86,7 +94,11 @@ export const FileChangeCard = memo(function FileChangeCard({
 		return (
 			<div className="file-diff-raw-wrap">
 				<div className="file-diff-toolbar">
-					<span className="file-diff-path">{data?.filePath || toolName}</span>
+					{data?.filePath ? (
+						<ToolFileLink className="file-diff-path" path={data.filePath} label={data.filePath} />
+					) : (
+						<span className="file-diff-path">{toolName}</span>
+					)}
 					<div className="file-diff-actions">
 						<button
 							type="button"
@@ -171,10 +183,11 @@ export const FileChangeCard = memo(function FileChangeCard({
 			<div className={`file-diff-card${isError ? " is-err" : ""}`}>
 				<div className="file-diff-toolbar">
 					<div className="file-diff-info">
-						<FiFileText className="file-diff-file-icon" />
-						<span className="file-diff-path" title={data.filePath}>
-							{data.filePath || toolName}
-						</span>
+						{data.filePath ? (
+							<ToolFileLink className="file-diff-path" path={data.filePath} label={data.filePath} />
+						) : (
+							<span className="file-diff-path">{toolName}</span>
+						)}
 						{data.language && data.language !== "plaintext" && <span className="file-diff-lang">{data.language}</span>}
 						{data.isStreamingPartial && <span className="file-diff-streaming-badge">{t("diffStreaming")}</span>}
 						{data.stats.isNewFile ? (
@@ -276,10 +289,11 @@ export const FileChangeCard = memo(function FileChangeCard({
 						<div className="file-diff-fullscreen-dialog">
 							<div className="file-diff-fullscreen-header">
 								<div className="file-diff-info">
-									<FiFileText className="file-diff-file-icon" />
-									<span className="file-diff-path" title={data.filePath}>
-										{data.filePath || toolName}
-									</span>
+									{data.filePath ? (
+										<ToolFileLink className="file-diff-path" path={data.filePath} label={data.filePath} />
+									) : (
+										<span className="file-diff-path">{toolName}</span>
+									)}
 									{data.language && data.language !== "plaintext" && (
 										<span className="file-diff-lang">{data.language}</span>
 									)}

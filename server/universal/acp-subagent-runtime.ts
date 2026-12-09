@@ -203,6 +203,118 @@ export function getLiveSubagentsCount(session: AcpSubagentRuntimeHost): number {
 	return count;
 }
 
+/** 父回合结束时仍在自己跑的 ACP 原生子会话，按宿主最后看到的状态记一份。 */
+export interface AcpSubagentTurnCensus {
+	live: number;
+	children: Array<{
+		depth: number;
+		ageMs: number;
+		idleMs: number;
+		state: SubagentState;
+		cancelable: boolean;
+	}>;
+}
+
+export interface AcpSubagentCensusStats {
+	turns: number;
+	turnsWithLive: number;
+	liveTotal: number;
+	maxLive: number;
+	last: AcpSubagentTurnCensus | null;
+}
+
+const censusBySession = new WeakMap<AcpSubagentRuntimeHost, AcpSubagentCensusStats>();
+
+function censusStatsOf(session: AcpSubagentRuntimeHost): AcpSubagentCensusStats {
+	let stats = censusBySession.get(session);
+	if (!stats) {
+		stats = { turns: 0, turnsWithLive: 0, liveTotal: 0, maxLive: 0, last: null };
+		censusBySession.set(session, stats);
+	}
+	return stats;
+}
+
+/** Read-only view for diagnostics/tests; no titles or prompts, only numeric liveness. */
+export function acpSubagentCensusStats(session: AcpSubagentRuntimeHost): AcpSubagentCensusStats {
+	return { ...censusStatsOf(session) };
+}
+
+/**
+ * 数一遍「父回合结束时仍活着的 ACP 原生子会话」。
+ *
+ * 只能回答**有多少活在切断的瞬间**：连接一关，adapter 不再发任何子会话事件，
+ * 宿主无从知道它们之后还会跑多久。要回答「再给多久能跑完」，得先让连接跨回合保住
+ * （#1149 的 H1 / `AcpSessionSlot`）。这里先量频率与规模，供后面的 drain 预算取值。
+ */
+export function censusLiveAcpSubagents(
+	session: AcpSubagentRuntimeHost,
+	rootConvId: string,
+	now = Date.now(),
+): AcpSubagentTurnCensus {
+	const depth = new Map<string, number>([[rootConvId, 0]]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const conv of session.conversations.values()) {
+			if (!conv.subagentParentId || depth.has(conv.id)) continue;
+			const parentDepth = depth.get(conv.subagentParentId);
+			if (parentDepth === undefined) continue;
+			depth.set(conv.id, parentDepth + 1);
+			grew = true;
+		}
+	}
+	const children: AcpSubagentTurnCensus["children"] = [];
+	for (const [id, d] of depth) {
+		if (id === rootConvId) continue;
+		const conv = session.conversations.get(id);
+		// 只认带 engine session id 的原生子行：pi 引擎的子代理是独立 driver，寿命归它自己。
+		if (!conv?.subagentAcpSessionId || !conv.subagentStreaming) continue;
+		children.push({
+			depth: d,
+			ageMs: Math.max(0, now - conv.createdAt),
+			idleMs: Math.max(0, now - conv.updatedAt),
+			state: conv.subagentState ?? "running",
+			cancelable: Boolean(conv.subagentCancelable),
+		});
+	}
+	return { live: children.length, children };
+}
+
+function censusLogEnabled(): boolean {
+	const raw = process.env.KEEL_ACP_SUBAGENT_CENSUS?.trim().toLowerCase();
+	return raw === "1" || raw === "true";
+}
+
+/**
+ * 记录一次父回合收尾。必须在 `settleSubagents` 之前调用：那一步会把仍 streaming 的子行
+ * 标成 unknown，之后就数不到「被切断时还活着」的数量了。
+ */
+export function noteAcpSubagentTurnEnd(session: AcpSubagentRuntimeHost, rootConvId: string): AcpSubagentTurnCensus {
+	const census = censusLiveAcpSubagents(session, rootConvId);
+	const stats = censusStatsOf(session);
+	stats.turns++;
+	stats.last = census;
+	if (census.live > 0) {
+		stats.turnsWithLive++;
+		stats.liveTotal += census.live;
+		stats.maxLive = Math.max(stats.maxLive, census.live);
+	}
+	if (censusLogEnabled()) {
+		// 一行一个 JSON：便于把正式使用中的日志直接聚合出频率与规模。
+		console.info(
+			`[acp-subagent] turn-end ${JSON.stringify({
+				live: census.live,
+				turns: stats.turns,
+				turnsWithLive: stats.turnsWithLive,
+				liveTotal: stats.liveTotal,
+				maxLive: stats.maxLive,
+				children: census.children,
+			})}`,
+		);
+	}
+	return census;
+}
+
 /** Create (or reuse) the host conversation for one ACP native child session. */
 export function ensureAcpSubagentConversation(
 	session: AcpSubagentRuntimeHost,

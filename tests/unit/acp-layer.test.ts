@@ -923,6 +923,83 @@ describe("AcpAgentDriver", () => {
 		expect(meta.usage.contextWindow).toBe(200_000);
 	});
 
+	it("在 onTurnComplete 里立刻开下一回合时，等上一连接关闭后再开新连接", async () => {
+		const children: Array<ReturnType<typeof makeFakeChild>> = [];
+		spawnMock.mockImplementation(() => {
+			const child = makeFakeChild((msg) => {
+				if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: {} };
+				if (msg.method === "session/new") return { sessionId: `acp-next-${children.length}` };
+				if (msg.method === "session/prompt") return { stopReason: "end_turn" };
+				if (msg.method === "session/load") return { sessionId: msg.params?.sessionId };
+				return undefined;
+			});
+			children.push(child);
+			return child;
+		});
+
+		const driver = new TestAcpDriver(process.cwd());
+		const secondSink = makeSink();
+		let second: Promise<void> | undefined;
+		const firstSink = makeSink({
+			onTurnComplete: () => {
+				// 宿主就是这样把排队的问题顺延下去的：回调里就发下一回合。
+				second = driver.sendPrompt("second", undefined, secondSink as unknown as AgentEventSink);
+			},
+		});
+		await driver.sendPrompt("first", undefined, firstSink as unknown as AgentEventSink);
+		await vi.waitFor(() => expect(second).toBeDefined());
+		await second;
+		expect(firstSink.onError).not.toHaveBeenCalled();
+		expect(secondSink.onError).not.toHaveBeenCalled();
+		expect(secondSink.onTurnComplete).toHaveBeenCalledTimes(1);
+		expect(children).toHaveLength(2);
+	});
+
+	it("把 ACP 压缩生命周期转给压缩回调，不再落到 onCustomUpdate", async () => {
+		let pendingPromptId: number | undefined;
+		const child = makeFakeChild((msg) => {
+			if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+			if (msg.method === "session/new") return { sessionId: "acp-compact" };
+			if (msg.method === "session/prompt") {
+				pendingPromptId = msg.id;
+				child.emitUpdate({ sessionUpdate: "compaction_update", compactionId: "cmp-1", status: "in_progress" });
+				child.emitUpdate({
+					sessionUpdate: "compaction_summary_chunk",
+					compactionId: "cmp-1",
+					content: { type: "text", text: "part" },
+				});
+				child.emitUpdate({
+					sessionUpdate: "compaction_update",
+					compactionId: "cmp-1",
+					status: "completed",
+					summary: [{ type: "text", text: "full summary" }],
+				});
+				return undefined;
+			}
+			return undefined;
+		});
+		spawnMock.mockReturnValueOnce(child);
+
+		const sink = makeSink({
+			onCompactionUpdate: vi.fn(),
+			onCompactionSummaryChunk: vi.fn(),
+		});
+		const driver = new TestAcpDriver(process.cwd());
+		const done = driver.sendPrompt("run", undefined, sink as unknown as AgentEventSink);
+		await vi.waitFor(() => expect(pendingPromptId).toBeDefined());
+		child.emitJson({ id: pendingPromptId, result: { stopReason: "end_turn" } });
+		await done;
+
+		expect(sink.onCompactionUpdate).toHaveBeenNthCalledWith(1, { compactionId: "cmp-1", status: "in_progress" });
+		expect(sink.onCompactionSummaryChunk).toHaveBeenCalledWith({ compactionId: "cmp-1", text: "part" });
+		expect(sink.onCompactionUpdate).toHaveBeenNthCalledWith(2, {
+			compactionId: "cmp-1",
+			status: "completed",
+			summary: "full summary",
+		});
+		expect(driver.customUpdates).toHaveLength(0);
+	});
+
 	it("forks natively when sessionCapabilities.fork is advertised and returns empty string otherwise", async () => {
 		const supportedChild = makeFakeChild((msg) => {
 			if (msg.method === "initialize") {
