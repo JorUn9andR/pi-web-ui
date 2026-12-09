@@ -24,6 +24,24 @@ describe("uploads for native CLI engines", () => {
 		expect(card.details).toMatchObject({ name: "notes.txt", path: att.uploadPath, mode: "reference" });
 	});
 
+	it("renders inline images as expandable image cards (not dead reference cards)", () => {
+		const png = Buffer.alloc(10, 7).toString("base64");
+		const [card] = createAttachmentUiMessages(
+			[{ path: "", name: "shot.png", imageData: `data:image/png;base64,${png}` }],
+			1,
+		);
+		expect(card.details).toMatchObject({ name: "shot.png", mode: "image", size: 10 });
+		expect(card.content).toEqual([{ type: "image", dataUrl: `data:image/png;base64,${png}` }]);
+
+		const bare = Buffer.alloc(5, 1).toString("base64");
+		const [bareCard] = createAttachmentUiMessages(
+			[{ path: "", imageData: bare, mimeType: "image/jpeg", name: "a.jpg" }],
+			2,
+		);
+		expect(bareCard.details).toMatchObject({ name: "a.jpg", mode: "image", size: 5 });
+		expect(bareCard.content).toEqual([{ type: "image", dataUrl: `data:image/jpeg;base64,${bare}` }]);
+	});
+
 	it("keeps small supported images inline, turns oversized/unsupported ones into files", () => {
 		const dataDir = fs.mkdtempSync(join(tmpdir(), "pi-univ-uploads-"));
 		dirs.push(dataDir);

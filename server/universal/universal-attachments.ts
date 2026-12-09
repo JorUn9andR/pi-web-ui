@@ -155,6 +155,7 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 			const dataUrl = att.imageData.startsWith("data:")
 				? att.imageData
 				: `data:${att.mimeType || "image/png"};base64,${att.imageData}`;
+			const encoded = dataUrl.slice(dataUrl.indexOf(",") + 1);
 			out.push({
 				id: cardId,
 				role: "custom",
@@ -163,7 +164,8 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 				content: [{ type: "image", dataUrl }],
 				details: {
 					name: att.name || "image.png",
-					mode: "reference",
+					mode: "image",
+					size: Buffer.byteLength(encoded, "base64"),
 				},
 			});
 			continue;

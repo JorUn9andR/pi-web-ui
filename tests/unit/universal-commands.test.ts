@@ -147,6 +147,7 @@ describe("通用底座与多引擎 / 和 @ 命令体系测试", () => {
 			});
 
 			expect(cards[3].content[0]).toEqual({ type: "image", dataUrl: "data:image/png;base64,AAAA" });
+			expect((cards[3].details as any).mode).toBe("image");
 		});
 	});
 
