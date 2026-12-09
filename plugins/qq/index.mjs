@@ -1370,16 +1370,16 @@ export class QqBotBridge {
 			const runKey = dispatchKey;
 			const pending = this.pendingRuns.get(runKey);
 			if (pending) {
-				pending.runId = r?.runId;
+				pending.hostRunId = r?.runId;
 				pending.sessionId = r?.sessionId;
 				pending.clientId = r?.clientId;
 				pending.route = this.bindSessionRoute(r || {}, authorId, replyTarget);
 			}
 			this.recordRecentChat(runKey, authorId, { userText: cleanText });
 			this.rememberRunId(runKey, r?.runId);
-			const early = r?.runId ? this.earlyRunEvents.get(r.runId) || [] : [];
-			if (r?.runId) this.earlyRunEvents.delete(r.runId);
-			for (const event of early) await this.handleRunEvent(event);
+			// 早到事件的键有两类：带引擎轮次 id 的按 id 存，不带 id 的（pi 引擎）按会话身份存。
+			// 少拿一类就会丢掉「起轮瞬间就到」的 run_start（`prompt()` 是火并即忘）。
+			for (const event of this.takeEarlyEvents(r || {})) await this.handleRunEvent(event);
 			if (!this.inFlightConvs.size) this.earlyRunEvents.clear();
 		} catch (err) {
 			if (!ownsDispatch()) return;
@@ -1511,7 +1511,7 @@ export class QqBotBridge {
 
 	async resetAuthorSession(authorId, replyTarget, cfg) {
 		for (const [key, run] of this.pendingRuns) {
-			if (run.authorId === authorId && run.web && !run.runId) this.forgetRun(key);
+			if (run.authorId === authorId && run.web && !run.hostRunId) this.forgetRun(key);
 		}
 		if ([...this.pendingRuns.values()].some((run) => run.authorId === authorId)) {
 			await this.handleSlashCommand("/abort", { authorId, replyTarget, cfg });
@@ -1779,8 +1779,9 @@ export class QqBotBridge {
 					if (run.authorId !== authorId) continue;
 					const key = [...this.pendingRuns].find(([, value]) => value === run)?.[0];
 					try {
-						if (run.web && !run.runId) throw new Error("请在网页端停止此任务，当前宿主不支持精确中止");
-						const result = await this.host.abortRun?.(run.runId || run.canonicalId || key);
+						if (run.web && !run.hostRunId) throw new Error("请在网页端停止此任务，当前宿主不支持精确中止");
+						// 宿主对 `pr-…` 句柄走精确中止（`runAborter` 按前缀分流），没句柄才退回会话 id。
+						const result = await this.host.abortRun?.(run.hostRunId || run.canonicalId || key);
 						if (!result?.ok) throw new Error(result?.error || "宿主未确认中止");
 						if (run.timeoutTimer) clearTimeout(run.timeoutTimer);
 						this.forgetRun(key, run.aliasId, run.canonicalId);
@@ -1808,29 +1809,59 @@ export class QqBotBridge {
 		}
 	}
 
+	/**
+	 * 宿主 `chatFromPlugin` 返回的 `runId`（`pr-…`）是**插件侧关联句柄**，只用来」回查这一轮属于谁「；
+	 * 引擎事件从不携带它（pi 引擎连 `runId` 字段都没有，universal 带的是它自己的轮次 id）。
+	 * 所以它只能做快路径索引，**不能**当作「本 run 已知身份」去排除会话身份匹配。
+	 */
 	rememberRunId(conversationId, runId) {
 		const rid = typeof runId === "string" ? runId.trim() : "";
 		if (!rid || !conversationId || !this.pendingRuns.has(conversationId)) return;
-		this.pendingRuns.get(conversationId).runId = rid;
+		this.pendingRuns.get(conversationId).hostRunId = rid;
 		this.runIdIndex.set(rid, conversationId);
 	}
 
 	resolveRunKey(ev) {
 		const rid = typeof ev?.runId === "string" ? ev.runId.trim() : "";
-		const mapped = rid ? this.runIdIndex.get(rid) : undefined;
-		if (rid) return mapped && this.pendingRuns.has(mapped) ? mapped : undefined;
+		if (rid) {
+			const mapped = this.runIdIndex.get(rid);
+			if (mapped && this.pendingRuns.has(mapped)) return mapped;
+		}
+		// 归属只认会话身份（conversationId / clientId / sessionId）：引擎事件只有这些。
+		// 以前这里要求 `!run.runId`（即「这一轮还没拿到宿主句柄」），而 `driveAuthor` 起轮后一定会
+		// 拿到 `pr-…` ——于是真实事件一个也匹配不上，全被静默丢掉：私聊白名单已放行、起轮也成功，
+		// 但一条回复都没有，连 warn 都不打。
 		const identity = this.sessionKey(ev);
 		if (identity && this.pendingRuns.has(identity)) return identity;
-		const matches = [...this.pendingRuns].filter(
-			([key, run]) =>
-				!run.runId &&
-				(run.sessionId
-					? run.sessionId === ev.sessionId
-					: run.clientId
-						? run.clientId === ev.clientId && (run.canonicalId || key) === ev.conversationId
-						: false),
-		);
+		// 双信号，任一成立即算候选：
+		// - 会话文件：`chatFromPlugin` 回的是会话文件路径，而 SDK 事件里的 `sessionId` 是
+		//   `manager.getSessionId()`（两者不一定同形），所以只作宽容信号；
+		// - 账号 + 会话 id：两边都来自同一个会话对象（`plugin:qq:<acct>` 与 conv.id），最可靠，
+		//   而且能把「同一会话里浏览器发起的轮次」（另一个 clientId）排除在外。
+		const matches = [...this.pendingRuns].filter(([key, run]) => {
+			if (run.sessionId && ev.sessionId && run.sessionId === ev.sessionId) return true;
+			return (
+				Boolean(run.clientId && ev.clientId && run.clientId === ev.clientId) &&
+				Boolean(ev.conversationId && (run.canonicalId || key) === ev.conversationId)
+			);
+		});
 		return new Set(matches.map(([, run]) => run)).size === 1 ? matches[0][0] : undefined;
+	}
+
+	/** 取出「起轮之后」缓存过的早到事件（按宿主句柄 + 会话身份两种键），并去重。 */
+	takeEarlyEvents(identity) {
+		const keys = [identity?.runId, this.sessionKey(identity || {})].filter((key) => typeof key === "string" && key);
+		const seen = new Set();
+		const events = [];
+		for (const key of keys) {
+			for (const event of this.earlyRunEvents.get(key) || []) {
+				if (seen.has(event)) continue;
+				seen.add(event);
+				events.push(event);
+			}
+			this.earlyRunEvents.delete(key);
+		}
+		return events;
 	}
 
 	forgetRun(key, ...aliasKeys) {
@@ -1919,13 +1950,17 @@ export class QqBotBridge {
 		if (ev.runId && this.completedRuns.has(ev.runId)) return;
 		let convId = this.resolveRunKey(ev);
 		let pending = this.pendingRuns.get(convId);
-		if (pending?.runId && ev.runId && pending.runId !== ev.runId) return;
-		if (ev.runId && !this.runIdIndex.has(ev.runId) && this.inFlightConvs.size && (!pending || !pending.runId)) {
-			if (!this.earlyRunEvents.has(ev.runId) && this.earlyRunEvents.size >= 64)
+		// 引擎自己的轮次 id（universal 带、pi 不带）：只用来在同一会话里剔除迟到事件。
+		// 绝不能拿它和宿主句柄（`pr-…`）比 —— 两者永远不等，那样等于把本轮事件全部丢掉。
+		if (pending?.engineRunId && ev.runId && pending.engineRunId !== ev.runId) return;
+		if (pending && ev.runId && !pending.engineRunId) pending.engineRunId = ev.runId;
+		const earlyKey = ev.runId || this.sessionKey(ev) || "";
+		if (ev.runId && !this.runIdIndex.has(ev.runId) && this.inFlightConvs.size && (!pending || !pending.hostRunId)) {
+			if (!this.earlyRunEvents.has(earlyKey) && this.earlyRunEvents.size >= 64)
 				this.earlyRunEvents.delete(this.earlyRunEvents.keys().next().value);
-			const events = this.earlyRunEvents.get(ev.runId) || [];
+			const events = this.earlyRunEvents.get(earlyKey) || [];
 			if (events.length < 256) events.push(ev);
-			this.earlyRunEvents.set(ev.runId, events);
+			this.earlyRunEvents.set(earlyKey, events);
 			return;
 		}
 
@@ -1961,7 +1996,9 @@ export class QqBotBridge {
 			}
 		}
 		if (!pending && ev.runId) return;
-		if (pending?.sessionId && ev.sessionId && pending.sessionId !== ev.sessionId) return;
+		// 归属已经由 `resolveRunKey` 定案（会话文件 / 账号 + 会话 id 双信号）。这里**不能**再拿
+		// `sessionId` 做等值否决：`chatFromPlugin` 回的是会话文件路径，SDK 事件给的是
+		// `manager.getSessionId()`，两者不同形时会把已归属的事件整轮丢掉（同样静默不回包）。
 		if (pending?.web && !this.validSessionRoute(pending.route)) {
 			this.forgetRun(convId);
 			return;
@@ -2066,7 +2103,7 @@ export class QqBotBridge {
 				if (run.timeoutTimer) {
 					clearTimeout(run.timeoutTimer);
 				}
-				this.rememberCompleted(run.runId);
+				this.rememberCompleted(run.engineRunId || run.hostRunId);
 				this.forgetRun(convId, run.aliasId, run.web ? undefined : run.canonicalId);
 				if (run.aliasId) {
 					this.conversationBindings.delete(run.aliasId);
@@ -2237,7 +2274,7 @@ export function mergeSavedSecrets(incoming, prev = {}, savedSecrets = {}) {
 	return out;
 }
 
-export const VERSION = "0.4.2";
+export const VERSION = "0.6.3";
 
 /**
  * 扫码绑定 = 你本人给这台机器授权：把扫码者的 openid 写进白名单。

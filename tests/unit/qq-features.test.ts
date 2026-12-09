@@ -1968,3 +1968,100 @@ describe("QQ 群全量消息下的 @ 过滤", () => {
 		expect(chat.mock.calls[0]?.[0]).toMatchObject({ text: "【小明】看下这个" });
 	});
 });
+
+/**
+ * 真实事件形状的回归守卫（issue：私聊白名单已放行，机器人却一条都不回）。
+ *
+ * 宿主 `chatFromPlugin` 回的 `runId`（`pr-…`）是**插件侧关联句柄**；真正的 `PluginRunEvent`
+ * 由引擎发出，只带 `conversationId` / `clientId` / `sessionId`（pi 引擎连 `runId` 都没有，
+ * universal 引擎带的是**它自己的**轮次 id）。以前路由逻辑把 `pr-…` 当成运行身份铺进
+ * `pendingRuns` / `runIdIndex`，于是真实事件永远匹配不回来：消息进来、白名单放行、
+ * 起轮成功，然后**所有事件被静默丢掉**——不回包，也没有任何 warn 日志。
+ */
+describe("QQ 真实事件形状（无插件侧 runId）", () => {
+	function makeRealisticBridge() {
+		const accountId = peerAccountId("dm:u1");
+		const receipt = {
+			conversationId: "c-real-1",
+			clientId: `plugin:qq:${accountId}`,
+			sessionId: "/data/keel/sessions/2026-12-09T09-00-00-abc.jsonl",
+			runId: "pr-8f2a1c", // 插件侧句柄：事件里永远不会出现
+		};
+		const chat = vi.fn(async () => receipt);
+		const bridge = new QqBotBridge({
+			host: { chat },
+			getConfig: () => ({ allowAllSenders: true }),
+		});
+		const reply = vi.fn(async () => {});
+		bridge.replyMessage = reply;
+		/**
+		 * 引擎侧真实事件：没有插件侧 runId。注意 `sessionId` 与 receipt 的**不同形**——
+		 * receipt 给的是会话文件路径（`conv.meta.sessionFile`），SDK 事件给的是 `manager.getSessionId()`。
+		 */
+		const engineEvent = (type: string, extra: Record<string, unknown> = {}) => ({
+			type,
+			conversationId: receipt.conversationId,
+			clientId: receipt.clientId,
+			sessionId: "3f6c1d20-sdk-session-id",
+			at: Date.now(),
+			...extra,
+		});
+		return { bridge, chat, reply, engineEvent };
+	}
+
+	it("私聊一轮：run_start → message → run_end 能回包", async () => {
+		const { bridge, reply, engineEvent } = makeRealisticBridge();
+		try {
+			await bridge.driveAuthor("u1", "你好", { userOpenid: "u1" });
+			await bridge.handleRunEvent(engineEvent("run_start"));
+			await bridge.handleRunEvent(
+				engineEvent("message", { message: { role: "assistant", content: "你好呀，我是 keel" } }),
+			);
+			await bridge.handleRunEvent(engineEvent("run_end"));
+			expect(reply).toHaveBeenCalledTimes(1);
+			expect(reply.mock.calls[0][1]).toBe("你好呀，我是 keel");
+			expect(bridge.pendingRuns.size).toBe(0);
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("universal 引擎带自己的 runId 时也能回包（用会话身份归属，不拿宿主句柄比对）", async () => {
+		const { bridge, reply, engineEvent } = makeRealisticBridge();
+		try {
+			await bridge.driveAuthor("u1", "你好", { userOpenid: "u1" });
+			await bridge.handleRunEvent(engineEvent("run_start", { runId: "run-engine-1" }));
+			await bridge.handleRunEvent(
+				engineEvent("message", { runId: "run-engine-1", message: { role: "assistant", content: "回答" } }),
+			);
+			await bridge.handleRunEvent(engineEvent("run_end", { runId: "run-engine-1" }));
+			expect(reply).toHaveBeenCalledTimes(1);
+			expect(reply.mock.calls[0][1]).toBe("回答");
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("同一会话里迟到的旧轮事件不许投给新的一轮", async () => {
+		const { bridge, reply, engineEvent } = makeRealisticBridge();
+		try {
+			await bridge.driveAuthor("u1", "第一轮", { userOpenid: "u1" });
+			await bridge.handleRunEvent(engineEvent("run_start", { runId: "run-engine-1" }));
+			await bridge.handleRunEvent(engineEvent("run_end", { runId: "run-engine-1" }));
+			reply.mockClear();
+			await bridge.driveAuthor("u1", "第二轮", { userOpenid: "u1" });
+			await bridge.handleRunEvent(engineEvent("run_start", { runId: "run-engine-2" }));
+			// 上一轮的迟到事件（runId 属于已结束的那一轮）不许混进这一轮
+			await bridge.handleRunEvent(
+				engineEvent("message", { runId: "run-engine-1", message: { role: "assistant", content: "旧答案" } }),
+			);
+			await bridge.handleRunEvent(
+				engineEvent("message", { runId: "run-engine-2", message: { role: "assistant", content: "新答案" } }),
+			);
+			await bridge.handleRunEvent(engineEvent("run_end", { runId: "run-engine-2" }));
+			expect(reply.mock.calls.map((call: any[]) => call[1])).toEqual(["新答案"]);
+		} finally {
+			await bridge.stop();
+		}
+	});
+});
