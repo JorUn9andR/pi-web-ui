@@ -60,7 +60,7 @@ asar: true
 # 没有原生件可解包：node-pty 属于内核（全局 keel 运行时），壳不需要它
 asarUnpack: []
 npmRebuild: false
-afterPack: scripts/mac-after-sign.mjs
+
 publish:
   # 独立的桌面更新频道（generic provider）：指向滚动的 desktop-latest Release，
   # 避免纯全局引擎发版（不重打桌面包）时把 /releases/latest 冲成 404 或误推壳更新。
@@ -77,6 +77,9 @@ mac:
     - zip
   icon: web/public/icons/icon-1024.png
   artifactName: ${productName}-${version}-mac-${arch}.${ext}
+    # 使用 electron-builder 原生 ad-hoc 签名
+  identity: "-"
+  hardenedRuntime: false
 linux:
   target: AppImage
   icon: web/public/icons/icon-1024.png
