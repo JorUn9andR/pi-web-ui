@@ -331,9 +331,11 @@ function piCoreHints(item: UpdateAllItem | null, sdk: UpdateCenterInput["updates
 
 /** `updatesAll` → 组件行；pi 引擎与 claude / codex 引擎排在同一条队伍里。 */
 function componentRows(input: UpdateCenterInput): UpdateComponent[] {
+	// 清单尚未返回（初始加载或正在重新检查）时不兜底合成行，避免误判为老服务端而闪出「安装全局引擎」。
+	if (input.updatesAll === null) return [];
 	const rows: UpdateComponent[] = [];
 	let piCoreSeen = false;
-	for (const item of input.updatesAll ?? []) {
+	for (const item of input.updatesAll) {
 		if (!isComponentItem(item)) continue;
 		if (item.kind !== "pi-core") {
 			rows.push({ item, hints: [], button: componentActionable(item) ? "npm" : null });

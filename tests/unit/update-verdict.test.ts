@@ -283,4 +283,17 @@ describe("pi 引擎行（组件里的一行，不是第二条通道）", () => {
 		// 安装入口不是「待处理更新」，不计入 badge。
 		expect(center.pendingCount).toBe(0);
 	});
+
+	it("清单正在检查中（updatesAll 为 null）→ 不触发老服务端兜底行", () => {
+		const center = resolveUpdateCenter({
+			inDesktopShell: false,
+			desktop: null,
+			update: null,
+			updatesAll: null,
+			updatesSdk: { running: "1.8.0", bundledInUse: true, newerInstalled: null },
+		});
+
+		expect(center.components).toEqual([]);
+		expect(center.pendingCount).toBe(0);
+	});
 });

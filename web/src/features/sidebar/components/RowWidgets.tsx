@@ -144,6 +144,27 @@ export function EngineGlyph({
 			</span>
 		);
 	}
+	if (key === "keel") {
+		return (
+			<span className={cls} data-engine="keel" title={label} aria-label={ariaLabel} aria-hidden={ariaHidden}>
+				<svg
+					width="14"
+					height="14"
+					viewBox="0 0 24 24"
+					fill="none"
+					stroke="currentColor"
+					strokeWidth="1.8"
+					strokeLinecap="round"
+					strokeLinejoin="round"
+				>
+					<polygon points="12 3 21 8.5 21 15.5 12 21 3 15.5 3 8.5 12 3" />
+					<path d="M12 12 21 8.5" />
+					<path d="M12 12v9" />
+					<path d="M12 12 3 8.5" />
+				</svg>
+			</span>
+		);
+	}
 	if (key === "durable") {
 		return (
 			<span className={cls} data-engine="durable" title={label} aria-label={ariaLabel} aria-hidden={ariaHidden}>

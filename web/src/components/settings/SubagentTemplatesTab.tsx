@@ -89,7 +89,7 @@ export function SubagentTemplatesTab({
 				</select>
 			</FieldRow>
 			{settings.subagentModels.length === 0 && <p className="set-hint">{t("subagentNoModels")}</p>}
-			{engine === "pi" && (
+			{(engine === "pi" || engine === "keel") && (
 				<>
 					<FieldRow label={t("subagentMaxDepth")} tip={t("subagentMaxDepthDesc")}>
 						<select

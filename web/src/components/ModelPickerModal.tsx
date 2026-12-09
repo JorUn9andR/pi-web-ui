@@ -76,10 +76,8 @@ export const ModelPickerModal = memo(function ModelPickerModal({
 					display: "flex",
 					flexDirection: "column",
 					overflow: "hidden",
-					boxShadow: "0 24px 64px rgba(0, 0, 0, 0.55)",
-					background: "var(--bg-elev2, #1b1b24)",
-					borderRadius: "12px",
-					border: "1px solid var(--border)",
+					/* 底色/圆角/边框/阴影由 `.modal.dd-menu-model` 单源提供（QQ 同款玻璃外壳），
+					   这里只留尺寸与排布，避免内联样式盖掉主题与 CSS。 */
 				}}
 			>
 				<div

@@ -30,9 +30,12 @@
 	gap: 8px;
 }
 .present-item {
-	border: 1px solid var(--border-soft);
-	border-radius: 8px;
-	background: var(--bg-elev);
+	/* 与 QQ 浮层同一套玻璃：半透明底 + 模糊 + 内高光；行内卡片圆角取 14px */
+	border: 1px solid transparent;
+	border-radius: 14px;
+	background: color-mix(in oklab, var(--bg-elev) 80%, transparent);
+	backdrop-filter: blur(42px) saturate(1.55);
+	box-shadow: inset 0 1px 0 color-mix(in oklab, var(--text) 10%, transparent);
 	overflow: hidden;
 }
 .present-item.missing {
@@ -113,7 +116,8 @@
 .present-media {
 	display: block;
 	width: 100%;
-	padding: 0 8px 8px;
+	/* 贴边：预览体不留外边距，只有卡片头部保留内边距 */
+	padding: 0;
 	border: 0;
 	background: transparent;
 	cursor: zoom-in;
@@ -123,38 +127,39 @@
 	display: block;
 	max-width: 100%;
 	max-height: 260px;
-	border: 1px solid var(--border-soft);
-	border-radius: 6px;
+	/* 贴边后不再需要自己的边框与圆角：外层卡片的 overflow 已经裁好 */
+	border: 0;
+	border-radius: 0;
 	object-fit: contain;
 }
 .present-media-video {
 	display: block;
-	max-width: calc(100% - 16px);
+	max-width: 100%;
 	max-height: 320px;
-	margin: 0 8px 8px;
-	border-radius: 6px;
+	margin: 0;
+	border-radius: 0;
 	background: #000;
 }
 .present-media-audio {
 	display: block;
-	width: calc(100% - 16px);
-	margin: 0 8px 8px;
+	width: 100%;
+	margin: 0;
 }
 .present-frame {
 	display: block;
-	width: calc(100% - 16px);
+	width: 100%;
 	height: 360px;
-	margin: 0 8px 8px;
-	border: 1px solid var(--border-soft);
-	border-radius: 6px;
+	margin: 0;
+	border: 0;
+	border-radius: 0;
 	background: #fff;
 }
 .present-frame-pdf {
 	height: 420px;
 }
 .present-markdown {
-	padding: 10px 12px;
-	border-top: 1px solid var(--border-soft);
+	padding: 4px 12px 10px;
+	border-top: 0;
 	max-height: 320px;
 	overflow: auto;
 	font-size: var(--fs-13);
@@ -163,7 +168,7 @@
 .present-excerpt {
 	margin: 0;
 	padding: var(--code-pad);
-	border-top: 1px solid var(--code-border);
+	border-top: 0;
 	background: var(--code-bg);
 	color: var(--code-text);
 	font-family: var(--mono);

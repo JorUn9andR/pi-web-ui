@@ -6,7 +6,8 @@
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	background: rgba(4, 5, 8, 0.72);
+	background: color-mix(in oklab, var(--bg, #12141a) 30%, transparent);
+	backdrop-filter: blur(6px) saturate(1.06);
 	padding: 28px;
 	overscroll-behavior: contain;
 }
@@ -21,10 +22,15 @@
 	width: 100%;
 	max-width: 1120px;
 	height: min(88vh, 880px);
-	background: var(--bg-elev2);
-	border: 1px solid var(--border);
-	border-radius: 12px;
-	box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+	/* 与 QQ 工作台/设置弹窗同一套玻璃：半透明底 + 大圆角 + 内高光当反射边 */
+	background: color-mix(in oklab, var(--bg-elev) 80%, transparent);
+	backdrop-filter: blur(42px) saturate(1.55);
+	border: 1px solid transparent;
+	border-radius: 28px;
+	box-shadow:
+		0 40px 90px -30px rgba(0, 0, 0, 0.7),
+		0 2px 8px rgba(0, 0, 0, 0.22),
+		inset 0 1px 0 color-mix(in oklab, var(--text) 12%, transparent);
 	overflow: hidden;
 	overscroll-behavior: contain;
 	transform: translateZ(0);
@@ -38,6 +44,9 @@
 	max-height: none;
 	border-radius: 0;
 	border: none;
+	/* 铺满时不要玻璃：背后是自己的界面，模糊只会降低可读性 */
+	background: var(--bg-elev2);
+	backdrop-filter: none;
 }
 
 .fp-head {

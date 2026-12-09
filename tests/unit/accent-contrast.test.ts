@@ -151,7 +151,7 @@ describe("强调色实底的前景对比度", () => {
 		expect(stylesCss).toMatch(/--button-primary-bg:\s*var\(--accent\)/);
 		expect(stylesCss).toMatch(/--button-primary-fg:\s*var\(--accent-contrast\)/);
 
-		const flowFiles = ["themes/flow-zurich.css"];
+		const flowFiles = ["themes/flow-silk-light.css", "themes/flow-silk-dark.css", "themes/flow-silk-eye.css"];
 		for (const rel of flowFiles) {
 			const css = readFileSync(join(ROOT, rel), "utf8");
 			expect(css).not.toMatch(/\.sandbox-banner-btn\.primary[^}]*color:\s*#000000/);

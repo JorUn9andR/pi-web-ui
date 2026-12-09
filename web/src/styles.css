@@ -42,7 +42,7 @@
 @import "./styles/present.css" layer(base);
 @import "./styles/device-groups.css" layer(base);
 
-@layer guard, base, theme, drawer;
+@layer guard, base, theme, drawer, shell;
 
 @layer base {
 	.desktop-preview {
@@ -1453,6 +1453,32 @@
 	.attach-chip.page {
 		border-color: rgba(56, 189, 248, 0.5);
 		background: color-mix(in srgb, #38bdf8 14%, var(--bg-elev));
+	}
+	/* 进行中的上传：与成品芯片同一几何，只是虚线 + 细进度条——芯片原地「定型」，不换位置。 */
+	.attach-chip.is-pending {
+		border-style: dashed;
+		border-color: color-mix(in srgb, var(--text-dim) 42%, transparent);
+		background: color-mix(in srgb, var(--text-dim) 10%, var(--bg-elev));
+		color: var(--text-dim);
+	}
+	.attach-progress {
+		flex: none;
+		width: 42px;
+		height: 4px;
+		margin: 0;
+		border: none;
+		border-radius: 999px;
+		appearance: none;
+		background: color-mix(in srgb, var(--text-dim) 26%, transparent);
+	}
+	.attach-progress::-webkit-progress-bar {
+		background: color-mix(in srgb, var(--text-dim) 26%, transparent);
+		border-radius: 999px;
+	}
+	.attach-progress::-webkit-progress-value,
+	.attach-progress::-moz-progress-bar {
+		background: var(--accent);
+		border-radius: 999px;
 	}
 	.attach-chip.previewable {
 		cursor: pointer;
@@ -3847,31 +3873,31 @@
 
 		.plugin-topbar-menu.portal
 			.chip
-			> span:not(.update-dot):not(.bg-task-badge):not(.update-badge):not(.plugin-icon-svg):not(.plugin-icon-glyph):not(
-				.chip-emoji
-			):not(.goalbar-opt) {
+			> span:not(.update-dot):not(.bg-task-badge):not(.update-badge):not(.notif-badge):not(.plugin-icon-svg):not(
+				.plugin-icon-glyph
+			):not(.chip-emoji):not(.goalbar-opt) {
 			display: inline;
 		}
 
 		.chip
-			> span:not(.update-dot):not(.bg-task-badge):not(.update-badge):not(.plugin-icon-svg):not(.plugin-icon-glyph):not(
-				.chip-emoji
-			):not(.goalbar-opt) {
+			> span:not(.update-dot):not(.bg-task-badge):not(.update-badge):not(.notif-badge):not(.plugin-icon-svg):not(
+				.plugin-icon-glyph
+			):not(.chip-emoji):not(.goalbar-opt) {
 			display: none;
 		}
 
 		.topbar
 			.chip
-			> span:not(.update-dot):not(.bg-task-badge):not(.update-badge):not(.plugin-icon-svg):not(.plugin-icon-glyph):not(
-				.chip-emoji
-			):not(.goalbar-opt) {
+			> span:not(.update-dot):not(.bg-task-badge):not(.update-badge):not(.notif-badge):not(.plugin-icon-svg):not(
+				.plugin-icon-glyph
+			):not(.chip-emoji):not(.goalbar-opt) {
 			display: inline;
 		}
 
 		@media (min-width: 561px) {
 			.composer-tools
 				.chip
-				> span:not(.update-dot):not(.bg-task-badge):not(.update-badge):not(.plugin-icon-svg):not(
+				> span:not(.update-dot):not(.bg-task-badge):not(.update-badge):not(.notif-badge):not(.plugin-icon-svg):not(
 					.plugin-icon-glyph
 				):not(.chip-emoji):not(.goalbar-opt) {
 				display: inline;
@@ -5228,6 +5254,30 @@
 	}
 }
 
+/* `shell` 是层序最后一层：只放「跨主题的组件外壳覆盖」。
+   起因是主题基底的 `.dd-menu` 住在 `theme` 层（层序 guard < base < theme < drawer），
+   组件样式写在 `base` 里再高的选择器也会被主题盖掉；外壳类需求统一落在这里。 */
+@layer shell {
+	/* 模型选择弹窗（ModelPickerModal）：与 QQ 工作台/设置/文件预览同一套玻璃外壳。
+	   尺寸、内边距、列表排布一律不动，只换底色/圆角/阴影，并把 1px 边框收成透明。 */
+	.modal.dd-menu-model {
+		border-radius: 28px;
+		border-color: transparent;
+		background: color-mix(in oklab, var(--bg-elev) 80%, transparent);
+		backdrop-filter: blur(42px) saturate(1.55);
+		box-shadow:
+			0 40px 90px -30px rgba(0, 0, 0, 0.7),
+			0 2px 8px rgba(0, 0, 0, 0.22),
+			inset 0 1px 0 color-mix(in oklab, var(--text) 12%, transparent);
+	}
+
+	/* 遮罩只作用于模型选择弹窗，别影响其它弹窗 */
+	.modal-backdrop:has(> .modal.dd-menu-model) {
+		background: color-mix(in oklab, var(--bg) 30%, transparent);
+		backdrop-filter: blur(6px) saturate(1.06);
+	}
+}
+
 @layer guard {
 	.mermaid-svg svg .titleText,
 	.mermaid-svg svg foreignObject .edgeLabel {
@@ -5987,8 +6037,10 @@
 /* =========================================================
    左侧边栏 · 方案 C（Chat-First Soft 极净对话流 · 复刻版）
    ========================================================= */
-.lp-panel {
-	background: color-mix(in srgb, var(--bg-elev, var(--bg)) 96%, var(--text) 4%);
+@layer base {
+	.lp-panel {
+		background: color-mix(in srgb, var(--bg-elev, var(--bg)) 96%, var(--text) 4%);
+	}
 }
 .lp-panel .lp-section {
 	border-bottom: none;

@@ -41,9 +41,26 @@ function attachIconName(a: ComposerAttachmentItem): string {
 	return "attachment";
 }
 
+/**
+ * 进行中的上传（图片解码 / 文件读盘）：它不是附件，只是这件附件「还没定型」。
+ *
+ * 必须作为 `attach-row` 里的 pending 芯片出现，跟成品芯片同一行、同一锚点：芯片在原地从
+ * 「准备中」变成「可发送」，用户看不到任何位移。若另起一行渲染到消息区（历史上就是这样），
+ * 它既没有输入区的 `--chat-inset` 水平内衬、也没计进 `--composer-strip`，于是粘贴图片时
+ * 「image.png」先贴聊天列左缘、准备好后再瞬移到输入框上方。
+ */
+export interface ComposerPendingUpload {
+	id: string;
+	name: string;
+	/** `undefined` = 还没拿到进度（原生 `<progress>` 的不确定态）。 */
+	percent?: number;
+}
+
 export interface ComposerAttachmentChipsProps {
 	attachRowRef: RefObject<HTMLDivElement | null>;
 	attachments: ComposerAttachmentItem[];
+	/** 进行中的上传；渲染在附件之后，定型后正好落在同一个坑位。 */
+	pendingUploads?: ComposerPendingUpload[];
 	botDraftMode: boolean;
 	onCancelBotDraft: () => void;
 	onRemoveAttachment: (key: string) => void;
@@ -53,13 +70,15 @@ export interface ComposerAttachmentChipsProps {
 export function ComposerAttachmentChips({
 	attachRowRef,
 	attachments,
+	pendingUploads,
 	botDraftMode,
 	onCancelBotDraft,
 	onRemoveAttachment,
 	onAnnotateImage,
 }: ComposerAttachmentChipsProps) {
 	const t = useT();
-	if (attachments.length === 0 && !botDraftMode) return null;
+	const pending = pendingUploads ?? [];
+	if (attachments.length === 0 && pending.length === 0 && !botDraftMode) return null;
 
 	return (
 		<div className="attach-row" ref={attachRowRef}>
@@ -195,6 +214,33 @@ export function ComposerAttachmentChips({
 					</span>
 				);
 			})}
+			{pending.map((p) => {
+				const label =
+					p.percent === undefined
+						? t("uploadPreparing", { name: p.name })
+						: t("uploadReading", { name: p.name, percent: p.percent });
+				return (
+					<span
+						key={p.id}
+						className="attach-chip is-pending"
+						role="status"
+						aria-busy="true"
+						aria-label={label}
+						title={label}
+					>
+						<HostIcon name={isPendingImageName(p.name) ? "image" : "attachment"} />
+						<span className="attach-label" title={p.name}>
+							{p.name}
+						</span>
+						<progress className="attach-progress" max={100} value={p.percent} />
+					</span>
+				);
+			})}
 		</div>
 	);
+}
+
+/** 上传中的条目只有文件名可用：按扩展名选图标，不做内容嗅探。 */
+function isPendingImageName(name: string): boolean {
+	return /\.(png|jpe?g|gif|webp|bmp|svg)$/i.test(name);
 }

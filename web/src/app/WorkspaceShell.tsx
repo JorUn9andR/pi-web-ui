@@ -364,6 +364,13 @@ export function WorkspaceShell({
 	const terminalDock = useTerminalDock();
 	const terminalSide = isMobile ? "bottom" : terminalDock.side;
 
+	// 进行中的上传：作为附件行（`ComposerAttachmentChips`）里的 pending 芯片原地显示。
+	// 数组必须引用稳定，否则 ChatInput 的 memo 每帧都失效；只在 `attachmentProgress` 变化时重建。
+	const pendingUploads = useMemo(
+		() => Object.entries(attachmentProgress).map(([id, item]) => ({ id, ...item })),
+		[attachmentProgress],
+	);
+
 	// recap 只认会话身份 + 消息总数；对象保持引用稳定，否则 ChatInput 的 memo 每帧都失效。
 	const recapContext = useMemo(
 		() => ({
@@ -1144,14 +1151,6 @@ export function WorkspaceShell({
 															: chat.state?.plan
 													}
 												/>
-												{Object.entries(attachmentProgress).map(([id, item]) => (
-													<div key={id} role="status">
-														{item.percent === undefined
-															? t("uploadPreparing", { name: item.name })
-															: t("uploadReading", { name: item.name, percent: item.percent })}
-														<progress max={100} value={item.percent} aria-label={item.name} />
-													</div>
-												))}
 												{sharedReadOnly ? (
 													<div className="sound-hint" role="status">
 														Read-only conversation. Questions and approvals remain available above.
@@ -1200,6 +1199,7 @@ export function WorkspaceShell({
 														providers={chat.providers}
 														defaultModel={chat.defaultModel}
 														attachments={attachments}
+														pendingUploads={pendingUploads}
 														onRemoveAttachment={removeAttachmentCb}
 														onAnnotateImage={annotateImageCb}
 														onAddImageFiles={addImageFilesCb}

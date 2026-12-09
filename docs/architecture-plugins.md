@@ -375,3 +375,15 @@ HTTP MCP 卡片的 OAuth 登录通过 `mcp_oauth_start {reqId,name,scope}` 发�
 刷新写回在 `mcp-auth.json.lock` 内执行 compare-and-swap：比较网络调用前读到的来源键、tokens、绝对过期时间、客户端注册与 discovery。凭据被删除时不恢复；重新登录、客户端或授权端点发生变化时丢弃旧刷新结果，返回当前库里的 token（删除则为 null）。合并保留其它服务器与当前条目的非凭据字段；只有实际刷新旧 URL 键时才迁移并删除该旧键，独立的旧键不会被误删。刷新失败的回退也重新读库，避免发送注销前捕获的 token。
 
 每个 HTTP RPC 从读取凭据前就登记为在途请求并启动超时；同一取消信号贯穿刷新锁/库锁等待、令牌请求、响应体、重试和写回前检查。401 的 `staleToken` 来自该请求实际发送的 Authorization，不能使用客户端共享的“最近 token”。并发刷新沿用跨进程锁串行化，不共享取消控制器：取消等待者不会终止持锁者，取消持锁者不会提交迟到结果，其余调用者自行重新读库。超时、调用方取消与 `close()` 立即结束 RPC；通知也有独立的 8s 截止时间并由 `close()` 取消。已在授权服务器发生的刷新令牌轮换无法撤回；本地取消会丢弃结果，此时可能需要重新登录。回归见 `tests/unit/mcp-oauth-concurrency.test.ts`。
+
+## 引擎自带插件行（DSH profile）
+
+上面讲的是**我们自己的**插件体系（`<dataDir>/plugins/`）。DSH 引擎另有一套自己的插件树：`dsh --profile acp --dump-config` 打出来的每一行都来自 bundle 层 + profile `cordis.patch.yml` + home patch 的组合，任何一行都能被上层 patch 换掉。我们只买它的 ACP 面（`server/universal/drivers/dsh-acp-driver.ts` spawn `dsh acp`），所以这套树归它，我们只做两件不越界的事：
+
+**装包归人，不归模型。** `dsh plugin --profile acp add <pkg>`（转 pnpm，在 profile 目录内）装完会由 `dsh-plugin-manager` 的 `reconcile()` 自动把声明了 `dsh.bundle` 的依赖追加进 `dsh.profile.bundles`，patch 文件也会被校验；没声明 `dsh.bundle` 的包只得到一句 warning（`installed as a plain dependency`），要手写 `- insert: [{id, name}]` 行才进树。这一步是供应链动作，我们没有把它做成工具。
+
+**开关归我们，写在我们的层。** `server/dsh-plugin-overlay.ts`★ 是唯一口径：`readDshProfileRows()` 跑一次 `dsh --profile acp --dump-config`（纯配置、不 boot、实测 ~80ms）解析出「有哪些行、关没关、是哪一层打的」，`readDshOverlay()` / `writeDshOverlay()` 维护 `<dataDir>/dsh/overlay.json`（`[{id, disabled}]`），`DshAcpDriver.resolveLaunchAsync()` 把它作为**最后一个** `--patch` 层交给引擎。因此：用户的 `~/.dsh` 一个字都不改（删掉覆盖层即复原）、我们的判定优先、解析器对 `!!js` 表达式与分组子项一律跳过（只认顶格 `- id:` 与紧邻的 `name:` / `disabled:`）。
+
+**生效时机不需要额外机制。** `AcpAgentDriver.sendPrompt` 每一轮都 `spawn` 一个新的 `dsh acp` 进程（`stopRun()` 收尾），插件树在 boot 时重新组合 —— 所以插件行改动**下一轮对话**就生效，既不用开 `hmr`（`dsh-acp-app` 默认把它关掉，官方不对「自动化客户端 + 运行中重载」担保），也不用重启服务或重启对话。
+
+**工具面**：`server/engine-plugin-tool.ts` 的 `engine_plugin`（`list` / `enable` / `disable` / `clear`）由宿主定义，pi 走 `HostToolPorts.enginePlugin`（`server/index.ts` 装配），外部引擎走内部 MCP 桥（`server/tool-bridge-host.ts`），两边是同一个工厂。默认关（等于允许模型动引擎装配），改开关时命中默认审批规则 `builtin.engine-plugin.toggle`（先问一句）；纯 `list` 不问。回归：`tests/unit/dsh-plugin-overlay.test.ts`、`tests/unit/dsh-acp-driver.test.ts`、`tests/unit/tool-registration.test.ts`。

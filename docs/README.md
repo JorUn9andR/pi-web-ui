@@ -41,6 +41,7 @@
 | [`architecture-desktop-update.md`](architecture-desktop-update.md)         | 桌面应用内更新：主进程状态机、能力判定（dev/便携/无 feed）、失败分类、发布说明、IPC 三面对齐                                                                | 动桌面更新、更新面板、发布说明                   |
 | [`architecture-desktop-runtime.md`](architecture-desktop-runtime.md)       | 桌面更新演进方案（设计稿）：壳/运行时双层、自有密钥签名、版本闸门、三平台矩阵、切换与回滚、分阶段落地                                                       | 规划桌面运行时自更新、免证书路线、发布产物改造   |
 | [`architecture-kernel.md`](architecture-kernel.md)                         | 内核与客户端：一份运行时/一个内核、数据目录单实例锁、壳的内核判定、一键装系统服务、`/api/health.kernel`                                                     | 动内核启动、桌面拉起内核、服务安装、单实例约束   |
+| [`architecture-keel-engine.md`](architecture-keel-engine.md)               | 独立引擎 `keel` 架构方案：基于 `@earendil-works/pi-ai`、DSH 式极简微内核（`provide/inject/effect`/Profile 替换）+ Pi 式运行态原语、不动现有 `pi` 引擎       | 开发或演进 `keel-engine/` 独立引擎               |
 | [`architecture-system-integration.md`](architecture-system-integration.md) | Windows 系统集成：默认浏览器/文件关联注册表布局、UserChoice 限制、argv/单实例打开链路、office 插件工作区外与远程文档                                        | 动桌面默认应用、双击打开、文件关联               |
 | [`plugin-hongguo.md`](plugin-hongguo.md)                                   | hongguo 插件：悬浮 / 分屏播放、选集续播、媒体代理、FFmpeg、缓存与常驻生命周期                                                                               | 动短剧播放器、播放布局或媒体接口                 |
 | [`mobile.md`](mobile.md)                                                   | React + Capacitor 手机客户端、设备中心登录与多设备切换、极光 / APNs 通知与构建验收                                                                          | 动手机 App、后台通知、native 设备连接            |
@@ -79,11 +80,13 @@
 
 ## 四、参考材料（○，不必通读）
 
-| 位置                                                               | 内容                                                                                                          |
-| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
-| [`agent-bot-design.md`](agent-bot-design.md)                       | Bot 独立化设计稿：私聊（普通对话+Bot 绑定）/群聊派活、一句话创建、独立记忆与预算                              |
-| [`proposals/`](proposals)                                          | 设计与历史决策（渠道任务面、消息中心、画布音频与触发、渠道 S0、预案）；已落地部分以对应 architecture 文档为准 |
-| [`presets/README.md`](presets/README.md) · [`examples/`](examples) | 预设交换格式示例与内置预设样例                                                                                |
+| 位置                                                                     | 内容                                                                                                                              |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| [`agent-bot-design.md`](agent-bot-design.md)                             | Bot 独立化设计稿：私聊（普通对话+Bot 绑定）/群聊派活、一句话创建、独立记忆与预算                                                  |
+| [`architecture-universal-cordis.md`](architecture-universal-cordis.md)   | 外部引擎宿主层拆解方案稿：按契约切（ACP 子代理运行态 → 装配 → 纯函数规划器），Cordis 原语只在子代理域试点；含量化基线与被否决方案 |
+| [`architecture-keel-engine-meter.md`](architecture-keel-engine-meter.md) | `keel-engine` 用量计量与对话生命周期方案稿：底栏三项读数、恢复/压缩/中断/关停的计量模型与副作用回收                               |
+| [`proposals/`](proposals)                                                | 设计与历史决策（渠道任务面、消息中心、画布音频与触发、渠道 S0、预案）；已落地部分以对应 architecture 文档为准                     |
+| [`presets/README.md`](presets/README.md) · [`examples/`](examples)       | 预设交换格式示例与内置预设样例                                                                                                    |
 
 ## 五、按场景的阅读路线
 

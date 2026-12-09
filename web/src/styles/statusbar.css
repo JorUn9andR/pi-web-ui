@@ -819,7 +819,7 @@
 	.bar-item
 	> span:not(.bar-item-icon):not(.brand-logo):not(.bar-item-brand-logo):not(.plugin-icon-svg):not(
 		.plugin-icon-glyph
-	):not(.bg-task-badge):not(.update-badge):not(.update-dot) {
+	):not(.bg-task-badge):not(.update-badge):not(.update-dot):not(.notif-badge) {
 	display: none;
 }
 

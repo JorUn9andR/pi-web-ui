@@ -127,6 +127,8 @@ interface ChatInputProps {
 		key?: string;
 	}[];
 	onRemoveAttachment: (path: string) => void;
+	/** 进行中的上传（图片解码 / 文件读盘）：由附件行原地显示，禁另起一行（见 `ComposerAttachmentChips`）。 */
+	pendingUploads?: import("../features/composer/ComposerAttachmentChips").ComposerPendingUpload[];
 	onAnnotateImage?: (attachment: ChatInputProps["attachments"][number], dataUrl: string) => void | Promise<void>;
 	onAddImageFiles: (files: File[]) => void;
 	onAddLocalFiles: (files: File[]) => void;
@@ -192,6 +194,7 @@ export const ChatInput = memo(function ChatInput({
 	models,
 	modelsLoading,
 	attachments,
+	pendingUploads,
 	onRemoveAttachment,
 	onAnnotateImage,
 	onAddImageFiles,
@@ -309,6 +312,7 @@ export const ChatInput = memo(function ChatInput({
 		maxH: COMPOSER_MAX_H,
 		text,
 		attachmentsCount: attachments.length,
+		pendingUploadsCount: pendingUploads?.length ?? 0,
 		quickPhrasesEnabled,
 		quickPhrasesCount: quickPhrases.length,
 		taRef,
@@ -1177,6 +1181,7 @@ export const ChatInput = memo(function ChatInput({
 			<ComposerAttachmentChips
 				attachRowRef={attachRowRef}
 				attachments={attachments}
+				pendingUploads={pendingUploads}
 				botDraftMode={botDraftMode}
 				onCancelBotDraft={() => setBotDraftMode(false)}
 				onRemoveAttachment={onRemoveAttachment}

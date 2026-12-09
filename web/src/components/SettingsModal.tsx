@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { FiChevronLeft, FiMoon, FiSearch, FiSettings, FiSun, FiX } from "react-icons/fi";
+import { FiChevronLeft, FiSearch, FiSettings, FiX } from "react-icons/fi";
 import { excludeBuiltinModules, isBuiltinModule } from "../../../server/builtin-modules";
 import { AGENT_TOOL_CATALOG, filterToolsByPreset } from "../../../server/tool-manager.js";
 import { appSend, useAppGlobals, useEngineStatuses } from "../app-globals";
@@ -117,7 +117,7 @@ function LoadedSettingsModal({
 	const engines = useEngineStatuses();
 	const isClaude = engine === "claude";
 	const isCodex = engine === "codex";
-	const isPi = engine === "pi";
+	const isPi = engine === "pi" || engine === "keel";
 	const defaultTab: SettingsTab = isPi ? "prompt" : "models";
 	const [tab, setTab] = useState<SettingsTab>(initialSection ?? defaultTab);
 	const modalRef = useRef<HTMLDivElement>(null);
@@ -233,7 +233,6 @@ function LoadedSettingsModal({
 		recentLogs,
 		clearRecentLogs,
 		currentScheme,
-		toggleAppearance,
 		searchPaletteOpen,
 		setSearchPaletteOpen,
 		searchActiveIdx,
@@ -407,15 +406,6 @@ function LoadedSettingsModal({
 					</div>
 
 					<div className="settings-head-actions">
-						<button
-							type="button"
-							className="settings-appearance-btn"
-							title={currentScheme === "dark" ? t("settingsSwitchLightMode") : t("settingsSwitchDarkMode")}
-							aria-label={currentScheme === "dark" ? t("settingsSwitchLightMode") : t("settingsSwitchDarkMode")}
-							onClick={toggleAppearance}
-						>
-							{currentScheme === "dark" ? <FiSun /> : <FiMoon />}
-						</button>
 						<button
 							type="button"
 							className={`settings-live-pill${saveStatus === "saving" ? " syncing" : ""}${

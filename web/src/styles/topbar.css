@@ -52,9 +52,9 @@
 
 .topbar.no-labels
 	.chip
-	> span:not(.bg-task-badge):not(.update-badge):not(.update-dot):not(.plugin-icon-svg):not(.plugin-icon-glyph):not(
-		.chip-emoji
-	):not(.goalbar-opt),
+	> span:not(.bg-task-badge):not(.update-badge):not(.update-dot):not(.notif-badge):not(.plugin-icon-svg):not(
+		.plugin-icon-glyph
+	):not(.chip-emoji):not(.goalbar-opt),
 .topbar.no-labels .tb-tab > span:not(.plugin-icon-svg):not(.plugin-icon-glyph):not(.chip-emoji),
 .topbar.no-labels .plugin-topbar-item > span:not(.plugin-icon-svg):not(.plugin-icon-glyph):not(.chip-emoji),
 .topbar.no-labels .panel-toggle > span:not(.plugin-icon-svg):not(.plugin-icon-glyph):not(.chip-emoji),
@@ -1506,9 +1506,10 @@ body.is-desktop-mac:not(.is-desktop-fullscreen) .topbar {
 	gap: 7px;
 	margin: 2px 8px 6px;
 	padding: 0 8px;
-	border: 1px solid var(--border);
-	border-radius: 7px;
-	background: var(--bg-elev);
+	/* 无描边：靠浅面 + 聚焦时的强调色环分层 */
+	border: 0;
+	border-radius: 9px;
+	background: color-mix(in oklab, var(--text) 5%, transparent);
 	color: var(--text-faint);
 }
 
@@ -1519,8 +1520,8 @@ body.is-desktop-mac:not(.is-desktop-fullscreen) .topbar {
 	width: calc(100% - 16px);
 	margin: 0 8px 6px;
 	padding: 4px 8px;
-	border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border));
-	border-radius: 7px;
+	border: 1px solid transparent;
+	border-radius: 9px;
 	background: var(--accent-soft);
 	color: var(--text);
 	font-size: var(--fs-11-5);
@@ -1531,7 +1532,7 @@ body.is-desktop-mac:not(.is-desktop-fullscreen) .topbar {
 }
 
 .dd-current-row:hover {
-	border-color: var(--accent);
+	background: color-mix(in oklab, var(--accent) 22%, transparent);
 }
 
 .dd-current-tag {
@@ -1579,7 +1580,8 @@ body.is-desktop-mac:not(.is-desktop-fullscreen) .topbar {
 	white-space: nowrap;
 }
 .dd-search-row:focus-within {
-	border-color: var(--accent);
+	background: color-mix(in oklab, var(--text) 8%, transparent);
+	box-shadow: 0 0 0 1.5px var(--accent);
 }
 .dd-search-row svg {
 	flex: none;

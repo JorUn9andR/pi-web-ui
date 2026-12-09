@@ -12,6 +12,8 @@ export interface UseComposerResizeOptions {
 	maxH: number;
 	text: string;
 	attachmentsCount: number;
+	/** 进行中的上传也算带子里的一行（与附件同一行），行首次出现时同样要重测。 */
+	pendingUploadsCount: number;
 	quickPhrasesEnabled: boolean;
 	quickPhrasesCount: number;
 	taRef: RefObject<HTMLTextAreaElement | null>;
@@ -27,6 +29,7 @@ export function useComposerResize({
 	maxH,
 	text,
 	attachmentsCount,
+	pendingUploadsCount,
 	quickPhrasesEnabled,
 	quickPhrasesCount,
 	taRef,
@@ -101,7 +104,7 @@ export function useComposerResize({
 			ro.disconnect();
 			root.style.removeProperty("--quick-row-h");
 		};
-	}, [attachmentsCount, quickPhrasesEnabled, quickPhrasesCount, recapEnabled]);
+	}, [attachmentsCount, pendingUploadsCount, quickPhrasesEnabled, quickPhrasesCount, recapEnabled]);
 
 	return {
 		composerH,
