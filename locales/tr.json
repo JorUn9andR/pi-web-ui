@@ -427,6 +427,7 @@
 		"pinnedConversation": "Sabitlendi: başka bir konuşmaya geçtiğinizde bu konuşma, elle çıkarılana kadar «Çalışan konuşmalar» içinde kalır",
 		"dismissFinishedSubagents": "Bitmiş alt ajanları kapat ({n})",
 		"dismissFinishedSubagentsScoped": "Bu konuşmadaki bitmiş alt ajanları kapat (iç içe olanlar dahil, {n})",
+		"stopSubagent": "Stop subagent (parent keeps running)",
 		"dismissStreamingConfirm": "Hâlâ çalışıyor — zorla kapatmayı onaylıyor musunuz? (Çalışma durdurulacak)",
 		"dismissForceAll": "Tümünü zorla kapat",
 		"forceDismissTitle": "Bu konuşmayı ve tüm {n} alt ajanı zorla kapat (çalışan {m} tanesi durdurulacak)",

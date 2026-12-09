@@ -1816,6 +1816,7 @@ export type ClientMessage =
 	| { type: "pin_conversation"; id: string; pinned: boolean }
 	| { type: "pin_session"; path: string; pinned: boolean }
 	| { type: "dismiss_finished_subagents"; parentId?: string }
+	| { type: "stop_subagent"; id: string }
 	| { type: "schedule_list" }
 	| { type: "schedule_save"; task: SchedulerTaskInput }
 	| { type: "schedule_delete"; id: string }

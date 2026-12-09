@@ -674,7 +674,12 @@ export class MultiEngineBroker {
 			if (wasCliOverlay) this.emitMergedConversations();
 			return withService(this.activeEngine, cs);
 		}
-		if (msg.type === "dismiss_conversation" || msg.type === "rename_conversation" || msg.type === "pin_conversation") {
+		if (
+			msg.type === "dismiss_conversation" ||
+			msg.type === "rename_conversation" ||
+			msg.type === "pin_conversation" ||
+			msg.type === "stop_subagent"
+		) {
 			const owner = this.convEngineMap.get(msg.id);
 			if (owner && owner !== this.activeEngine) {
 				const cs = await this.ensureAttached(owner);

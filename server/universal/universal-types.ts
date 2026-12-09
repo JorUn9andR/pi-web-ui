@@ -57,6 +57,10 @@ export interface UniversalConversation {
 	subagentHandoffFrom?: string[];
 	/** True for a native (engine-side) subagent session: view only, never prompted by the client. */
 	subagentReadOnly?: boolean;
+	/** The engine-side session id behind a native child (`subagentReadOnly`); used for `session/cancel`. */
+	subagentAcpSessionId?: string;
+	/** The native child advertised ACP `capabilities.cancel`; only then may the host stop it. */
+	subagentCancelable?: boolean;
 	/** The engine could no longer observe a live child (ACP `state: unknown`). */
 	subagentUnknown?: boolean;
 }

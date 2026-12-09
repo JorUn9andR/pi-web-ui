@@ -427,6 +427,7 @@
 		"pinnedConversation": "Angeheftet: bleibt in laufenden Chats, wenn du wechselst, bis es explizit entfernt wird",
 		"dismissFinishedSubagents": "Fertige Subagents schließen ({n})",
 		"dismissFinishedSubagentsScoped": "Fertige Subagents unter diesem Chat schließen, inkl. verschachtelter ({n})",
+		"stopSubagent": "Stop subagent (parent keeps running)",
 		"dismissStreamingConfirm": "Läuft noch — Schließen erzwingen? (Die Ausführung wird abgebrochen)",
 		"dismissForceAll": "Alle zwangsweise schließen",
 		"forceDismissTitle": "Diese Unterhaltung und alle {n} Subagent(s) erzwungen schließen ({m} laufende werden abgebrochen)",

@@ -4116,6 +4116,7 @@ wss.on("connection", (ws) => {
 				msg.type === "switch_conversation" ||
 				msg.type === "switch_session" ||
 				msg.type === "dismiss_conversation" ||
+				msg.type === "stop_subagent" ||
 				msg.type === "rename_conversation" ||
 				msg.type === "pin_conversation" ||
 				msg.type === "delete_session" ||

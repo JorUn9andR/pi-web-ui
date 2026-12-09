@@ -470,6 +470,80 @@ describe("Universal Agent 底座体系单测", () => {
 			session.dispose();
 		});
 
+		it("原生子代理可单独停止：只向声明 cancel 能力的子会话发停止请求", async () => {
+			let resolveRun: (() => void) | undefined;
+			class CancelableNativeSubagentDriver extends MockAgentDriver {
+				readonly cancelCalls: string[] = [];
+
+				override async createSession() {
+					return "root-cancel";
+				}
+
+				override async sendPrompt(_prompt: string, _attachments: any, sink: AgentEventSink): Promise<void> {
+					sink.onSubagentSpawned?.({
+						sessionId: "child-cancel",
+						parentSessionId: "root-cancel",
+						title: "Cancelable",
+						description: "explore",
+						capabilities: { cancel: true },
+						state: { state: "running" },
+					});
+					sink.onSubagentSpawned?.({
+						sessionId: "child-nocancel",
+						parentSessionId: "root-cancel",
+						title: "Fixed",
+						description: "explore",
+						state: { state: "running" },
+					});
+					sink.onTextDelta("working");
+					await new Promise<void>((resolve) => {
+						resolveRun = resolve;
+					});
+				}
+
+				override async cancelSubagent(sessionId: string): Promise<boolean> {
+					this.cancelCalls.push(sessionId);
+					return true;
+				}
+
+				override async abort(): Promise<void> {
+					resolveRun?.();
+				}
+			}
+
+			const sent: ServerMessage[] = [];
+			const driver = new CancelableNativeSubagentDriver(tempDir);
+			const session = new UniversalSession({
+				clientId: "test-native-subagents-cancel",
+				cwd: tempDir,
+				send: (msg) => sent.push(msg),
+				store: new UniversalSessionStore(tempDir),
+				driver,
+			});
+
+			const promptPromise = session.prompt("start");
+			await vi.waitFor(
+				() => {
+					const frame = sent.filter((m) => m.type === "conversations").at(-1) as
+						Extract<ServerMessage, { type: "conversations" }> | undefined;
+					expect(frame?.conversations.find((c) => c.id === "acp-sa-child-cancel")?.isStreaming).toBe(true);
+				},
+				{ timeout: 5_000 },
+			);
+
+			// 没声明 cancel 的子会话：本地拒绝并提示，不发停止请求。
+			await session.stopSubagent("acp-sa-child-nocancel");
+			expect(driver.cancelCalls).toEqual([]);
+			expect(sent.some((m) => m.type === "notice" && m.level === "warning")).toBe(true);
+
+			await session.stopSubagent("acp-sa-child-cancel");
+			expect(driver.cancelCalls).toEqual(["child-cancel"]);
+
+			await session.abort();
+			await promptPromise;
+			session.dispose();
+		});
+
 		it("模型列表保留驱动提供的 reasoning/vision/provider，不再硬编码 true", async () => {
 			class MetadataDriver extends MockAgentDriver {
 				override async listModels() {

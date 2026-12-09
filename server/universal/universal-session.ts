@@ -4731,6 +4731,17 @@ export class UniversalSession implements DispatchSession {
 				existing.subagentParentId = parentConv.id;
 				changed = true;
 			}
+			if (existing.subagentAcpSessionId !== info.sessionId) {
+				existing.subagentAcpSessionId = info.sessionId;
+				changed = true;
+			}
+			if (info.capabilities) {
+				const cancelable = Boolean(info.capabilities.cancel);
+				if (existing.subagentCancelable !== cancelable) {
+					existing.subagentCancelable = cancelable;
+					changed = true;
+				}
+			}
 			if (changed) this.emitConversations();
 			return existing;
 		}
@@ -4751,6 +4762,8 @@ export class UniversalSession implements DispatchSession {
 			subagentState: info.replaying ? "unknown" : "running",
 			subagentStreaming: !info.replaying,
 			subagentReadOnly: true,
+			subagentAcpSessionId: info.sessionId,
+			subagentCancelable: Boolean(info.capabilities?.cancel),
 			subagentUnknown: Boolean(info.replaying),
 			stats: this.emptyStats(),
 		};
@@ -4817,6 +4830,7 @@ export class UniversalSession implements DispatchSession {
 					if (flags.state === "canceled") childConv.subagentCanceled = true;
 				}
 				if (next.title?.trim()) childConv.title = next.title.trim();
+				if (next.capabilities) childConv.subagentCancelable = Boolean(next.capabilities.cancel);
 				childConv.updatedAt = Date.now();
 				this.emitConversations();
 				if (this.activeConvId === childConv.id) this.flushSnapshot();
@@ -5416,9 +5430,58 @@ export class UniversalSession implements DispatchSession {
 		};
 	}
 
+	/**
+	 * The driver that owns a native child's ACP connection: the root of its parent chain.
+	 * Children are announced on that run's connection, and nested children may sit under
+	 * another native child, so walk `subagentParentId` up to the root conversation.
+	 */
+	private rootDriverForNativeSubagent(conv: UniversalConversation): BaseAgentDriver | undefined {
+		let cur: UniversalConversation | undefined = conv;
+		const seen = new Set<string>();
+		while (cur?.subagentParentId) {
+			if (seen.has(cur.id)) return undefined;
+			seen.add(cur.id);
+			cur = this.conversations.get(cur.subagentParentId);
+		}
+		if (!cur || cur.isSubagent) return undefined;
+		return this.conversationDrivers.get(cur.id) ?? (cur.id === this.activeConvId ? this.driver : undefined);
+	}
+
 	async stopSubagent(convId: string): Promise<void> {
 		const conv = this.conversations.get(convId);
 		if (!conv) return;
+
+		// Native (ACP) children have no host-side driver: only the engine can cancel them,
+		// and only while the child advertised `capabilities.cancel`.
+		if (conv.subagentReadOnly) {
+			if (!conv.subagentStreaming) return;
+			const sessionId = conv.subagentAcpSessionId ?? "";
+			if (!conv.subagentCancelable || !sessionId) {
+				this.emitNotice(
+					"warning",
+					`子代理「${conv.title}」未声明可取消，无法单独停止；请等待它自行结束`,
+					`Subagent "${conv.title}" did not advertise cancel support; it cannot be stopped individually.`,
+				);
+				return;
+			}
+			const driver = this.rootDriverForNativeSubagent(conv);
+			const cancelled = driver ? await driver.cancelSubagent?.(sessionId) : false;
+			if (cancelled) {
+				conv.updatedAt = Date.now();
+				this.emitNotice(
+					"info",
+					`已请求停止子代理「${conv.title}」，等待引擎收尾`,
+					`Requested stop for subagent "${conv.title}"; waiting for the engine to settle it`,
+				);
+			} else {
+				this.emitNotice(
+					"warning",
+					`无法停止子代理「${conv.title}」：引擎当前不可取消（能力已撤回或父回合已结束）`,
+					`Could not stop subagent "${conv.title}": the engine cannot cancel it right now (capability withdrawn or parent turn ended)`,
+				);
+			}
+			return;
+		}
 
 		conv.subagentCanceled = true;
 		conv.subagentStreaming = false;

@@ -427,6 +427,7 @@
 		"pinnedConversation": "Épinglée : reste dans les discussions en cours quand vous changez, jusqu'à un retrait explicite",
 		"dismissFinishedSubagents": "Fermer les sous-agents terminés ({n})",
 		"dismissFinishedSubagentsScoped": "Fermer les sous-agents terminés sous ce chat, imbriqués inclus ({n})",
+		"stopSubagent": "Stop subagent (parent keeps running)",
 		"dismissStreamingConfirm": "Toujours en cours — forcer la fermeture ? (L'exécution sera interrompue)",
 		"dismissForceAll": "Forcer tout fermer",
 		"forceDismissTitle": "Forcer la fermeture de cette conversation et des {n} sous-agent(s) ({m} en cours seront interrompus)",

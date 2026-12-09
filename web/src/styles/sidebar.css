@@ -1814,6 +1814,15 @@ svg.status-spinner-right {
 	background: color-mix(in srgb, var(--amber) 22%, var(--bg-elev2, #1c1f28));
 }
 
+/* Native subagent rows: stop the child's own run without dismissing the row. */
+.lp-row .lp-del.lp-stop {
+	right: 58px;
+}
+.lp-row .lp-del.lp-stop:hover {
+	color: var(--red);
+	background: color-mix(in srgb, var(--red) 22%, var(--bg-elev2, #1c1f28));
+}
+
 .session-rename-input {
 	flex: 1;
 	min-width: 0;

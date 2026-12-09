@@ -423,6 +423,7 @@
 	"pinnedConversation": "已钉住：切换到其他对话时，本对话会一直留在「运行的对话」里，直到被手动移出",
 	"dismissFinishedSubagents": "关闭已结束子代理（{n}）",
 	"dismissFinishedSubagentsScoped": "关闭已结束子代理（{n}）",
+	"stopSubagent": "停止子代理（父对话照常）",
 	"dismissStreamingConfirm": "仍在运行，确认强行关闭？（运行将被中止）",
 	"dismissForceAll": "强制全关",
 	"forceDismissTitle": "强行关闭本对话及全部 {n} 个子代理（运行中的 {m} 个将被中止）",

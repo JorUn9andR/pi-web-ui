@@ -156,6 +156,8 @@ export interface DispatchSession {
 	/** 通知引擎当前是否为连接的主激活引擎；切走时非激活引擎可清理未保留的空白对话。 */
 	setEngineActive?(active: boolean): void;
 	dismissFinishedSubagents(parentId?: string): Promise<void>;
+	/** Stop one subagent without dismissing it (native ACP children: `session/cancel`). */
+	stopSubagent?(convId: string): Promise<void>;
 	persistConversation?(id: string): Promise<void>;
 	setConversationPinned?(id: string, pinned: boolean): Promise<void>;
 	pinSession?(path: string, pinned: boolean): Promise<void>;

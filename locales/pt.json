@@ -427,6 +427,7 @@
 		"pinnedConversation": "Fixada: permanece em Chats em execução quando você troca de conversa até ser removida explicitamente",
 		"dismissFinishedSubagents": "Fechar os subagentes terminados ({n})",
 		"dismissFinishedSubagentsScoped": "Fechar os subagentes terminados sob esta conversa, incl. aninhados ({n})",
+		"stopSubagent": "Stop subagent (parent keeps running)",
 		"dismissStreamingConfirm": "Ainda em execução — forçar o fecho? (A execução será interrompida)",
 		"dismissForceAll": "Forçar fechar tudo",
 		"forceDismissTitle": "Forçar o fecho desta conversa e dos {n} subagente(s) ({m} em execução serão interrompidos)",

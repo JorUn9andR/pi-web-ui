@@ -954,6 +954,7 @@ describe("AcpAgentDriver", () => {
 		const child = makeFakeChild((msg) => {
 			if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
 			if (msg.method === "session/new") return { sessionId: "root-1" };
+			if (msg.method === "session/cancel") return {};
 			if (msg.method === "session/prompt") {
 				pendingPromptId = msg.id;
 				child.emitUpdate(
@@ -962,6 +963,7 @@ describe("AcpAgentDriver", () => {
 						sessionId: "child-1",
 						title: "Explore",
 						description: "explore",
+						capabilities: { cancel: {} },
 						state: { state: "running" },
 					},
 					"root-1",
@@ -1062,12 +1064,27 @@ describe("AcpAgentDriver", () => {
 		const driver = new TestAcpDriver(process.cwd());
 		const done = driver.sendPrompt("run", undefined, sink as unknown as AgentEventSink);
 		await vi.waitFor(() => expect(pendingPromptId).toBeDefined());
+		await vi.waitFor(() => expect(onSubagentSpawned).toHaveBeenCalled());
+
+		// Only a child that advertised `capabilities.cancel` may receive `session/cancel`;
+		// the sibling/unadvertised grandchild is rejected locally.
+		expect(await driver.cancelSubagent("grand-1")).toBe(false);
+		expect(await driver.cancelSubagent("child-1")).toBe(true);
+		expect(child.messages.filter((m) => m.method === "session/cancel").map((m) => m.params.sessionId)).toEqual([
+			"child-1",
+		]);
+
 		child.emitJson({ id: pendingPromptId, result: { stopReason: "end_turn" } });
 		await done;
 
 		expect(onSubagentReset).toHaveBeenCalled();
 		expect(onSubagentSpawned).toHaveBeenCalledWith(
-			expect.objectContaining({ sessionId: "child-1", parentSessionId: "root-1", title: "Explore" }),
+			expect.objectContaining({
+				sessionId: "child-1",
+				parentSessionId: "root-1",
+				title: "Explore",
+				capabilities: { cancel: true },
+			}),
 		);
 		expect(childSink.onMessage).toHaveBeenCalledWith(
 			expect.objectContaining({ senderSessionId: "root-1", recipientSessionId: "child-1" }),

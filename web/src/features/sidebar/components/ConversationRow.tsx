@@ -1,5 +1,5 @@
 import type { CSSProperties, Dispatch, MouseEvent, MutableRefObject, ReactNode, SetStateAction } from "react";
-import { FiCheck, FiEdit2, FiMoreVertical, FiX } from "react-icons/fi";
+import { FiCheck, FiEdit2, FiMoreVertical, FiSquare, FiX } from "react-icons/fi";
 import type { ConvRowItem } from "../../../conv-groups";
 import { HostIcon } from "../../../host-icon";
 import { useT } from "../../../i18n";
@@ -37,7 +37,8 @@ export interface ConversationRowProps {
 			| { type: "open_scheduled_conversation"; taskId: string; conversationId?: string; sessionFile?: string }
 			| { type: "take_over_conversation"; owner: string; id: string }
 			| { type: "peek_elsewhere_question"; owner: string; id: string }
-			| { type: "dismiss_conversation"; id: string; withFinishedSubagents?: boolean; force?: boolean; owner?: string },
+			| { type: "dismiss_conversation"; id: string; withFinishedSubagents?: boolean; force?: boolean; owner?: string }
+			| { type: "stop_subagent"; id: string },
 	) => boolean;
 	toggleSubagents: (id: string) => void;
 	presetNames?: Record<string, string>;
@@ -562,6 +563,20 @@ export function ConversationRow({
 					}}
 				>
 					<FiEdit2 />
+				</button>
+			)}
+			{c.isSubagent && c.readOnly && c.isStreaming && !isArmed && (
+				<button
+					type="button"
+					className="lp-del lp-stop"
+					title={t("stopSubagent")}
+					onClick={(e) => {
+						e.stopPropagation();
+						setConfirmDel(null);
+						panelSend({ type: "stop_subagent", id: c.id });
+					}}
+				>
+					<FiSquare />
 				</button>
 			)}
 			{(() => {

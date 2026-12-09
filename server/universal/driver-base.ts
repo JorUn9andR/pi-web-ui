@@ -82,6 +82,12 @@ export interface AgentSubagentInfo {
 	description?: string;
 	cwd?: string | null;
 	state?: AgentSubagentState;
+	/**
+	 * What the client may send for this child (ACP `subagent_update.capabilities`).
+	 * `cancel` is the only capability defined by the protocol; when it is absent the
+	 * child cannot be cancelled individually.
+	 */
+	capabilities?: { cancel?: boolean };
 	/** True while replaying history during `session/load`; the host must not treat it as live. */
 	replaying?: boolean;
 }
@@ -230,6 +236,15 @@ export abstract class BaseAgentDriver {
 	abstract sendPrompt(prompt: string, attachments: PromptAttachment[] | undefined, sink: AgentEventSink): Promise<void>;
 
 	abstract abort(): Promise<void>;
+
+	/**
+	 * Cancel one engine-native subagent session without touching its siblings or the parent
+	 * turn. Returns `false` when this run cannot reach the child (unsupported engine, the
+	 * parent turn already ended, or the child never advertised cancel).
+	 */
+	async cancelSubagent?(_sessionId: string): Promise<boolean> {
+		return false;
+	}
 
 	abstract createSession(): Promise<string>;
 

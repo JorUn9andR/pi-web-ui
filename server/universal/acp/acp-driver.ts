@@ -81,6 +81,8 @@ interface ActiveAcpRun {
 	cancelled: boolean;
 	stopped?: Promise<void>;
 	pendingApprovals: Map<string, PendingApprovalEntry>;
+	/** Native children that advertised `capabilities.cancel`; only these may receive `session/cancel`. */
+	subagentCancel: Set<string>;
 }
 
 export interface AcpDriverBaseOptions {
@@ -158,6 +160,14 @@ function mergeSubagentInfo(
 	else if (prev && "cwd" in prev) next.cwd = prev.cwd;
 	if (update.state && typeof update.state === "object") next.state = update.state;
 	else if (prev?.state) next.state = prev.state;
+	// `capabilities` is replaced as a whole (never merged); omitted keeps the previous value.
+	if ("capabilities" in update) {
+		const caps = update.capabilities;
+		const cancel = caps && typeof caps === "object" ? (caps as Record<string, unknown>).cancel : undefined;
+		next.capabilities = { cancel: Boolean(cancel) };
+	} else if (prev?.capabilities) {
+		next.capabilities = prev.capabilities;
+	}
 	return next;
 }
 
@@ -536,6 +546,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			sessionId: this.sessionId,
 			cancelled: false,
 			pendingApprovals: new Map(),
+			subagentCancel: new Set(),
 			done: new Promise<void>((resolve) => {
 				finish = resolve;
 			}),
@@ -893,6 +904,8 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			if (!childSessionId) return;
 			const merged = mergeSubagentInfo(subagentInfo.get(childSessionId), update, parentSessionId, replaying);
 			subagentInfo.set(childSessionId, merged);
+			if (merged.capabilities?.cancel) run.subagentCancel.add(childSessionId);
+			else run.subagentCancel.delete(childSessionId);
 			let childSink = subagentSinks.get(childSessionId);
 			if (!childSink) {
 				const parentSink = parentSessionId === run.sessionId ? sink : subagentSinks.get(parentSessionId);
@@ -1057,6 +1070,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			sink.onSubagentReset?.();
 			subagentSinks.clear();
 			subagentInfo.clear();
+			run.subagentCancel.clear();
 			let sessionResult: Record<string, any>;
 			if (this.sessionId && canLoadSession) {
 				replaying = true;
@@ -1233,6 +1247,27 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			await run.done;
 		})();
 		return run.stopped;
+	}
+
+	/**
+	 * Cancel one native child session on the active run's connection (ACP `session/cancel`
+	 * with the child's `sessionId`). The protocol only permits this while the child
+	 * advertised `capabilities.cancel`; the parent turn and siblings keep running.
+	 */
+	override async cancelSubagent(sessionId: string): Promise<boolean> {
+		const run = this.active;
+		if (!run || run.cancelled || !sessionId) return false;
+		if (!run.subagentCancel.has(sessionId)) return false;
+		// The protocol requires pending permission requests of the cancelled session to be
+		// answered with the `cancelled` outcome; resolve them before the engine drops them.
+		for (const [requestId, entry] of run.pendingApprovals) {
+			if (entry.params.sessionId === sessionId) {
+				run.pendingApprovals.delete(requestId);
+				entry.resolve("cancel");
+			}
+		}
+		await run.connection.cancel(sessionId, this.cancelMode);
+		return true;
 	}
 
 	async abort(): Promise<void> {

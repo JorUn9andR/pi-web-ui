@@ -427,6 +427,7 @@
 		"pinnedConversation": "Закреплён: остаётся в списке активных чатов при переключении, пока не уберёте вручную",
 		"dismissFinishedSubagents": "Закрыть завершённых субагентов ({n})",
 		"dismissFinishedSubagentsScoped": "Закрыть завершённых субагентов под этим диалогом, вкл. вложенных ({n})",
+		"stopSubagent": "Stop subagent (parent keeps running)",
 		"dismissStreamingConfirm": "Всё ещё выполняется — закрыть принудительно? (Выполнение будет прервано)",
 		"dismissForceAll": "Закрыть всё принудительно",
 		"forceDismissTitle": "Принудительно закрыть этот диалог и всех {n} субагента(ов) ({m} выполняющихся будут прерваны)",

@@ -779,6 +779,16 @@ export function handleSessionLifecycleMessage(
 		case "dismiss_finished_subagents":
 			void cs.dismissFinishedSubagents(msg.parentId);
 			return true;
+		case "stop_subagent":
+			if (cs.stopSubagent) void cs.stopSubagent(msg.id);
+			else
+				send?.({
+					type: "notice",
+					level: "error",
+					text: "当前引擎不支持单独停止子代理",
+					textEn: "This engine cannot stop subagents individually",
+				});
+			return true;
 		case "switch_session":
 			void runWorkspaceCommand(cs, () => cs.switchSession(msg.path, msg.sessionId, msg.independent));
 			return true;

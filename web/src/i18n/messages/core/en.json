@@ -423,6 +423,7 @@
 	"pinnedConversation": "Pinned: stays in Running chats when you switch away, until you explicitly dismiss it",
 	"dismissFinishedSubagents": "Dismiss finished subagents ({n})",
 	"dismissFinishedSubagentsScoped": "Dismiss finished subagents ({n})",
+	"stopSubagent": "Stop subagent (parent keeps running)",
 	"dismissStreamingConfirm": "Still running — confirm force-dismiss? (The run will be aborted)",
 	"dismissForceAll": "Force close all",
 	"forceDismissTitle": "Force-dismiss this conversation and all {n} subagent(s) ({m} running will be aborted)",
