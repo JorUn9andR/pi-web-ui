@@ -100,6 +100,14 @@ function parseFileCardAttachment(msg: { content: readonly unknown[]; details?: u
 		}
 		return null;
 	}
+	if (details.mode === "terminal") {
+		const d = details as { terminalId?: unknown };
+		const terminalId = typeof d.terminalId === "string" ? d.terminalId.trim() : "";
+		if (terminalId) {
+			return { path: "", mode: "terminal", name: details.name ?? terminalId, terminalId };
+		}
+		return null;
+	}
 	if (details.path && details.mode) {
 		const mode = details.mode === "lines" ? "lines" : "reference";
 		const att: EditPromptAttachment = { path: details.path, mode };
@@ -117,6 +125,9 @@ function attachmentDedupKey(att: EditPromptAttachment): string {
 	}
 	if (att.mode === "conversation") {
 		return `conv:${att.conversationId ?? ""}:${att.sessionPath ?? ""}:${att.name ?? ""}`;
+	}
+	if (att.mode === "terminal") {
+		return `terminal:${att.terminalId ?? ""}:${att.name ?? ""}`;
 	}
 	if (att.mode === "page") {
 		return `page:${att.path}`;

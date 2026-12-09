@@ -228,6 +228,17 @@ describe("collectQuestionAttachments", () => {
 		expect(atts).toEqual([{ path: "https://a.example", mode: "page", name: "A 页" }]);
 	});
 
+	it("终端引用（mode:terminal）→ 恢复 terminalId 与名称", () => {
+		const aside = fileCard("c1", [{ type: "text", text: '<terminal-ref id="t1" title="dev" />' }], {
+			mode: "terminal",
+			path: "",
+			name: "dev",
+			terminalId: "t1",
+		});
+		const atts = collectQuestionAttachments([user("u1", "q"), aside]).get("u1") ?? [];
+		expect(atts).toEqual([{ path: "", mode: "terminal", name: "dev", terminalId: "t1" }]);
+	});
+
 	it("防御性去重：历史会话中残留重复的对话引用/图片/文件附件时自动去重", () => {
 		const asideConv1 = fileCard("c1", [{ type: "text", text: "对话引用" }], {
 			mode: "conversation",

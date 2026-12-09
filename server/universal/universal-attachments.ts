@@ -238,6 +238,44 @@ export function createAttachmentUiMessages(attachments: PromptAttachment[], time
 			});
 			continue;
 		}
+		if (att.mode === "conversation") {
+			const conversationId =
+				typeof att.conversationId === "string" && att.conversationId.trim() ? att.conversationId.trim() : undefined;
+			const sessionPath =
+				typeof att.sessionPath === "string" && att.sessionPath.trim() ? att.sessionPath.trim() : undefined;
+			if (conversationId || sessionPath) {
+				const name = att.name || conversationId || sessionPath || "conversation";
+				out.push({
+					id: cardId,
+					role: "custom",
+					customType: "file",
+					timestamp,
+					content: [
+						{
+							type: "text",
+							text: `<conversation-ref ${conversationId ? `id="${conversationId}"` : `path="${sessionPath}"`} title="${name}" />`,
+						},
+					],
+					details: { name, path: conversationId ?? sessionPath, mode: "conversation", conversationId, sessionPath },
+				});
+			}
+			continue;
+		}
+		if (att.mode === "terminal") {
+			const terminalId = typeof att.terminalId === "string" ? att.terminalId.trim() : "";
+			if (terminalId) {
+				const name = att.name || terminalId;
+				out.push({
+					id: cardId,
+					role: "custom",
+					customType: "file",
+					timestamp,
+					content: [{ type: "text", text: `<terminal-ref id="${terminalId}" title="${name}" />` }],
+					details: { mode: "terminal", path: "", name, terminalId },
+				});
+			}
+			continue;
+		}
 		if (att.path) {
 			const isLines = att.mode === "lines" && att.lines;
 			let isDir = false;

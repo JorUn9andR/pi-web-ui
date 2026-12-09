@@ -74,7 +74,7 @@ export function AttachmentCard({ message, forceOpen = false }: { message: UiMess
 			<CollapsibleHead
 				open={shown}
 				headClassName="attachcard-head"
-				titleText={shown ? t("collapseMsg") : t("expandMsg")}
+				titleText={isCanvas || isTerminal ? name : shown ? t("collapseMsg") : t("expandMsg")}
 				onToggle={() => setOpen((v) => (forceOpen ? true : !v))}
 				toggle={
 					!isReference && !isPage && !isConversation ? (
@@ -107,7 +107,7 @@ export function AttachmentCard({ message, forceOpen = false }: { message: UiMess
 								<a className="attachcard-path attachcard-link" href={safePageHref} target="_blank" rel="noreferrer">
 									{details.path}
 								</a>
-							) : !isPage && !isConversation && !isFolder ? (
+							) : !isPage && !isConversation && !isFolder && !isCanvas && !isTerminal ? (
 								<span
 									className="attachcard-path attachcard-path-clickable"
 									title={t("fileOpenPreview")}
@@ -130,20 +130,22 @@ export function AttachmentCard({ message, forceOpen = false }: { message: UiMess
 									? t("attachPageShort")
 									: isConversation
 										? t("attachConversationShort")
-										: isReference
-											? isFolder
-												? t("folderRefShort")
-												: `${t("refOnlyShort")} · ${formatSize(details.size)}`
-											: isBridged
-												? t("bridgedVision")
-												: image
-													? t("image")
-													: details.mode === "lines"
-														? t("inlineLinesRange", {
-																start: details.startLine ?? 1,
-																end: details.endLine ?? details.lines ?? 1,
-															})
-														: t("inlineLines", { n: details.lines ?? lines })}
+										: isTerminal
+											? t("terminal")
+											: isReference
+												? isFolder
+													? t("folderRefShort")
+													: `${t("refOnlyShort")} · ${formatSize(details.size)}`
+												: isBridged
+													? t("bridgedVision")
+													: image
+														? t("image")
+														: details.mode === "lines"
+															? t("inlineLinesRange", {
+																	start: details.startLine ?? 1,
+																	end: details.endLine ?? details.lines ?? 1,
+																})
+															: t("inlineLines", { n: details.lines ?? lines })}
 						</span>
 						{canCopy && (
 							<button
@@ -208,7 +210,7 @@ export function AttachmentCard({ message, forceOpen = false }: { message: UiMess
 						<pre className="attachcard-content">{clean}</pre>
 					);
 				})()}
-			{isReference && (
+			{isReference && !isCanvas && !isTerminal && (
 				<div className="attachcard-refnote">
 					<span>{isFolder ? t("folderNotExpanded") : t("fileNotExpanded", { size: formatSize(details.size) })}</span>
 					{!isFolder && details.path && (

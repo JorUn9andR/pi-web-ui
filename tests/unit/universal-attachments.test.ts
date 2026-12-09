@@ -146,3 +146,47 @@ describe("canvas attachments in other engines", () => {
 		},
 	);
 });
+
+describe("conversation and terminal references in other engines", () => {
+	it("renders conversation and terminal references as cards", () => {
+		const cards = createAttachmentUiMessages(
+			[
+				{ path: "", mode: "conversation", name: "Other chat", conversationId: "conv-9" },
+				{ path: "", mode: "conversation", name: "By path", sessionPath: "/tmp/session.jsonl" },
+				{ path: "", mode: "terminal", name: "dev server", terminalId: "term-1" },
+			],
+			5,
+		);
+		expect(cards).toHaveLength(3);
+		expect(cards[0].details).toMatchObject({
+			name: "Other chat",
+			path: "conv-9",
+			mode: "conversation",
+			conversationId: "conv-9",
+		});
+		expect(cards[1].details).toMatchObject({
+			name: "By path",
+			path: "/tmp/session.jsonl",
+			mode: "conversation",
+			sessionPath: "/tmp/session.jsonl",
+		});
+		expect(cards[2].details).toMatchObject({
+			name: "dev server",
+			path: "",
+			mode: "terminal",
+			terminalId: "term-1",
+		});
+	});
+
+	it("skips conversation and terminal references without an id", () => {
+		expect(
+			createAttachmentUiMessages(
+				[
+					{ path: "", mode: "conversation", name: "missing" },
+					{ path: "", mode: "terminal", name: "missing" },
+				],
+				6,
+			),
+		).toEqual([]);
+	});
+});
