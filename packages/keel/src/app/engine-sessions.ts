@@ -23,6 +23,7 @@ import { gateConversationPreset } from "./preset-handlers.js";
 import { subscribePluginSessionEvents } from "./plugin-engine-hooks.js";
 import { bindSessionFileWithNotice, subscribeSessionCompactionAndRetry } from "./session-compaction.js";
 import { createToolGating } from "./tool-gating.js";
+import { hasManualCompaction, takePendingCheckpoint } from "./manual-compaction.js";
 import { compactionKeysChanged, gatingKeysChanged, pluginKeysChanged } from "./engine-sessions-settings-keys.js";
 import { SessionRegistry } from "./session-registry.js";
 import { resolveWorkspaceSessionDir } from "../remote-workspace.js";
@@ -491,6 +492,12 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 				}
 				runtime.noteSessionFile(opened.sessionFile, conv.meta.cwd);
 				faces.settingsFrame?.applySessionOverrides?.(opened.session);
+				// 压缩正文单源：模型自写的 checkpoint 交给会话上的压缩补丁——压缩时直接取走当结果，
+				// 不另发摘要请求；排队期间自动阈值压缩让位（一次请求只压一次）。
+				faces.settingsFrame?.installCompactionPatch?.(opened.session, {
+					takeProvidedSummary: () => takePendingCheckpoint(conv),
+					isCheckpointPending: () => hasManualCompaction(conv),
+				});
 				faces.chatMode?.restore?.(conv.id);
 				deps.presets.setPermission(conv.id, faces.presetTranscript?.readPermission?.(conv.id));
 				resumeAgentPreset(conv, opened);

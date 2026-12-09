@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import type { SettingsFramePort } from "../packages/keel/src/contracts/settings.js";
+import type { CompactionPatchHooks, SettingsFramePort } from "../packages/keel/src/contracts/settings.js";
 import type {
 	LazyCatalogInput,
 	PromptRenderCapable,
@@ -18,6 +18,7 @@ import { SettingsService, type SettingsHost } from "./settings-service.js";
 import { applyQueueModesToSession } from "./queue-modes.js";
 import { contextWindowOf, modelKeyOf } from "./agent-formatters.js";
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, effectiveSoftCap, softCapReserveFor } from "./soft-cap.js";
+import { installCompactionInstructions } from "./compaction-instructions.js";
 import {
 	applyAgentToolsGating,
 	effectiveDisabledAgentTools,
@@ -125,6 +126,8 @@ export function createCoreSettingsAdapter(
 
 		applySessionOverrides: (session) => host.applySessionOverrides?.(session),
 		applyCompactionOverrides: (session) => host.applyCompactionOverrides(session),
+		installCompactionPatch: (session, hooks) => host.installCompactionPatch?.(session, hooks),
+		applyCompactionBoundary: (session, keepRecentTokens) => host.applyCompactionBoundary?.(session, keepRecentTokens),
 
 		saveTemplate: (template) => service.saveTemplate(template),
 		deleteTemplate: (name) => service.deleteTemplate(name),
@@ -449,6 +452,46 @@ export function createCoreSettingsHost(options: CoreSettingsAdapterOptions): Set
 		} catch {}
 	};
 
+	/**
+	 * 一次压缩的保留范围（`compact_context` 的 `keepRecentTokens`）：模型只为自己那次压缩要边界，
+	 * 所以只改紧接着的那次，`undefined` 时还原成设置里的值（快照在第一次覆写前取，只取一次）。
+	 */
+	const compactionBoundaries = new WeakMap<object, number>();
+	const applyCompactionBoundary = (targetSession?: unknown, keepRecentTokens?: number): void => {
+		try {
+			const sess = resolveTargetSession(targetSession) as
+				{ model?: unknown; settingsManager?: Record<string, any> } | undefined;
+			const manager = sess?.settingsManager;
+			if (!sess || !manager?.applyOverrides) return;
+			if (keepRecentTokens === undefined) {
+				const previous = compactionBoundaries.get(sess);
+				if (previous === undefined) return;
+				compactionBoundaries.delete(sess);
+				manager.applyOverrides({ compaction: { keepRecentTokens: previous } });
+				return;
+			}
+			const requested = Math.max(0, Math.floor(keepRecentTokens));
+			if (!compactionBoundaries.has(sess)) {
+				const current = manager.getCompactionKeepRecentTokens?.(sess.model);
+				if (typeof current === "number" && Number.isFinite(current)) compactionBoundaries.set(sess, current);
+			}
+			manager.applyOverrides({ compaction: { keepRecentTokens: requested } });
+		} catch {}
+	};
+
+	/**
+	 * 压缩正文单源：把模型自写的 checkpoint 接到会话的压缩补丁上（不再另发摘要请求），
+	 * 并在它排队期间让自动阈值压缩让位（一次请求只压一次）。
+	 */
+	const installCompactionPatch = (targetSession: unknown, hooks: CompactionPatchHooks): void => {
+		try {
+			installCompactionInstructions(targetSession, {
+				...(hooks.takeProvidedSummary ? { takeProvidedSummary: hooks.takeProvidedSummary } : {}),
+				...(hooks.isCheckpointPending ? { isCheckpointPending: hooks.isCheckpointPending } : {}),
+			});
+		} catch {}
+	};
+
 	const applyCodemode = (targetSession?: unknown): void => {
 		try {
 			const sess = resolveTargetSession(targetSession);
@@ -535,6 +578,8 @@ export function createCoreSettingsHost(options: CoreSettingsAdapterOptions): Set
 		applyRetryOverrides: applyRetry,
 		applyQueueModes: applyQueue,
 		applyCompactionOverrides: applyCompaction,
+		installCompactionPatch,
+		applyCompactionBoundary,
 		applyCodemodeOverrides: applyCodemode,
 		applySessionOverrides: applySessionOverrides,
 		applyToolGating,

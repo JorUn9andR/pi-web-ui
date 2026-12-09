@@ -36,6 +36,7 @@ interface SettledEvent {
 	conversationId: ConversationId;
 	outcome: TurnOutcome;
 	at: number;
+	error?: unknown;
 }
 
 function recordingEvents() {
@@ -43,7 +44,7 @@ function recordingEvents() {
 	const settled: SettledEvent[] = [];
 	const events: TurnEvents = {
 		onStreamingChanged: (conversationId, value, at) => streaming.push({ conversationId, streaming: value, at }),
-		onTurnSettled: (conversationId, outcome, at) => settled.push({ conversationId, outcome, at }),
+		onTurnSettled: (conversationId, outcome, at, error) => settled.push({ conversationId, outcome, at, error }),
 	};
 	return { events, streaming, settled };
 }
@@ -153,6 +154,63 @@ describe("turn-runner · 正常回合", () => {
 	});
 });
 
+describe("turn-runner · 中止的一轮（插话 / 停止）", () => {
+	it("SDK 报 agent_settled{aborted} 时收口为 aborted，不当成 done", async () => {
+		const { events, settled } = recordingEvents();
+		const runner = makeRunner(new FakeClock(), events);
+		const conv = makeConversation();
+		feedTurnMock.mockImplementation(async () => {
+			// SDK 在被中止时 prompt() 仍是正常 resolve：唯一的事实是收尾事件里的 aborted。
+			runner.trackToolEvent("c1", { type: "agent_settled", aborted: true });
+		});
+
+		await expect(runner.start(conv, makeSession(), "继续写")).resolves.toBe("aborted");
+
+		expect(settled).toEqual([{ conversationId: "c1", outcome: "aborted", at: 1_000, error: undefined }]);
+		expect(conv.phase).toBe("idle");
+		expect(runner.isStreaming("c1")).toBe(false);
+	});
+
+	it("中止标记只跟那一轮走：下一轮开跑即清，正常结束仍是 done", async () => {
+		const { events, settled } = recordingEvents();
+		const runner = makeRunner(new FakeClock(), events);
+		const conv = makeConversation();
+		feedTurnMock.mockImplementationOnce(async () => {
+			runner.trackToolEvent("c1", { type: "agent_settled", aborted: true });
+		});
+
+		await expect(runner.start(conv, makeSession(), "第一段")).resolves.toBe("aborted");
+		await expect(runner.start(conv, makeSession(), "接着写")).resolves.toBe("done");
+
+		expect(settled.map((event) => event.outcome)).toEqual(["aborted", "done"]);
+	});
+
+	it("失败仍算失败（不会被中止标记冲掉），错误原文随事件出去", async () => {
+		const { events, settled } = recordingEvents();
+		const runner = makeRunner(new FakeClock(), events);
+		const boom = new Error("boom");
+		feedTurnMock.mockImplementation(async () => {
+			runner.trackToolEvent("c1", { type: "agent_settled", aborted: true });
+			throw boom;
+		});
+
+		await expect(runner.start(makeConversation(), makeSession(), "hi")).rejects.toBe(boom);
+		expect(settled).toEqual([{ conversationId: "c1", outcome: "failed", at: 1_000, error: boom }]);
+	});
+
+	it("结构化一轮（startCustom）同样受中止判据管", async () => {
+		const { events, settled } = recordingEvents();
+		const runner = makeRunner(new FakeClock(), events);
+		const conv = makeConversation();
+
+		await runner.startCustom(conv, async () => {
+			runner.trackToolEvent("c1", { type: "agent_settled", aborted: true });
+		});
+
+		expect(settled.map((event) => event.outcome)).toEqual(["aborted"]);
+	});
+});
+
 describe("turn-runner · 失败回收", () => {
 	it("普通错误：相位回 idle、streaming 清、settled=failed、原错误原样 rethrow", async () => {
 		const { events, streaming, settled } = recordingEvents();
@@ -166,7 +224,7 @@ describe("turn-runner · 失败回收", () => {
 		expect(conv.phase).toBe("idle");
 		expect(runner.isStreaming("c1")).toBe(false);
 		expect(streaming.map((event) => event.streaming)).toEqual([true, false]);
-		expect(settled).toEqual([{ conversationId: "c1", outcome: "failed", at: 1_000 }]);
+		expect(settled).toEqual([{ conversationId: "c1", outcome: "failed", at: 1_000, error: boom }]);
 	});
 
 	it("会话退役：真 SessionRetiredError 原样透传（同一实例，不改写成 TurnRejectedError）", async () => {

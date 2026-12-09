@@ -44,8 +44,13 @@ export interface SubagentRuntime {
 	registry: SubagentRegistry;
 	/** 给某个对话造 `subagent` 工具（工具里要带会话身份）。 */
 	toolFor(conversationId: string | (() => string | undefined)): unknown;
-	/** 回合结算/停止时先同步注册表（唤醒等待方）；账本与通知在 `spawnChild` 的收口里写——那里有最后一条输出与错误原文。 */
+	/** 回合结算/停止时同步注册表与账本，并在 `done` / `failed` 时发那一条完成通知（实现在 `settlement`）。 */
 	settle(conversationId: string, outcome: "done" | "failed" | "stopped", error?: string): void;
+	/**
+	 * 返工：已收口的 run 重新挂回在跑，否则插话 / 续派之后的下一次真收口会被「首个终态胜出」吃掉。
+	 * `resume` = 显式再派活（任何终态都重开）；`continuation` = 中断后自动接上的一段（只重开 `stopped` 的）。
+	 */
+	reopen(conversationId: string, reason?: "resume" | "continuation"): void;
 }
 
 /**
@@ -100,8 +105,30 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 	};
 
 	const ledgerFor = (owner: ClientRuntime) => {
-		const dataDir = owner.options.stateStore?.()?.dataDir ?? runtime.options.stateStore?.()?.dataDir;
+		const dataDir = owner.options?.stateStore?.()?.dataDir ?? runtime.options?.stateStore?.()?.dataDir;
 		return dataDir ? getSubagentLedger(dataDir) : undefined;
+	};
+
+	/**
+	 * 返工的唯一实现：注册表回到 running + 账本重开（清掉上一个终态的 `notifiedAt`，让下一段能再通告）。
+	 * 两个入口、两种意图：
+	 * - `resume`：显式再派活（`steer` 对一个空闲子代理）——**任何终态**都能重开；
+	 * - `continuation`：中断后自动接上的一段（用户插话 / 停止后又开跑）——只重开 **被中断（stopped）** 的 run，
+	 *   已 `done` 的不动：那是另一种活（或用户与持久子对话自己聊），不该再给父对话发一条完成回执。
+	 */
+	const reopenRun = (conversationId: string, reason: "resume" | "continuation"): void => {
+		const record = registry.get(conversationId);
+		if (!record || record.state === "running") return;
+		if (reason === "continuation" && record.state !== "stopped") return;
+		registry.reopen(conversationId);
+		const ledger = ledgerFor(ownerOf(conversationId));
+		const existing = ledger?.read(conversationId);
+		if (!ledger || !existing) return;
+		ledger.upsert(
+			{ ...existing, runId: conversationId, state: "running", updatedAt: options.now() },
+			{ restart: true },
+		);
+		ledger.event(conversationId, "steer_restart");
 	};
 
 	/** 通知归属：父对话 → 它的 runtime 与已在它名下收口的 run（过户 / 跨客户端时是别人的）。 */
@@ -229,23 +256,17 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 		session: { getLastAssistantText?(): string | undefined },
 		prompt: string,
 	): void => {
-		void owner.turns.start(conv, session as never, prompt).then(
-			() => {
-				settlement.settle(owner, childId, {
-					state: "done",
-					output: session.getLastAssistantText?.() ?? "",
-					cwd: conv.meta.cwd,
-				});
-			},
-			(error: unknown) => {
-				settlement.settle(owner, childId, {
-					state: "failed",
-					error: error instanceof Error ? error.message : String(error),
-					output: session.getLastAssistantText?.() ?? "",
-					cwd: conv.meta.cwd,
-				});
-			},
-		);
+		// 正常收口不走这里：终态只有一个出口（`TurnEvents.onTurnSettled` → `settle`），
+		// 所以「喂轮 promise resolve 了」不再被当成「子代理跑完了」——它只说明这次调用返回了
+		// （SDK 可能只是把输入排进另一轮，甚至延到下一轮）。这里只兼底「根本没开成一轮」的失败。
+		void owner.turns.start(conv, session as never, prompt).catch((error: unknown) => {
+			settlement.settle(owner, childId, {
+				state: "failed",
+				error: error instanceof Error ? error.message : String(error),
+				output: session.getLastAssistantText?.() ?? "",
+				cwd: conv.meta.cwd,
+			});
+		});
 	};
 
 	const spawnChild = async (spec: SubagentSpawnSpec): Promise<string> => {
@@ -342,31 +363,15 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 			const { owner, conv } = findSubagentTarget(id);
 			const opened = owner.options.sessions?.get(id);
 			if (!conv || !conv.acceptsTurns || !opened) return { state: "missed" };
-			const reopenForRework = () => {
-				registry.reopen(id);
-				const ledger = ledgerFor(owner);
-				const existing = ledger?.read(id);
-				if (ledger && existing) {
-					ledger.upsert({ ...existing, runId: id, state: "running", updatedAt: options.now() }, { restart: true });
-					ledger.event(id, "steer_restart");
-				}
-			};
 			if (typeof owner.turns.deliver === "function") {
 				const receipt = await owner.turns.deliver(conv, opened.session, message, {
-					onBeforeStart: reopenForRework,
-					onSettled: (outcome, error) => {
-						settlement.settle(owner, id, {
-							state: outcome,
-							...(error !== undefined ? { error: error instanceof Error ? error.message : String(error) } : {}),
-							output: opened.session.getLastAssistantText?.() ?? "",
-							cwd: conv.meta.cwd,
-						});
-					},
+					// 空闲态再派活 = 返工：开跑前把 run 重新挂回在跑，这一轮的收口才是该发的那条回执。
+					onBeforeStart: () => reopenRun(id, "resume"),
 				});
 				return { state: receipt.state === "started" ? "restarted" : receipt.state };
 			}
 			if (conv.phase === "idle") {
-				reopenForRework();
+				reopenRun(id, "resume");
 				runSubagentTurn(owner, id, conv, opened.session, message);
 				return { state: "restarted" };
 			}
@@ -546,10 +551,20 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 	return {
 		registry,
 		toolFor: (conversationId) => createSubagentTool(host, conversationId),
+		/** 返工：把已收口的 run 重新挂回在跑（唯一实现在 `reopenRun`，调用方只选意图）。 */
+		reopen: (conversationId, reason) => reopenRun(conversationId, reason ?? "resume"),
 		settle: (conversationId, outcome, error) => {
-			if (registry.get(conversationId)) {
-				registry.settle(conversationId, error ? { state: outcome, error } : { state: outcome });
-			}
+			if (!registry.get(conversationId)) return;
+			const owner = ownerOf(conversationId);
+			const conv = owner.registry.get(conversationId);
+			const opened = owner.options?.sessions?.get(conversationId);
+			// 终态收口（注册表 → 账本 → 一条通知）只在 `subagent-settlement.ts`：这里只递事实。
+			settlement.settle(owner, conversationId, {
+				state: outcome,
+				...(error === undefined ? {} : { error }),
+				output: opened?.session.getLastAssistantText?.() ?? "",
+				...(conv ? { cwd: conv.meta.cwd } : {}),
+			});
 		},
 	};
 }

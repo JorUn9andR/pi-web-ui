@@ -59,6 +59,16 @@ export interface SettingsPatchInput {
 }
 
 /**
+ * 模型自写 checkpoint 的取用口：宿主压缩补丁在真正压缩时调它，
+ * 返回非空即「这次压缩用这份正文，不再发摘要请求」。取走即请求已执行。
+ */
+export interface CompactionPatchHooks {
+	takeProvidedSummary?: () => string | undefined;
+	/** 现在是否排着一次「模型已写好正文」的压缩：自动阈值压缩靠它让位。 */
+	isCheckpointPending?: () => boolean;
+}
+
+/**
  * 设置帧 + 预设 + 审批规则库的宿主面。
  *
  * 实现就是宿主现成的 `SettingsService`（`server/settings-service.ts`，1347 行，含 settings_state 帧、
@@ -93,6 +103,17 @@ export interface SettingsFramePort {
 	applySessionOverrides?(session?: unknown): void;
 	/** 重算并应用压缩预留（软上限 / 压缩阈值）到指定（或当前活跃）会话。 */
 	applyCompactionOverrides?(session?: unknown): void;
+	/**
+	 * 会话打开时挂上「压缩正文单源」补丁：`takeProvidedSummary` 给出的正文成为压缩结果本身，
+	 * 不再另发摘要请求；补丁同时让自动阈值压缩给排队的请求让位（一次请求只压一次）。
+	 * 缺省 = 该宿主没接（压缩走 SDK 自己的摘要）。
+	 */
+	installCompactionPatch?(session: unknown, hooks: CompactionPatchHooks): void;
+	/**
+	 * 一次压缩的保留范围（`compact_context` 的 `keepRecentTokens`）：只作用于紧接着的那次压缩，
+	 * `undefined` = 还原成设置里的值。缺省 = 该宿主不支持按请求改边界（用设置值）。
+	 */
+	applyCompactionBoundary?(session: unknown, keepRecentTokens?: number): void;
 
 	saveTemplate(template: UiSubagentTemplate): Promise<void>;
 	deleteTemplate(name: string): Promise<void>;

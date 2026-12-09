@@ -24,6 +24,12 @@ export interface CompactionInstructionsOptions {
 	 * summarization request entirely.
 	 */
 	takeProvidedSummary?: () => string | undefined;
+	/**
+	 * 是否排着一次模型自写的压缩（`takeProvidedSummary` 的同一份事实）：
+	 * 排队期间自动阈值压缩必须让位，否则一次请求会被 SDK 的阈值判定再压一遍，
+	 * 而且那次的边界/指令都不是模型要的。溢出恢复（`overflow`）不让位。
+	 */
+	isCheckpointPending?: () => boolean;
 }
 
 /** `details` half of the SDK compaction result: which files the folded history touched. */
@@ -86,16 +92,62 @@ export function buildProvidedCompaction(
 
 const installedWrappers = new WeakSet<Function>();
 
+/** 沿原型链找私有方法（SDK 把压缩写在 `AgentSession` 上，只有原型拿得到）。 */
+function findMethod(session: object, name: string): { owner: object; descriptor: PropertyDescriptor } | undefined {
+	let owner: object | null = session;
+	let descriptor: PropertyDescriptor | undefined;
+	while (owner && !descriptor) {
+		descriptor = Object.getOwnPropertyDescriptor(owner, name);
+		if (!descriptor) owner = Object.getPrototypeOf(owner);
+	}
+	return descriptor && owner ? { owner, descriptor } : undefined;
+}
+
+/** 把补丁装到会话上（原型方法才可配置；自身已有的属性按原描述符覆写）。 */
+function installMethod(
+	session: object,
+	name: string,
+	owner: object,
+	descriptor: PropertyDescriptor,
+	value: Function,
+): void {
+	Object.defineProperty(session, name, {
+		...(owner === session ? descriptor : { configurable: true, writable: true, enumerable: false }),
+		value,
+	});
+}
+
+/**
+ * 自动阈值压缩让位：模型已经排好自写正文（`compact_context`）时，SDK 的阈值判定不该再压一遍——
+ * 那一遍既不是模型要的边界，也会跟收口后的那次压缩撞成“一次请求压两遍”。
+ * 溢出恢复（`reason === "overflow"`）不让位：上下文真的溢出了，先压再说（它同样会吃模型自写的正文）。
+ * SDK 内部方法改名 / 改签名时返回 `false`，退化成未打补丁的行为，不影响压缩本身。
+ */
+function installAutoCompactionYield(session: object, isPending?: () => boolean): void {
+	if (!isPending) return;
+	try {
+		const target = findMethod(session, "_runAutoCompaction");
+		const original = target?.descriptor.value;
+		if (!target || typeof original !== "function" || original.length !== 2) return;
+		if (installedWrappers.has(original)) return;
+		function yielding(this: unknown, reason: unknown, ...rest: unknown[]) {
+			if (reason === "threshold" && isPending!()) return false;
+			return original.call(this, reason, ...rest);
+		}
+		installMethod(session, "_runAutoCompaction", target.owner, target.descriptor, yielding);
+		installedWrappers.add(yielding);
+	} catch {
+		// 让位是优化不是前提：装不上就按 SDK 自己的节奏压。
+	}
+}
+
 export function installCompactionInstructions(session: unknown, options?: CompactionInstructionsOptions): boolean {
 	if (!session || typeof session !== "object") return false;
 	try {
-		let owner: object | null = session;
-		let descriptor: PropertyDescriptor | undefined;
-		while (owner && !descriptor) {
-			descriptor = Object.getOwnPropertyDescriptor(owner, "_runDefaultCompaction");
-			if (!descriptor) owner = Object.getPrototypeOf(owner);
-		}
-		const original = descriptor?.value;
+		const target = findMethod(session, "_runDefaultCompaction");
+		if (!target) return false;
+		const { owner, descriptor } = target;
+		const original = descriptor.value;
 		if (typeof original !== "function") return false;
 		if (installedWrappers.has(original)) return true;
 		if (original.length !== 5) return false;
@@ -156,11 +208,9 @@ export function installCompactionInstructions(session: unknown, options?: Compac
 			);
 			return withEnrichment(result);
 		}
-		Object.defineProperty(session, "_runDefaultCompaction", {
-			...(owner === session ? descriptor : { configurable: true, writable: true, enumerable: false }),
-			value: wrapped,
-		});
+		installMethod(session, "_runDefaultCompaction", owner, descriptor, wrapped);
 		installedWrappers.add(wrapped);
+		installAutoCompactionYield(session, options?.isCheckpointPending);
 		return true;
 	} catch {
 		return false;

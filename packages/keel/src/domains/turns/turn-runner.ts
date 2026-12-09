@@ -18,10 +18,11 @@ export interface TurnDeliveryReceipt {
 }
 
 export interface TurnDeliverOptions {
-	/** 空闲态即将启动新一轮之前的同步钩子（例如子代理重开注册表与账本）。 */
+	/**
+	 * 空闲态**即将开一轮**之前的同步钩子（例如子代理把已收口的 run 重新挂回在跑）。
+	 * 只在这一调用真会开一轮时调；投递到别人正在跑的一轮（steer）不会调。
+	 */
 	onBeforeStart?: () => void;
-	/** 异步启动的一轮收尾后的回调。 */
-	onSettled?: (outcome: "done" | "failed", error?: unknown) => void;
 }
 
 export class TurnRejectedError extends Error {
@@ -38,8 +39,6 @@ export interface TurnRunnerDeps {
 	events?: TurnEvents;
 }
 
-type SettledOutcome = "done" | "failed";
-
 /**
  * 回合执行口：相位（kernel 聚合）与喂轮（`feed.ts`）之间唯一的接缝。
  * 只负责相位、streaming 与事件；会话退役与否由喂轮出口判定，其错误（`SessionRetiredError`，
@@ -47,6 +46,12 @@ type SettledOutcome = "done" | "failed";
  */
 export class TurnRunner {
 	private readonly streaming = new Set<string>();
+	/**
+	 * 这一轮是不是被中止的（SDK `agent_settled{aborted}` 是唯一判据）。
+	 * 必须单独记：`prompt()` 在被中止时是**正常 resolve** 的，光看喂轮结果会把「用户插话掐断的一轮」
+	 * 报成 `done`，子代理就会在仍在跑的时候给父对话发一条「已完成」回执。
+	 */
+	private readonly abortedRuns = new Set<string>();
 	private readonly idleWaiters = new Map<string, Array<() => void>>();
 	private readonly activeTools = new Map<string, Set<string>>();
 
@@ -75,6 +80,12 @@ export class TurnRunner {
 				set.delete(ev.toolCallId);
 				if (set.size === 0) this.activeTools.delete(conversationId);
 			}
+			return;
+		}
+		if (ev.type === "agent_settled") {
+			// 中止的一轮与正常结束同样是「喂轮 promise 正常 resolve」，差别只在这里。
+			if ((ev as { aborted?: unknown }).aborted === true) this.abortedRuns.add(conversationId);
+			this.activeTools.delete(conversationId);
 			return;
 		}
 		if (ev.type === "agent_end") {
@@ -122,7 +133,8 @@ export class TurnRunner {
 		const at = this.deps.clock.now();
 		conv.beginTurn(at);
 		this.setStreaming(conv.id, true, at);
-		let outcome: SettledOutcome = "failed";
+		let outcome: TurnOutcome = "failed";
+		let failure: unknown;
 		let disposition: TurnPromptDisposition | undefined;
 		let ownsTurn = true;
 		try {
@@ -134,11 +146,14 @@ export class TurnRunner {
 				},
 			});
 			ownsTurn = disposition !== "queued";
-			outcome = "done";
-			return "done";
+			outcome = this.outcomeOf(conv.id, "done");
+			return outcome;
+		} catch (error) {
+			failure = error;
+			throw error;
 		} finally {
 			// SDK 在准备期间撞上另一轮时只会把输入入队，这一调用不拥有该轮，不能替别人 endTurn。
-			if (ownsTurn) this.settle(conv, outcome);
+			if (ownsTurn) this.settle(conv, outcome, failure);
 		}
 	}
 
@@ -158,6 +173,9 @@ export class TurnRunner {
 	/**
 	 * 统一投递口（运行中 steer、空闲重开新一轮、不可接输入/已退役回 missed），
 	 * 并返回真实的投递回执（delivered / queued / started / missed）。
+	 *
+	 * 不提供「这一轮收尾」回调：投递成功 ≠ 这一轮真的跑过（SDK 可能只把输入排进另一轮，
+	 * 也可能延到下一轮），收尾只有一个来源——轮次结算事件（`TurnEvents.onTurnSettled`）。
 	 */
 	async deliver(
 		conv: Conversation,
@@ -168,14 +186,10 @@ export class TurnRunner {
 		if (!conv.acceptsTurns) return { state: "missed" };
 		if (conv.phase === "idle") {
 			opts?.onBeforeStart?.();
-			void this.start(conv, session, input).then(
-				() => {
-					opts?.onSettled?.("done");
-				},
-				(error: unknown) => {
-					opts?.onSettled?.("failed", error);
-				},
-			);
+			void this.start(conv, session, input).catch((error: unknown) => {
+				// 收口（含原因）由 `onTurnSettled` 报；这里只保一条运行日志，别把「开不了一轮」吞成静默。
+				console.error("[core] turn started by deliver() failed:", error);
+			});
 			return { state: "started" };
 		}
 		if (conv.phase !== "running") return { state: "missed" };
@@ -201,28 +215,43 @@ export class TurnRunner {
 		const at = this.deps.clock.now();
 		conv.beginTurn(at);
 		this.setStreaming(conv.id, true, at);
-		let outcome: SettledOutcome = "failed";
+		let outcome: TurnOutcome = "failed";
+		let failure: unknown;
 		try {
 			await deliver();
-			outcome = "done";
-			return "done";
+			outcome = this.outcomeOf(conv.id, "done");
+			return outcome;
+		} catch (error) {
+			failure = error;
+			throw error;
 		} finally {
-			this.settle(conv, outcome);
+			this.settle(conv, outcome, failure);
 		}
 	}
 
-	private settle(conv: Conversation, outcome: SettledOutcome): void {
+	/** 中止的一轮不是「完成」：只把 `done` 翻成 `aborted`，失败照旧。判据只有 `abortedRuns`。 */
+	private outcomeOf(conversationId: string, outcome: TurnOutcome): TurnOutcome {
+		return outcome === "done" && this.abortedRuns.has(conversationId) ? "aborted" : outcome;
+	}
+
+	private settle(conv: Conversation, outcome: TurnOutcome, error?: unknown): void {
 		const at = this.deps.clock.now();
 		this.activeTools.delete(conv.id);
+		const final = this.outcomeOf(conv.id, outcome);
+		// 中止标记跟这一轮走完：下一轮是干净的，不能继承上一轮的「被掐断」。
+		this.abortedRuns.delete(conv.id);
 		// 相位可能已被退役路径带走（running → retiring）：跳过 endTurn，别让它掩盖原始错误。
 		if (conv.phase === "running") conv.endTurn(at);
 		this.setStreaming(conv.id, false, at);
-		this.deps.events?.onTurnSettled?.(conv.id, outcome, at);
+		this.deps.events?.onTurnSettled?.(conv.id, final, at, error);
 	}
 
 	private setStreaming(conversationId: ConversationId, streaming: boolean, at: number): void {
-		if (streaming) this.streaming.add(conversationId);
-		else {
+		if (streaming) {
+			// 新一轮开跑：上一轮留下的中止标记到此为止。
+			this.abortedRuns.delete(conversationId);
+			this.streaming.add(conversationId);
+		} else {
 			this.streaming.delete(conversationId);
 			const waiters = this.idleWaiters.get(conversationId);
 			if (waiters) {

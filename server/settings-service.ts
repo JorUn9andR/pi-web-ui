@@ -3,6 +3,7 @@ import { normalizeNativeCliInheritModel, type NativeCliInheritModel } from "./en
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { CompactionPatchHooks } from "../packages/keel/src/contracts/settings.js";
 import { mergeQuickAskSettings, normalizeQuickAskSettings, type QuickAskSettings } from "./quick-ask-settings.js";
 import { normalizeComposerCompleteSettings } from "./composer-complete-settings.js";
 import {
@@ -137,6 +138,10 @@ export interface SettingsHost {
 	applyRetryOverrides: () => void;
 	applyQueueModes?: () => void;
 	applyCompactionOverrides: () => void;
+	/** 会话打开时的压缩正文补丁（`installCompactionInstructions`）：正文单源 + 自动压缩让位。 */
+	installCompactionPatch?: (session: unknown, hooks: CompactionPatchHooks) => void;
+	/** 一次压缩的保留范围（`compact_context` 的 `keepRecentTokens`）；`undefined` = 还原。 */
+	applyCompactionBoundary?: (session: unknown, keepRecentTokens?: number) => void;
 	applyCodemodeOverrides?: () => void;
 	applySessionOverrides?: () => void;
 	applyToolGating: () => void;

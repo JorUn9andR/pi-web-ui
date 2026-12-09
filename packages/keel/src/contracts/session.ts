@@ -96,7 +96,12 @@ export type TurnPromptDisposition = "started" | "queued" | "handled";
 
 export interface TurnEvents {
 	onStreamingChanged?(conversationId: ConversationId, streaming: boolean, at: number): void;
-	onTurnSettled?(conversationId: ConversationId, outcome: "done" | "failed" | "aborted", at: number): void;
+	/**
+	 * 一轮收口。`aborted` 是被掐断（用户插话 / 停止），**不等于** `done`：
+	 * `prompt()` 中止时也正常 resolve，所以中止判定由喂轮侧的 SDK 信号给出，别拿喂轮结果当完成。
+	 * `error` 只在 `failed` 时给，订阅方（账本 / 完成通知）拿它当原因原文。
+	 */
+	onTurnSettled?(conversationId: ConversationId, outcome: TurnOutcome, at: number, error?: unknown): void;
 }
 
 export type TurnOutcome = "done" | "failed" | "aborted";

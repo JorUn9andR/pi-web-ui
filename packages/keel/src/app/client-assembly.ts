@@ -31,7 +31,7 @@ import { ClientRuntime } from "./client-runtime.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { createEngineSessionRegistry } from "./engine-sessions.js";
 import { createCommunicationHost } from "./communication-host.js";
-import { takeManualCompaction } from "./manual-compaction.js";
+import { clearManualCompaction, hasManualCompaction, peekManualCompaction } from "./manual-compaction.js";
 import type { Conversation } from "../kernel/conversation/index.js";
 import { CoreEngineNotReadyError } from "../contracts/core-engine-errors.js";
 import type { ServerLang } from "../i18n.js";
@@ -51,6 +51,16 @@ const systemClock: ClockPort = {
 		return () => clearTimeout(timer);
 	},
 };
+
+/** `session.compact()` 的回包（SDK `CompactionResult` 的窄面）：只用来给用户报一句结果。 */
+interface CompactionOutcome {
+	tokensBefore?: number;
+	estimatedTokensAfter?: number;
+}
+
+function formatTokens(value: unknown): string {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value).toLocaleString() : "";
+}
 
 export interface ClientAssemblyContext {
 	clientId: string;
@@ -165,16 +175,39 @@ export function assembleClient(ctx: ClientAssemblyContext): {
 	/**
 	 * 执行排队的模型主动压缩：指令文本是宿主在工具调用时拼好的（压缩保留规范在宿主叶子），
 	 * 这里只负责「开闸 → 压 → 失败也要开闸」。失败必须把门清掉，否则对话永久卡在压缩态。
+	 *
+	 * 正文单源：请求里的 `summary` 不在这里交给模型，而是留给宿主压缩补丁在 `_runDefaultCompaction`
+	 * 里取走（`takePendingCheckpoint`）——取走后 `hasManualCompaction` 为 false，说明这次压缩用的
+	 * 就是模型自写的正文，没有另发摘要请求；若自动阈值压缩抢先消费了请求，这里自然什么都不做。
 	 */
 	const runManualCompaction = async (conversationId: string): Promise<void> => {
 		const conv = runtime.registry.get(conversationId);
 		if (!conv) return;
-		const request = takeManualCompaction(conv);
+		const request = peekManualCompaction(conv);
 		if (!request) return;
+		let session: { compact?: (instructions?: string) => unknown } | undefined;
 		try {
 			const opened = await sessions.ensure(conv);
-			if (!opened.session.compact) throw new Error("this session does not support manual compaction");
-			await opened.session.compact(request.instructions);
+			const compact = opened.session.compact;
+			if (!compact) throw new Error("this session does not support manual compaction");
+			session = opened.session;
+			// 保留范围跟着请求走：只作用于这一次压缩，`finally` 还原成设置里的值。
+			faces.settingsFrame?.applyCompactionBoundary?.(session, request.keepRecentTokens);
+			const result = (await compact.call(opened.session, request.instructions)) as CompactionOutcome | undefined;
+			const usedCheckpoint = !hasManualCompaction(conv);
+			const chars = request.summary?.trim().length ?? 0;
+			const from = formatTokens(result?.tokensBefore);
+			const to = formatTokens(result?.estimatedTokensAfter);
+			runtime.options.transport.send({
+				type: "notice",
+				level: "info",
+				text: usedCheckpoint
+					? `AI 自写的上下文正文已生效（${chars.toLocaleString()} 字${from && to ? `，${from} → ${to} tokens` : ""}，未另发摘要请求）`
+					: `上下文已压缩${from && to ? `（${from} → ${to} tokens）` : ""}`,
+				textEn: usedCheckpoint
+					? `The checkpoint the model wrote is now the context (${chars.toLocaleString()} chars${from && to ? `, ${from} → ${to} tokens` : ""}; no extra summarization request)`
+					: `Context compacted${from && to ? ` (${from} → ${to} tokens)` : ""}`,
+			});
 		} catch (error) {
 			conv.setCompaction(null);
 			const message = error instanceof Error ? error.message : String(error);
@@ -185,6 +218,9 @@ export function assembleClient(ctx: ClientAssemblyContext): {
 				textEn: `Context compaction failed: ${message}`,
 			});
 			void runtime.drainParkedPrompts(conv.id);
+		} finally {
+			clearManualCompaction(conv);
+			if (session) faces.settingsFrame?.applyCompactionBoundary?.(session, undefined);
 		}
 	};
 
@@ -245,17 +281,25 @@ export function assembleClient(ctx: ClientAssemblyContext): {
 		transport,
 		sessions,
 		turnEvents: {
-			onStreamingChanged: (_conversationId, _streaming) => {
+			onStreamingChanged: (conversationId, streaming) => {
+				// 开跑 = 「中断后接上的一段」：被掐断（stopped）的子代理 run 重新挂回在跑，
+				// 否则一次「插话」就会让父对话先收到一条「已完成」的假回执，而它实际上还在干。
+				if (streaming) subagents?.reopen(conversationId, "continuation");
 				runtime.pushConversations();
 				ctx.notifyExternalRunning(runtime.clientId);
 			},
-			onTurnSettled: (conversationId, outcome) => {
+			onTurnSettled: (conversationId, outcome, _at, error) => {
 				// 暗号（rename / notify）在这一轮最后一条 assistant 原文上执行；文本惰性取。
 				markerPort?.onTurnSettled(conversationId, () => {
 					const opened = sessions.get(conversationId);
 					return opened?.session.getLastAssistantText?.() ?? "";
 				});
-				subagents?.settle(conversationId, outcome === "done" ? "done" : outcome === "aborted" ? "stopped" : "failed");
+				// `aborted`（用户插话 / 停止）不是完成：收口成 stopped，账本写 canceled、不发完成通知。
+				subagents?.settle(
+					conversationId,
+					outcome === "done" ? "done" : outcome === "aborted" ? "stopped" : "failed",
+					error === undefined ? undefined : error instanceof Error ? error.message : String(error),
+				);
 				goalPort?.onTurnSettled?.(conversationId, outcome);
 				runtime.pushConversations();
 				const settledCwd = runtime.registry.get(conversationId)?.meta.cwd;
