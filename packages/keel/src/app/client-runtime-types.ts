@@ -199,7 +199,8 @@ export interface DispatchRuntime {
 	/** 会话实体重绑面（换目录 / 切会话 / 沙盒迁移共用一份原语）。 */
 	surface(): SessionSurface;
 	createConversation(init?: Partial<ConversationInit>): Conversation;
-	openChildConversation(init: { parentId: string; title: string; cwd?: string }): Conversation;
+	/** 派生一个子对话：`persist` 缺省 = 一次性运行（不落盘），`true` = 普通对话（进历史）。 */
+	openChildConversation(init: { parentId: string; title: string; cwd?: string; persist?: boolean }): Conversation;
 	activeConversationId(): string | undefined;
 	historyRoot(): string | undefined;
 	historyRootFor(cwd: string): string | undefined;

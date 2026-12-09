@@ -17,7 +17,7 @@ import { conversationCommunication } from "../conversation-communication.js";
 import { communicateFrom, type CommunicationHostBundle } from "./communication-host.js";
 import { createSubagentNotices, type SubagentNoticeItem } from "../subagent-notices.js";
 import { createSubagentSettlement } from "./subagent-settlement.js";
-import type { Conversation } from "../kernel/conversation/index.js";
+import { isRunKind, type Conversation } from "../kernel/conversation/index.js";
 import type { ClientRuntime } from "./client-runtime.js";
 import type { SessionRegistry } from "./session-registry.js";
 import { createSubagentModelChoice } from "./subagent-model-choice.js";
@@ -62,7 +62,13 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 			...(options.depthMax === undefined ? {} : { depthMax: options.depthMax }),
 		});
 
-	const isSubagent = (conv: Conversation): boolean => conv.meta.kind === "subagent";
+	/**
+	 * 运行面的成员判定：**派发出来的**就是运行（`subagent` 一次性运行 / `child` 由对话派生的普通对话）。
+	 *
+	 * 不看 `ephemeral`：`persist: true` 的派生对话同样是一次派出去的工作，得留在运行树里
+	 * （`get_result` / `steer` / `wait_all` / 账本都靠它）；它是不是子代理由 `kind` 说了算。
+	 */
+	const isRun = (conv: Conversation): boolean => isRunKind(conv.meta.kind);
 
 	/** 对话的持有运行时（过户 / 跨客户端时是别人的）：找不到就退回本客户端。 */
 	const ownerOf = (convId: string): ClientRuntime => {
@@ -162,6 +168,9 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 			messageCount: opened?.session.messages?.length ?? 0,
 			output: opened?.session.getLastAssistantText?.() ?? "",
 			parentId: record?.parentId || conv.meta.parentId || undefined,
+			// 「已落盘」= 这条对话有转录（`ephemeral` 是存储事实的唯一所有者）。
+			// 别再按 `sessionFile` 反推：那是运行观测，会话一开就有值，会把账本与 `dismiss` 守卫一起骗过去。
+			persisted: !conv.ephemeral,
 			...(model ? { model } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(record?.error ? { error: record.error } : {}),
@@ -171,12 +180,12 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 	const snapshots: SubagentSnapshotSource = {
 		get: (id) => {
 			const conv = runtime.registry.get(id);
-			if (conv) return isSubagent(conv) ? snapshotOf(conv, runtime) : undefined;
+			if (conv) return isRun(conv) ? snapshotOf(conv, runtime) : undefined;
 			if (options.getRuntimes) {
 				for (const other of options.getRuntimes()) {
 					if (other === runtime) continue;
 					const otherConv = other.registry.get(id);
-					if (otherConv && isSubagent(otherConv)) return snapshotOf(otherConv, other);
+					if (otherConv && isRun(otherConv)) return snapshotOf(otherConv, other);
 				}
 			}
 			return undefined;
@@ -184,13 +193,13 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 		list: () => {
 			const own = runtime.registry
 				.list()
-				.filter(isSubagent)
+				.filter(isRun)
 				.map((c) => snapshotOf(c, runtime));
 			if (!options.getRuntimes) return own;
 			const seen = new Set(own.map((s) => s.convId));
 			for (const other of options.getRuntimes()) {
 				if (other === runtime) continue;
-				for (const child of other.registry.list().filter(isSubagent)) {
+				for (const child of other.registry.list().filter(isRun)) {
 					if (!seen.has(child.id)) {
 						seen.add(child.id);
 						own.push(snapshotOf(child, other));
@@ -260,6 +269,8 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 			parentId,
 			title: spec.prompt.split("\n")[0]?.slice(0, 40) ?? spec.prompt.slice(0, 40),
 			cwd: spec.cwd,
+			// 派发意图**只在这里**落成对话身份：不传 = 一次性运行（内存、不进历史）。
+			...(spec.persist === true ? { persist: true } : {}),
 		});
 		registry.register({
 			id: child.id,
@@ -284,7 +295,8 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 				createdAt: options.now(),
 				updatedAt: options.now(),
 				bootId: "",
-				persisted: Boolean(spec.persist),
+				// 「会不会落盘」只有一个派生源：对话自己的存储事实（不再看调用方传了什么）。
+				persisted: !child.ephemeral,
 			},
 			{ restart: true },
 		);
@@ -511,7 +523,9 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 				finishedAt,
 				updatedAt: finishedAt,
 				bootId: "",
-				persisted: Boolean(conv?.meta.sessionFile),
+				// 「会不会落盘」只有一个派生源（与 `snapshotOf` 同一口径）。
+				persisted: conv ? !conv.ephemeral : false,
+				...(conv?.meta.sessionFile ? { sessionFile: conv.meta.sessionFile } : {}),
 			});
 			owner.options.sessions?.close(convId);
 			if (record?.state === "running") registry.settle(convId, { state: "stopped" });

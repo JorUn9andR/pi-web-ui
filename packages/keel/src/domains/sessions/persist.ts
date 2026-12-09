@@ -88,7 +88,8 @@ async function run(id: string, persist: SessionPersistPort, options: PersistConv
 	// 改指向新转录：`bindSessionFile` 同时写聚合根与「转录 → 对话」索引（`bySessionFile` 是它唯一的维护者）。
 	options.registry.bindSessionFile(conv.id, sessionFile);
 	// 临时对话转正：标记一翻，快照 `isEphemeral` 与运行列表行同时跟上（唯一翻转点在聚合根）。
-	conv.markPersisted();
+	// 派发的子代理转正后会变成 `child`（派生对话），不再以子代理身份出现在左栏（#1135）。
+	conv.promoteToConversation();
 	options.pushConversations?.();
 	await options.pushProjects?.();
 	options.flushSnapshot();

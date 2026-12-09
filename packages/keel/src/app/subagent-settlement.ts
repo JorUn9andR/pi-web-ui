@@ -48,6 +48,8 @@ export function createSubagentSettlement(deps: SubagentSettlementDeps): Subagent
 	return {
 		settle(owner, runId, outcome, opts = {}): void {
 			const record = deps.registry.get(runId);
+			// 落盘判据的取料点：**对话自己**（不是 `sessionFile` 有没有值）。
+			const settledConv = owner.registry.get(runId);
 			deps.registry.settle(
 				runId,
 				outcome.error === undefined ? { state: outcome.state } : { state: outcome.state, error: outcome.error },
@@ -65,6 +67,10 @@ export function createSubagentSettlement(deps: SubagentSettlementDeps): Subagent
 					...(outcome.output ? { outputTail: outcome.output } : {}),
 					...(outcome.error ? { error: outcome.error } : {}),
 					...(outcome.evidence ? { evidence: toLedgerEvidence(outcome.evidence) } : {}),
+					// 转录路径与「会不会落盘」同一源（对话的存储事实），别看 `sessionFile` 有没有值：
+					// 会话一开就有值，把两者混用会让账本把一次性运行也标成持久化。
+					...(settledConv?.meta.sessionFile ? { sessionFile: settledConv.meta.sessionFile } : {}),
+					persisted: settledConv ? !settledConv.ephemeral : false,
 				};
 				// 首个终态就是定论：complete 之后迟到的失败不会把 done 覆盖回去（#981 / #964）。
 				if (!ledger.finish(runId, ledgerState, patch) && !ledger.read(runId)) {
@@ -77,7 +83,7 @@ export function createSubagentSettlement(deps: SubagentSettlementDeps): Subagent
 						title: record?.title ?? outcome.title ?? runId,
 						// `prompt` 只放派发时的原始任务：续跑读它，摘要只进 `outputTail`（以前写成摘要会重派错任务）。
 						prompt: record?.prompt ?? outcome.title ?? runId,
-						persisted: Boolean(owner.registry.get(runId)?.meta.sessionFile),
+						persisted: settledConv ? !settledConv.ephemeral : false,
 						createdAt: finishedAt,
 						state: ledgerState,
 						finishedAt,

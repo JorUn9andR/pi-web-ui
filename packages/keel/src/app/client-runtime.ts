@@ -19,7 +19,12 @@ import type { NativeCliConversation, SandboxInfo, WorktreeInfo } from "../protoc
 import { NativeCliConversations, nativeCliConversationOf } from "../domains/native-cli/index.js";
 import { ComposerDraftsStore } from "../composer-drafts.js";
 import { isCompactionRejection } from "./prompt-parking.js";
-import { Conversation, ConversationRegistry, type ConversationInit } from "../kernel/conversation/index.js";
+import {
+	Conversation,
+	ConversationRegistry,
+	dispatchedConversationOf,
+	type ConversationInit,
+} from "../kernel/conversation/index.js";
 import { buildSnapshotState, createSnapshotBuilders, SnapshotPublisher } from "../domains/snapshots/index.js";
 import { statsOfSession } from "../adapters/sdk/session-stats.js";
 import { TurnRunner } from "../domains/turns/index.js";
@@ -324,10 +329,27 @@ export class ClientRuntime {
 		return conv;
 	}
 
-	openChildConversation(init: { parentId: string; title: string; cwd?: string; id?: string }): Conversation {
+	/**
+	 * 建一个「由本对话派生」的对话。**生命周期由调用方表态**（`persist`），本方法不猜：
+	 * - 缺省 → `subagent`：一次性运行，会话开在内存里，随父结束，不进历史；
+	 * - `persist: true` → `child`：一条普通对话（落项目会话目录、进历史、可续聊）。
+	 *
+	 * `kind` 与 `ephemeral` 只由 `dispatchedConversationOf` 一起产出，不在这里各写一半。
+	 * 为什么必须显式：同一个工厂还被「常驻执行对话」用（`delegate-dispatch`，它要落盘进历史），
+	 * 所以「默认落盘」和「默认不落盘」都错——前者往用户历史里倒垃圾（#1135），后者丢执行对话的转录。
+	 */
+	openChildConversation(init: {
+		parentId: string;
+		title: string;
+		cwd?: string;
+		id?: string;
+		persist?: boolean;
+	}): Conversation {
+		const { kind, ephemeral } = dispatchedConversationOf(init.persist);
 		const conv = this.newConversation({
 			id: init.id ?? `sa-${randomUUID().slice(0, 8)}`,
-			kind: "subagent",
+			kind,
+			...(ephemeral ? { ephemeral: true } : {}),
 			parentId: init.parentId,
 			title: init.title,
 			cwd: init.cwd,

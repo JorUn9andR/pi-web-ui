@@ -14,7 +14,7 @@ export interface DelegateDispatchHost {
 	readonly transport: TransportPort;
 	getLang(): string;
 	isQuiesced?(): boolean;
-	openChildConversation(init: { parentId: string; title: string; cwd?: string }): Conversation;
+	openChildConversation(init: { parentId: string; title: string; cwd?: string; persist?: boolean }): Conversation;
 }
 
 /**
@@ -52,6 +52,9 @@ export async function dispatchToDelegate(host: DelegateDispatchHost, text: strin
 				parentId: conv.id,
 				title,
 				cwd: conv.meta.cwd,
+				// 执行对话是**普通对话**（落盘、进历史、可续聊），不是一次性子代理：
+				// 文档口径见 `docs/architecture-runtime.md` 的「自动路由」，与目标执行体同构。
+				persist: true,
 			});
 			execId = child.id;
 			chatModes.setDelegateConvId(conv.id, execId);
