@@ -219,20 +219,21 @@ jobs:
           gh release view "$TAG" --json assets --jq '.assets[].name'
 
   macos-installer:
-  needs: detect
-  if: needs.detect.outputs.should_build == 'true'
+    needs: detect
+    if: needs.detect.outputs.should_build == 'true'
 
-  strategy:
-    fail-fast: false
-    matrix:
-      include:
-        - arch: x64
-          runner: macos-15-intel
-        - arch: arm64
-          runner: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: macos-15-intel
+          - arch: arm64
+            runner: macos-15
 
-  runs-on: ${{ matrix.runner }}
-  timeout-minutes: 45
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+
     steps:
       - uses: actions/checkout@v5
         with:
@@ -260,66 +261,73 @@ jobs:
       - name: Build desktop shell
         run: npm run build:desktop
 
+      # 分别构建 Intel 和 Apple Silicon
       - name: Package macOS ${{ matrix.arch }}
-        run: npx electron-builder -c desktop/electron-builder.yml --mac --${{ matrix.arch }} --publish never
-        
+        run: >
+          npx electron-builder
+          -c desktop/electron-builder.yml
+          --mac
+          --${{ matrix.arch }}
+          --publish never
+
+      # 分别保存两个架构的更新清单，避免同名覆盖
       - name: Rename macOS update metadata
-        run: mv release/latest-mac.yml release/latest-mac-${{ matrix.arch }}.yml      - name: Build runtime artifacts (shell + runtime)
-        
+        run: |
+          mv release/latest-mac.yml \
+             release/latest-mac-${{ matrix.arch }}.yml
+
+      # 构建运行时文件（保留原有逻辑）
+      - name: Build runtime artifacts (shell + runtime)
         shell: bash
         env:
           DESKTOP_RUNTIME_SIGNING_KEY: ${{ secrets.DESKTOP_RUNTIME_SIGNING_KEY }}
           TARGET_TAG: ${{ needs.detect.outputs.target_tag || github.ref_name }}
         run: |
           set -euo pipefail
+
           if [ -z "${DESKTOP_RUNTIME_SIGNING_KEY:-}" ]; then
             echo "::warning::没有 DESKTOP_RUNTIME_SIGNING_KEY，跳过运行时产物"
             exit 0
           fi
-          case "$(uname -m)" in arm64|aarch64) ARCH=arm64 ;; *) ARCH=x64 ;; esac
+
+          case "$(uname -m)" in
+            arm64|aarch64) ARCH=arm64 ;;
+            *) ARCH=x64 ;;
+          esac
+
           APP=$(ls -d release/mac*/keel.app/Contents/Resources/app | head -n1)
+
           if [ ! -d "$APP/dist/server" ]; then
             echo "shell-only package without built-in kernel, skipping runtime artifacts"
             exit 0
           fi
+
           BASE="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TARGET_TAG}"
-          node scripts/build-desktop-runtime.mjs --platform darwin --arch "$ARCH" --from "$APP" --out release/runtime --base-url "$BASE"
+
+          node scripts/build-desktop-runtime.mjs \
+            --platform darwin \
+            --arch "$ARCH" \
+            --from "$APP" \
+            --out release/runtime \
+            --base-url "$BASE"
+
           node scripts/verify-desktop-runtime.mjs \
             --manifest "release/runtime/runtime-darwin-$ARCH.json" \
             --signature "release/runtime/runtime-darwin-$ARCH.sig" \
             --public-key "release/runtime/runtime-darwin-$ARCH.pub.pem" \
             --archive "release/runtime/core-*-darwin-$ARCH.tar.zst"
 
+      # 每个架构单独保存一个 Workflow Artifact
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
-            name: pi-web-ui-desktop-macos-${{ matrix.arch }}
-            path: |
-              release/*.dmg
-              release/*.zip
-              release/latest-mac-${{ matrix.arch }}.yml
-            if-no-files-found: error
-
-      - name: Attach to GitHub Release
-        if: needs.detect.outputs.target_tag != ''
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.detect.outputs.target_tag }}
-        run: |
-          set -euo pipefail
-          for _ in $(seq 1 36); do
-            if gh release view "$TAG" >/dev/null 2>&1; then break; fi
-            sleep 5
-          done
-          gh release view "$TAG" >/dev/null
-          ASSETS=()
-          shopt -s nullglob
-          for f in release/*.dmg release/*.zip release/latest-mac.yml release/runtime/*; do
-            if [ -f "$f" ]; then ASSETS+=("$f"); fi
-          done
-          printf 'uploading: %s\n' "${ASSETS[@]}"
-          gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          name: pi-web-ui-desktop-macos-${{ matrix.arch }}
+          path: |
+            release/*.dmg
+            release/*.zip
+            release/latest-mac-${{ matrix.arch }}.yml
+            release/runtime/*
+          if-no-files-found: error
 
   linux-installer:
     needs: detect
@@ -411,9 +419,83 @@ jobs:
           printf 'uploading: %s\n' "${ASSETS[@]}"
           gh release upload "$TAG" "${ASSETS[@]}" --clobber
 
+merge-macos-installer:
+    needs: [detect, macos-installer]
+    if: needs.detect.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.detect.outputs.target_tag || github.ref }}
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install metadata helper dependencies
+        run: npm ci --ignore-scripts
+
+      # 下载 Intel 和 ARM 两个构建任务的产物
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pi-web-ui-desktop-macos-*
+          path: release
+          merge-multiple: true
+
+      # 合并两个架构的 latest-mac.yml
+      - name: Merge macOS update metadata
+        run: node scripts/merge-macos-update-feeds.mjs release
+
+      # 统一上传到版本 Release
+      - name: Attach macOS assets to GitHub Release
+        if: needs.detect.outputs.target_tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.detect.outputs.target_tag }}
+        run: |
+          set -euo pipefail
+
+          for _ in $(seq 1 36); do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 5
+          done
+
+          gh release view "$TAG" >/dev/null
+
+          ASSETS=()
+          shopt -s nullglob
+
+          for f in release/*.dmg \
+                   release/*.zip \
+                   release/latest-mac.yml \
+                   release/runtime/*; do
+            if [ -f "$f" ]; then
+              ASSETS+=("$f")
+            fi
+          done
+
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "::error::没有找到 macOS 发布文件"
+            exit 1
+          fi
+
+          printf 'uploading: %s\n' "${ASSETS[@]}"
+
+          gh release upload "$TAG" "${ASSETS[@]}" --clobber
   # 三平台构建全部成功后，把本次桌面壳元数据同步到滚动频道 desktop-latest（供新壳 generic provider 检出）
-  publish-desktop-channel:
-    needs: [detect, windows-installer, macos-installer, linux-installer]
+    publish-desktop-channel:
+    needs:
+      - detect
+      - windows-installer
+      - merge-macos-installer
+      - linux-installer
     if: needs.detect.outputs.should_build == 'true' && needs.detect.outputs.target_tag != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
