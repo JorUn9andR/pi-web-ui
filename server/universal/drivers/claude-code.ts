@@ -65,7 +65,7 @@ function parseClaudeQuestions(input: Record<string, unknown>): UiQuestion[] {
 	});
 }
 
-function claudeQuestionResponse(
+export function claudeQuestionResponse(
 	input: Record<string, unknown>,
 	questions: UiQuestion[],
 	result: QuestionResult,
@@ -76,9 +76,31 @@ function claudeQuestionResponse(
 	) {
 		const reason =
 			typeof result === "object" && result && "reason" in result && typeof result.reason === "string"
-				? result.reason
-				: "User cancelled the question.";
-		return { behavior: "deny", message: reason };
+				? result.reason.trim()
+				: "";
+		const userNote =
+			typeof result === "object" &&
+			result !== null &&
+			!Array.isArray(result) &&
+			"cancelled" in result &&
+			(result as { userNote?: boolean }).userNote === true &&
+			reason.length > 0;
+		if (userNote) {
+			const firstQuestion = (input.questions as Array<{ question?: unknown }> | undefined)?.[0]?.question;
+			if (typeof firstQuestion === "string") {
+				// CLI 会把 deny 的 message 统一换成「Tool permission request failed」，附言到不了模型；
+				// 带附言的用户驳回改走 allow，把附言作为答案回给模型。
+				return {
+					behavior: "allow",
+					updatedInput: {
+						...input,
+						answers: { [firstQuestion]: `[User dismissed with note] ${reason}` },
+						annotations: { [firstQuestion]: { notes: reason } },
+					},
+				};
+			}
+		}
+		return { behavior: "deny", message: reason || "User cancelled the question." };
 	}
 	const answers = result as Array<{ id: string; selected: string[]; custom?: string }>;
 	const nativeAnswers: Record<string, string | string[]> = {};
