@@ -258,11 +258,11 @@
 		"nameEn": "QQ",
 		"icon": "qq",
 		"iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2a8 8 0 0 0-8 8c0 3 1.5 5 2 7-1 .5-2 1.5-2 3h16c0-1.5-1-2.5-2-3 .5-2 2-4 2-7a8 8 0 0 0-8-8z\"/><circle cx=\"9\" cy=\"9\" r=\"1\"/><circle cx=\"15\" cy=\"9\" r=\"1\"/><path d=\"M10 13h4\"/></svg>",
-		"description": "QQ 机器人：官方出站 WebSocket 双向对话、富媒体收发、用户白名单与 AI qq 工具；支持系统或插件 TTS 语音自动回复，可选择引擎、音色及语音和文字组合。密钥加密存储。",
-		"descriptionEn": "QQ Bot with outbound WebSocket chat, rich media, access control, and an AI qq tool. Automatic voice replies use the shared TTS center with selectable engines and voices, optional text, and encrypted credentials.",
+		"description": "QQ 机器人：官方出站 WebSocket 双向对话、富媒体收发、用户白名单与 AI qq 工具；支持手机 QQ 扫码一键绑定（不用抄 AppID/AppSecret），系统或插件 TTS 语音自动回复可选引擎、音色及语音和文字组合。密钥加密存储。",
+		"descriptionEn": "QQ Bot with outbound WebSocket chat, rich media, access control, and an AI qq tool. One-scan binding with mobile QQ (no AppID/AppSecret copying), automatic voice replies via the shared TTS center, and encrypted credentials.",
 		"source": "xing-shuyin/keel/plugins/qq",
 		"homepage": "https://github.com/xing-shuyin/keel/tree/main/plugins/qq",
-		"version": "0.2.9"
+		"version": "0.6.0"
 	},
 	{
 		"id": "imessage",
@@ -406,7 +406,7 @@
 		"descriptionEn": "AI response speed monitoring: real-time tracking of Time to First Token (TTFT) latency for the current response and the average speed in the bottom status bar, with details and history dialog.",
 		"source": "xing-shuyin/keel/plugins/response-speed",
 		"homepage": "https://github.com/xing-shuyin/keel/tree/main/plugins/response-speed",
-		"version": "0.3.6"
+		"version": "0.3.7"
 	},
 	{
 		"id": "browser-use",

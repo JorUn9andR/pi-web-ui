@@ -6,6 +6,7 @@
 
 ## Features
 
+- 🪟 **Centered dialog workbench**: opening it from the topbar gives a frosted-glass overlay (soft-blurred scrim, one accent color, spacing instead of borders); settings live in a bottom sheet inside the dialog, Esc steps back one layer, closing returns you straight to the chat.
 - 🤖 **QQBot official WebSocket outbound long connection with duplex conversation**: built on the Tencent official open platform QQBot Gateway protocol, the client initiates the long connection itself — **zero public IP, no domain filing, no reverse proxy, no inbound ports opened**, ready to use on a LAN or a personal machine!
 - 📦 **Structure-aware Markdown chunking**: against QQ message length limits, uses a smart chunking algorithm similar to `dsh-im`, keeping code blocks (\`\`\`) auto-closed and syntax highlighting intact.
 - ⚡ **Slash shortcuts**: `/help`, `/clear` or `/new` (clear context and start a fresh conversation), `/status` (bot online metrics), `/abort` (same as `/stop`, `/8`; aborts the task at the current destination and says so explicitly on failure).
@@ -23,7 +24,7 @@
   - **Channel restrictions**: QQ channel sub-channels only accept an `image` field carrying a **public http(s) URL**; local files have no
     upload path — either send via direct/group chat first, or provide a public link (the workbench reports an error directly).
 
-Group chats and channels isolate sessions by "user + destination + thread (if the event provides one)"; direct chats isolate by user. `/new`, `/clear`, and `/cwd` switches bump that peer's session epoch and swap the host accountId at the same time, avoiding reuse of old context. Commands are handled before attachment downloads; `/stop` does not wait for media downloads. The real conversationId in the acknowledgement continues the conversation; the stable runId carries event ownership after takeover; pre-acknowledgement events replay only when they match that runId. Sending again while the same session is executing prompts the user to wait or abort. When a web page opens that QQ session and actively continues it, the final assistant reply is also returned to the corresponding direct chat, group, or channel; the return binding uses the stable SDK `sessionId` and validates the destination and current session epoch. After a reset such as `/new`, the old session no longer receives replies; the plugin does not guess the contact from a local `c1`. When several people are bound to the same web session the binding is ambiguous, so nothing is returned automatically. With `bindActive` explicitly enabled, the host's current session is used; a runtime already owning that session refuses to be overwritten.
+**Conversations are split per "conversation unit"**: one per direct chat, one per group, one per channel sub-channel — everyone in a group shares that group's conversation, and the body is prefixed with `【nick】` so the model can tell speakers apart (falling back to `成员xxxx` when the nick cannot be fetched). Titles are stable and readable: `QQ 私聊 xx` / `QQ 群 <group name>` / `QQ 频道 xx`. The stable identity is the session file (`sessionId`), persisted per unit, so a restart reopens the same conversation; `/new` **opens a new conversation (new id) but keeps the same title**. Round ownership stays isolated by `runId`: the acknowledgement's `runId` carries event ownership after takeover, and pre-acknowledgement events replay only when they match it. Sending again while that conversation is executing prompts the user to wait or abort. When a web page opens one of those QQ conversations and continues it, the final assistant reply is also returned to the matching direct chat, group or channel, validated through the stable SDK `sessionId`. With `bindActive` explicitly enabled the host's current session is used instead (remote-control mode), and the fixed units above do not apply.
 
 For tasks started from the web with no channel run marker, QQ `/stop` says to stop on the web side instead of aborting by local session number. Outside QQ's passive reply window the plugin attempts a proactive send, actually bounded by platform permissions and quota; delivery failures show in the QQ panel status.
 
@@ -40,11 +41,35 @@ Engine registration, system voices, API, and cancellation rules: see [`docs/arch
 
 ## Configuration guide
 
+### Option 1: scan to connect with mobile QQ (recommended, no copying)
+
+1. In the QQ panel open the “📱 Scan to connect” card and click “Generate QR code”;
+2. Scan it with mobile QQ (same flow as QQ → “Connect bot service” → “Scan to connect”);
+3. Pick the bot to bind on the phone and confirm — the plugin stores AppID / ClientSecret in the encrypted vault and starts connecting.
+
+The QR code is rendered locally by the host and the binding URL only goes to mobile QQ. The official component behind it (`@tencent-connect/qqbot-connector`) is installed into the plugin directory on first use and is not redistributed with this repo.
+
+### Option 2: type AppID / ClientSecret by hand
+
 1. Open the [QQ open platform](https://q.qq.com/) and register/sign in to a developer account;
 2. Open the「机器人」(Bots) admin console and create a bot application;
 3. Get the bot's **AppID** and **ClientSecret**;
 4. Configure the bot name, avatar, and permission list in the bot settings;
 5. In the QQ panel of pi-web-ui click「⚙️ 配置凭证」(Configure credentials), fill in AppID and ClientSecret, and check「启用 QQ 机器人双向会话对话服务」(Enable the QQ bot two-way conversation service)!
+
+### Group / channel switches (where the real gotchas live)
+
+The plugin only decides what to do with a message; whether it arrives at all is a QQ-side permission:
+
+- **Answer only @-mentions in groups**: QQ's default. Keep “In groups, reply only when @-mentioned” on.
+- **Let the AI read the whole group**: open both layers —
+  1. In the QQ group: group settings → tap the bot avatar → settings, set “Messages the bot can read” to **all group messages**, and enable “bot may speak in the group proactively”;
+  2. In the plugin: turn off “In groups, reply only when @-mentioned”, otherwise every message is still filtered out.
+     Note: with it off, every group message starts a round — do not use this in busy public groups.
+- **Channels**: the bot must be in the channel first, and the sub-channel ID must be filled in the panel or settings; channels accept images only as public http(s) URLs.
+- **Proactive messages**: past the passive-reply window the plugin falls back to proactive messages, subject to the platform's proactive quota (delivery results show in the panel status).
+
+Official docs: [Agent onboarding](https://bot.q.qq.com/wiki/agent-qqbot/) · [API v2](https://bot.q.qq.com/wiki/develop/api-v2/)
 
 ## Connection troubleshooting
 

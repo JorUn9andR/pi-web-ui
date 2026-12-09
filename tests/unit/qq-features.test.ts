@@ -6,6 +6,7 @@ import { chunkMarkdownText } from "../../plugins/qq/markdown-chunks.mjs";
 import activate, {
 	checkCwdValid,
 	extractQqText,
+	mentionsBot,
 	peerAccountId,
 	QqBotBridge,
 	stripInternalMarkers,
@@ -13,37 +14,36 @@ import activate, {
 
 describe("QQ 运行归属行为", () => {
 	it.each([true, false])(
-		"two peers sharing c1 isolate concurrent QQ and web rounds (sessionId=%s)",
+		"two members of one group keep concurrent rounds apart by runId (sessionId=%s)",
 		async (withSessionId) => {
 			let round = 0;
-			const identities = new Map<string, any>();
-			const chat = vi.fn(async (req: any) => {
-				const identity = identities.get(req.accountId) || {
-					conversationId: "c1",
-					clientId: `plugin:qq:${req.accountId}`,
-					...(withSessionId ? { sessionId: `session:${req.accountId}` } : {}),
-				};
-				identities.set(req.accountId, identity);
-				return { ...identity, runId: `run:${req.accountId}:${round}` };
-			});
+			// 按会话单元拆分：同一个群里的两个成员共用一个单元（accountId / conversationId 相同），
+			// 但各自的投递键不同，因此归属必须靠 runId，而不是靠会话身份。
+			const replyTarget = { groupOpenid: "g1", title: "研发群" };
+			const chat = vi.fn(async (req: any) => ({
+				conversationId: req.conversationId,
+				clientId: `plugin:qq:${req.accountId}`,
+				...(withSessionId ? { sessionId: "session:group:g1" } : {}),
+				runId: `run:${req.text}`,
+			}));
 			const bridge = new QqBotBridge({ host: { chat }, getConfig: () => ({ allowAllSenders: true }) });
 			const reply = vi.fn(async () => {});
 			bridge.replyMessage = reply;
-			const peers = ["a", "b"];
+			const peers = ["a", "b"].map((peer) => bridge.sessionPeer(peer, replyTarget));
 			try {
 				for (round = 0; round < 2; round++) {
 					await Promise.all(
-						peers.map((peer) => bridge.driveAuthor(peer, `question:${round}:${peer}`, { userOpenid: peer })),
+						peers.map((peer, index) => bridge.driveAuthor(peer, `question:${round}:${index}`, replyTarget)),
 					);
 					expect(bridge.pendingRuns.size).toBe(2);
-					expect([...bridge.pendingRuns.keys()].sort()).toEqual(["peer:a:0", "peer:b:0"]);
+					expect([...bridge.pendingRuns.keys()].sort()).toEqual(peers.map((peer) => `peer:${peer}:0`).sort());
 					const receipts = await Promise.all(chat.mock.results.slice(-2).map((result) => result.value));
 					await Promise.all(
 						receipts.map((identity, index) =>
 							bridge.handleRunEvent({
 								...identity,
 								type: "message",
-								message: { role: "assistant", content: `answer:${round}:${peers[index]}` },
+								message: { role: "assistant", content: `answer:${round}:${index}` },
 							}),
 						),
 					);
@@ -53,30 +53,41 @@ describe("QQ 运行归属行为", () => {
 					expect(bridge.pendingRuns.size).toBe(0);
 					expect(bridge.runIdIndex.size).toBe(0);
 				}
-				expect(chat.mock.calls.slice(2).map(([req]) => req.conversationId)).toEqual(["c1", "c1"]);
-				const routes = [...identities.values()];
-				await Promise.all(routes.map((identity) => bridge.handleRunEvent({ ...identity, type: "run_start" })));
-				expect(bridge.pendingRuns.size).toBe(2);
-				await Promise.all(
-					routes.map((identity, index) =>
-						bridge.handleRunEvent({
-							...identity,
-							type: "message",
-							message: { role: "assistant", content: `web:${peers[index]}` },
-						}),
-					),
-				);
-				await Promise.all(routes.map((identity) => bridge.handleRunEvent({ ...identity, type: "run_end" })));
-				expect(reply.mock.calls.map((call: any[]) => [call[0].userOpenid, call[1]]).sort()).toEqual(
+				const accountId = peerAccountId("group:g1");
+				const conversationId = peerAccountId("group:g1", 0, "qqc");
+				expect(chat.mock.calls.map(([req]) => req.accountId)).toEqual([accountId, accountId, accountId, accountId]);
+				expect(chat.mock.calls.map(([req]) => req.conversationId)).toEqual([
+					conversationId,
+					conversationId,
+					conversationId,
+					conversationId,
+				]);
+				expect(chat.mock.calls.map(([req]) => req.title)).toEqual(["研发群", "研发群", "研发群", "研发群"]);
+				expect(reply.mock.calls.map((call: any[]) => [call[0].groupOpenid, call[1]]).sort()).toEqual(
 					[
-						["a", "answer:0:a"],
-						["a", "answer:1:a"],
-						["a", "web:a"],
-						["b", "answer:0:b"],
-						["b", "answer:1:b"],
-						["b", "web:b"],
+						["g1", "answer:0:0"],
+						["g1", "answer:0:1"],
+						["g1", "answer:1:0"],
+						["g1", "answer:1:1"],
 					].sort(),
 				);
+				// 网页端在这条共享的群会话里发起、且没有 runId 的轮次：两个成员都有可能，
+				// 路由只能 fail-closed —— 谁都不回，绝不猜一个收件人。
+				const replied = reply.mock.calls.length;
+				const webIdentity = {
+					conversationId,
+					clientId: `plugin:qq:${accountId}`,
+					...(withSessionId ? { sessionId: "session:group:g1" } : {}),
+				};
+				await bridge.handleRunEvent({ ...webIdentity, type: "run_start" });
+				expect(bridge.pendingRuns.size).toBe(0);
+				await bridge.handleRunEvent({
+					...webIdentity,
+					type: "message",
+					message: { role: "assistant", content: "web:ambiguous" },
+				});
+				await bridge.handleRunEvent({ ...webIdentity, type: "run_end" });
+				expect(reply.mock.calls.length).toBe(replied);
 				expect(bridge.getRecentChats()).toHaveLength(2);
 				expect(bridge.pendingRuns.size).toBe(0);
 			} finally {
@@ -102,9 +113,12 @@ describe("QQ 运行归属行为", () => {
 			await bridge.handleRunEvent({ ...web, type: "run_start" });
 			expect(bridge.pendingRuns.size).toBe(1);
 			await bridge.handleRunEvent({ ...web, type: "message", message: { role: "assistant", content: "stale" } });
-			expect(await bridge.resetAuthorSession("u", {}, {})).toBe(true);
+			expect(bridge.convSessionFor("dm:u", {})).toBe("reset-session");
+			expect(await bridge.resetAuthorSession("u", { userOpenid: "u" }, {})).toBe(true);
 			expect(abortRun).not.toHaveBeenCalled();
-			expect(bridge.peerSessionSeq.get("u")).toBe(1);
+			// 按会话单元拆分：reset 只忘掉「这个单元」的会话文件，不自增 peer 的 epoch。
+			expect(bridge.peerSessionSeq.has("u")).toBe(false);
+			expect(bridge.convSessionFor("dm:u", {})).toBe("");
 			await bridge.handleRunEvent({ ...web, type: "run_end" });
 			await bridge.handleRunEvent({ ...web, type: "run_start" });
 			expect(bridge.pendingRuns.size).toBe(0);
@@ -182,9 +196,9 @@ describe("QQ 运行归属行为", () => {
 		cfg.appId = "b";
 		expect(bridge.validSessionRoute(route)).toBe(false);
 	});
-	it("回执前事件按稳定 runId 重放，跨群不串话并用真实 ID 续聊", async () => {
+	it("回执前事件按稳定 runId 重放，跨群不串话并用会话文件续聊", async () => {
 		let bridge: any;
-		const chat = vi.fn(async (req: any) => {
+		const chat = vi.fn(async (_req: any) => {
 			const n = chat.mock.calls.length;
 			await bridge.handleRunEvent({
 				type: "message",
@@ -193,7 +207,7 @@ describe("QQ 运行归属行为", () => {
 				message: { role: "assistant", content: `answer-${n}` },
 			});
 			await bridge.handleRunEvent({ type: "run_end", conversationId: `real-${n}`, runId: `r-${n}` });
-			return { conversationId: `real-${n}`, runId: `r-${n}` };
+			return { conversationId: `real-${n}`, runId: `r-${n}`, sessionId: "group-session" };
 		});
 		bridge = new QqBotBridge({ host: { chat }, getConfig: () => ({ allowAllSenders: true }) });
 		bridge.replyMessage = vi.fn(async () => {});
@@ -203,8 +217,19 @@ describe("QQ 运行归属行为", () => {
 				"GROUP_AT_MESSAGE_CREATE",
 			);
 		}
-		expect(chat.mock.calls[0][0].accountId).not.toBe(chat.mock.calls[1][0].accountId);
-		expect(chat.mock.calls[2][0].conversationId).toBe("real-1");
+		// 按会话单元拆分：跨群互不串话（a→b 各一个单元），同群（a→a）靠会话文件续聊。
+		expect(chat.mock.calls.map(([req]) => req.accountId)).toEqual([
+			peerAccountId("group:a"),
+			peerAccountId("group:b"),
+			peerAccountId("group:a"),
+		]);
+		expect(chat.mock.calls.map(([req]) => req.title)).toEqual(["QQ 群 a", "QQ 群 b", "QQ 群 a"]);
+		expect(chat.mock.calls[0][0].sessionId).toBeUndefined();
+		// 换了一个群就是另一个会话单元：不继承别处的会话文件。
+		expect(chat.mock.calls[1][0].sessionId).toBeUndefined();
+		expect(chat.mock.calls[2][0].sessionId).toBe("group-session");
+		expect(chat.mock.calls[1][0].conversationId).not.toBe(chat.mock.calls[0][0].conversationId);
+		expect(chat.mock.calls[2][0].conversationId).toBe(chat.mock.calls[0][0].conversationId);
 		expect(bridge.replyMessage.mock.calls.map(([target, text]: any[]) => [target.groupOpenid, text])).toEqual([
 			["a", "answer-1"],
 			["b", "answer-2"],
@@ -215,20 +240,263 @@ describe("QQ 运行归属行为", () => {
 		await bridge.stop();
 	});
 
-	it.each(["/new", "/clear", "/cwd default"])("%s 更换 accountId epoch，不复用宿主旧上下文", async (command) => {
+	it.each(["/new", "/clear", "/cwd default"])(
+		"%s 只忘掉本单元的会话文件：账号与标题不变，下一条是新会话",
+		async (command) => {
+			let n = 0;
+			const chat = vi.fn(async (req: any) => ({
+				conversationId: req.conversationId,
+				runId: `run-${++n}`,
+				sessionId: `qq-session-${n}`,
+			}));
+			const bridge = new QqBotBridge({ host: { chat }, getConfig: () => ({ allowAllSenders: true }) });
+			bridge.replyMessage = vi.fn(async () => {});
+			const replyTarget = { userOpenid: "u" };
+			try {
+				await bridge.driveAuthor("u", "first", replyTarget);
+				await bridge.handleRunEvent({ type: "run_end", runId: "run-1" });
+				expect(bridge.convSessionFor("dm:u", {})).toBe("qq-session-1");
+				await bridge.handleSlashCommand(command, { authorId: "u", replyTarget, cfg: {} });
+				// `resetAuthorSession` 只清会话文件：下一条消息会新建一条会话（新 sessionId）。
+				expect(bridge.convSessionFor("dm:u", {})).toBe("");
+				await bridge.driveAuthor("u", "second", replyTarget);
+				expect(chat.mock.calls[1][0].accountId).toBe(peerAccountId("dm:u"));
+				expect(chat.mock.calls[1][0].accountId).toBe(chat.mock.calls[0][0].accountId);
+				expect(chat.mock.calls[1][0].conversationId).toBe(chat.mock.calls[0][0].conversationId);
+				expect(chat.mock.calls[1][0].title).toBe("QQ 私聊 u");
+				expect(chat.mock.calls[1][0].title).toBe(chat.mock.calls[0][0].title);
+				// 不续旧会话文件：宿主会新建一条，但标题仍然是原来那个。
+				expect(chat.mock.calls[1][0].sessionId).toBeUndefined();
+				expect(bridge.peerSessionSeq.has("u")).toBe(false);
+			} finally {
+				await bridge.stop();
+			}
+		},
+	);
+
+	it("两个单聊 peer 各自一个会话单元：accountId / conversationId / title 都不同", async () => {
+		let n = 0;
 		const chat = vi.fn(async (_req: any) => ({
-			conversationId: `real-${chat.mock.calls.length}`,
-			runId: `run-${chat.mock.calls.length}`,
+			conversationId: `real-${++n}`,
+			sessionId: `session-${n}`,
+			runId: `run-${n}`,
+		}));
+		const bridge = new QqBotBridge({ host: { chat }, getConfig: () => ({ allowAllSenders: true }) });
+		bridge.groupTitle = vi.fn(async () => "研发群");
+		bridge.speakerLabels.set("g1:a", { label: "小明", at: Date.now() });
+		bridge.replyMessage = vi.fn(async () => {});
+		try {
+			await bridge.onInboundMessage(
+				{ id: "m-a", author: { id: "a", user_openid: "a" }, content: "hi a" },
+				"C2C_MESSAGE_CREATE",
+			);
+			await bridge.onInboundMessage(
+				{ id: "m-b", author: { id: "b", user_openid: "b" }, content: "hi b" },
+				"C2C_MESSAGE_CREATE",
+			);
+			await bridge.onInboundMessage(
+				{ id: "m-g", group_openid: "g1", author: { id: "a", member_openid: "a" }, content: "hi group" },
+				"GROUP_AT_MESSAGE_CREATE",
+			);
+			const requests = chat.mock.calls.map(([req]) => req);
+			expect(requests).toHaveLength(3);
+			expect(requests[0].accountId).toBe(peerAccountId("dm:a"));
+			expect(requests[1].accountId).toBe(peerAccountId("dm:b"));
+			expect(requests[2].accountId).toBe(peerAccountId("group:g1"));
+			expect(new Set(requests.map((req) => req.accountId)).size).toBe(3);
+			expect(requests[0].conversationId).toBe(peerAccountId("dm:a", 0, "qqc"));
+			expect(requests[1].conversationId).toBe(peerAccountId("dm:b", 0, "qqc"));
+			expect(requests[2].conversationId).toBe(peerAccountId("group:g1", 0, "qqc"));
+			expect(new Set(requests.map((req) => req.conversationId)).size).toBe(3);
+			expect(requests.map((req) => req.title)).toEqual(["QQ 私聊 a", "QQ 私聊 b", "研发群"]);
+			expect(requests.map((req) => req.text)).toEqual(["hi a", "hi b", "【小明】hi group"]);
+			expect(requests.every((req) => req.sessionId === undefined)).toBe(true);
+			expect(bridge.convSessionFor("dm:a", {})).toBe("session-1");
+			expect(bridge.convSessionFor("dm:b", {})).toBe("session-2");
+			expect(bridge.convSessionFor("group:g1", {})).toBe("session-3");
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("同一个群里两个成员共用一个单元：账号 / 会话 / 标题相同，第二轮续开第一轮的 sessionId", async () => {
+		let n = 0;
+		const chat = vi.fn(async (_req: any) => ({
+			conversationId: `real-${++n}`,
+			sessionId: "group-session",
+			runId: `run-${n}`,
+		}));
+		const bridge = new QqBotBridge({ host: { chat }, getConfig: () => ({ allowAllSenders: true }) });
+		bridge.groupTitle = vi.fn(async () => "研发群");
+		bridge.speakerLabels.set("g1:a", { label: "阿甲", at: Date.now() });
+		bridge.speakerLabels.set("g1:b", { label: "阿乙", at: Date.now() });
+		bridge.replyMessage = vi.fn(async () => {});
+		try {
+			await bridge.onInboundMessage(
+				{ id: "g-1", group_openid: "g1", author: { id: "a", member_openid: "a" }, content: "甲说" },
+				"GROUP_AT_MESSAGE_CREATE",
+			);
+			await bridge.onInboundMessage(
+				{ id: "g-2", group_openid: "g1", author: { id: "b", member_openid: "b" }, content: "乙说" },
+				"GROUP_AT_MESSAGE_CREATE",
+			);
+			const [first, second] = chat.mock.calls.map(([req]) => req);
+			expect(first.accountId).toBe(peerAccountId("group:g1"));
+			expect(second.accountId).toBe(first.accountId);
+			expect(second.conversationId).toBe(first.conversationId);
+			expect(first.title).toBe("研发群");
+			expect(second.title).toBe("研发群");
+			expect(first.text).toBe("【阿甲】甲说");
+			expect(second.text).toBe("【阿乙】乙说");
+			expect(first.sessionId).toBeUndefined();
+			// 第二轮（另一个成员）续开第一轮的会话文件。
+			expect(second.sessionId).toBe("group-session");
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("群里 /new 后下一条是新会话（不带旧 sessionId），但标题仍是同一个", async () => {
+		let n = 0;
+		const chat = vi.fn(async (req: any) => ({
+			conversationId: `real-${++n}`,
+			runId: `run-${n}`,
+			sessionId: req.sessionId || `group-session-${n}`,
+		}));
+		const bridge = new QqBotBridge({ host: { chat }, getConfig: () => ({ allowAllSenders: true }) });
+		bridge.groupTitle = vi.fn(async () => "研发群");
+		bridge.speakerLabels.set("g1:a", { label: "阿甲", at: Date.now() });
+		bridge.replyMessage = vi.fn(async () => {});
+		const inbound = (id: string, content: string) =>
+			bridge.onInboundMessage(
+				{ id, group_openid: "g1", author: { id: "a", member_openid: "a" }, content },
+				"GROUP_AT_MESSAGE_CREATE",
+			);
+		try {
+			await inbound("g-1", "第一句");
+			await bridge.handleRunEvent({ type: "run_end", runId: "run-1" });
+			expect(bridge.convSessionFor("group:g1", {})).toBe("group-session-1");
+			await inbound("g-2", "/new");
+			expect(bridge.convSessionFor("group:g1", {})).toBe("");
+			await inbound("g-3", "第二句");
+			const [first, second] = chat.mock.calls.map(([req]) => req);
+			expect(first.sessionId).toBeUndefined();
+			// 新会话：请求不再携带旧 sessionId。
+			expect(second.sessionId).toBeUndefined();
+			expect(second.accountId).toBe(first.accountId);
+			expect(second.conversationId).toBe(first.conversationId);
+			expect(first.title).toBe("研发群");
+			expect(second.title).toBe("研发群");
+			expect(bridge.convSessionFor("group:g1", {})).toBe("group-session-2");
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("群消息正文带「【昵称】」前缀，让模型知道谁在说话", async () => {
+		const chat = vi.fn(async (_req: any) => ({ conversationId: "real", runId: "run-1" }));
+		const bridge = new QqBotBridge({ host: { chat }, getConfig: () => ({ allowAllSenders: true }) });
+		bridge.groupTitle = vi.fn(async () => "研发群");
+		bridge.groupSpeakerLabel = vi.fn(async () => "阿甲");
+		bridge.replyMessage = vi.fn(async () => {});
+		try {
+			await bridge.onInboundMessage(
+				{ id: "g-1", group_openid: "g1", author: { id: "a", member_openid: "a" }, content: "看下这个" },
+				"GROUP_AT_MESSAGE_CREATE",
+			);
+			expect(vi.mocked(bridge.groupSpeakerLabel)).toHaveBeenCalledTimes(1);
+			expect(chat.mock.calls[0][0].text).toBe("【阿甲】看下这个");
+			// 单聊不加前缀：那里对话对象的身份就是会话单元本身。
+			await bridge.onInboundMessage(
+				{ id: "d-1", author: { id: "b", user_openid: "b" }, content: "单聊" },
+				"C2C_MESSAGE_CREATE",
+			);
+			expect(chat.mock.calls[1][0].text).toBe("单聊");
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("/new、/clear、/cwd default、/model default、/thinking default 之后都会新开会话（sessionId 不续）", async () => {
+		let n = 0;
+		const chat = vi.fn(async (_req: any) => ({
+			conversationId: `real-${++n}`,
+			sessionId: `qq-session-${n}`,
+			runId: `run-${n}`,
 		}));
 		const bridge = new QqBotBridge({ host: { chat }, getConfig: () => ({ allowAllSenders: true }) });
 		bridge.replyMessage = vi.fn(async () => {});
-		await bridge.driveAuthor("u", "first", { userOpenid: "u" });
-		await bridge.handleRunEvent({ type: "run_end", conversationId: "real-1", runId: "run-1" });
-		await bridge.handleSlashCommand(command, { authorId: "u", replyTarget: {}, cfg: {} });
-		await bridge.driveAuthor("u", "second", { userOpenid: "u" });
-		expect(chat.mock.calls[1][0].accountId).not.toBe(chat.mock.calls[0][0].accountId);
-		expect(chat.mock.calls[1][0].conversationId).not.toBe("real-1");
-		await bridge.stop();
+		const replyTarget = { userOpenid: "u" };
+		try {
+			await bridge.driveAuthor("u", "first", replyTarget);
+			const first = chat.mock.calls[0][0];
+			expect(first.accountId).toBe(peerAccountId("dm:u"));
+			expect(first.title).toBe("QQ 私聊 u");
+			expect(first.sessionId).toBeUndefined();
+			await bridge.handleRunEvent({ type: "run_end", runId: "run-1" });
+			expect(bridge.convSessionFor("dm:u", {})).toBe("qq-session-1");
+			for (const command of ["/new", "/clear", "/cwd default", "/model default", "/thinking default"]) {
+				await bridge.handleSlashCommand(command, { authorId: "u", replyTarget, cfg: {} });
+			}
+			expect(bridge.convSessionFor("dm:u", {})).toBe("");
+			await bridge.driveAuthor("u", "second", replyTarget);
+			const second = chat.mock.calls[1][0];
+			expect(second.accountId).toBe(first.accountId);
+			expect(second.conversationId).toBe(first.conversationId);
+			expect(second.title).toBe(first.title);
+			expect(second.text).toBe("second");
+			// 会话文件被忘掉了：第二次请求不带 sessionId，宿主会新建一条。
+			expect(second.sessionId).toBeUndefined();
+			expect(bridge.peerSessionSeq.has("u")).toBe(false);
+			expect(bridge.convSessionFor("dm:u", {})).toBe("qq-session-2");
+		} finally {
+			await bridge.stop();
+		}
+	});
+
+	it("重启后把 peerSessions 回填到新 bridge，同一单元仍续开同一 sessionId", async () => {
+		const store = new Map<string, unknown>();
+		const storage = {
+			get: vi.fn(async (key: string) => store.get(key)),
+			set: vi.fn(async (key: string, value: unknown) => void store.set(key, value)),
+		};
+		let n = 0;
+		const chat = vi.fn(async (_req: any) => ({
+			conversationId: `real-${++n}`,
+			sessionId: `qq-session-${n}`,
+			runId: `run-${n}`,
+		}));
+		const first = new QqBotBridge({ host: { storage, chat }, getConfig: () => ({ allowAllSenders: true }) });
+		first.replyMessage = vi.fn(async () => {});
+		const replyTarget = { userOpenid: "a" };
+		try {
+			await first.driveAuthor("a", "before restart", replyTarget);
+			expect(chat.mock.calls[0][0].sessionId).toBeUndefined();
+			// 真实落盘：会话文件按「会话单元」存（dm:a），成员 openid 只记自己的运行态。
+			await first.savePeers();
+			const saved = store.get("peers") as { peers: Record<string, { sessionId: string }> };
+			expect(Object.keys(saved.peers).sort()).toEqual(["a", "dm:a"]);
+			expect(saved.peers["dm:a"].sessionId).toBe("qq-session-1");
+			expect(saved.peers["a"].sessionId).toBe("");
+			await first.handleRunEvent({ type: "run_end", runId: "run-1" });
+		} finally {
+			await first.stop();
+		}
+		// 重启：同一个 storage 新建 bridge，像 activate 那样回填 peerSessions。
+		const second = new QqBotBridge({ host: { storage, chat }, getConfig: () => ({ allowAllSenders: true }) });
+		second.replyMessage = vi.fn(async () => {});
+		try {
+			await second.loadPeers();
+			expect(second.convSessionFor("dm:a", {})).toBe("qq-session-1");
+			await second.driveAuthor("a", "after restart", replyTarget);
+			expect(chat.mock.calls[1][0].text).toBe("after restart");
+			expect(chat.mock.calls[1][0].sessionId).toBe("qq-session-1");
+			expect(chat.mock.calls[1][0].accountId).toBe(chat.mock.calls[0][0].accountId);
+			expect(chat.mock.calls[1][0].conversationId).toBe(chat.mock.calls[0][0].conversationId);
+			expect(chat.mock.calls[1][0].title).toBe(chat.mock.calls[0][0].title);
+		} finally {
+			await second.stop();
+		}
 	});
 
 	it.each(
@@ -266,12 +534,18 @@ describe("QQ 运行归属行为", () => {
 				`／１ ${process.cwd()}`,
 			].map((command) => ({ bindActive, command })),
 		),
-	)("$command creates and keeps a new context (bindActive=$bindActive)", async ({ bindActive, command }) => {
-		const contexts = new Map<string, string[]>();
+	)("$command 之后是这条单元的新会话，账号与标题不变 (bindActive=$bindActive)", async ({ bindActive, command }) => {
+		const sessions = new Map<string, { sessionId: string; texts: string[] }>();
 		const chat = vi.fn(async (req: any) => {
-			const id = contexts.has(req.conversationId) ? req.conversationId : `canonical-${contexts.size}`;
-			contexts.set(id, [...(contexts.get(id) || []), req.text]);
-			return { conversationId: id, clientId: "plugin:qq:reset", sessionId: `session-${id}` };
+			// 只有带 sessionId 才续开旧会话；否则宿主新建一条（新 conversationId + 新 sessionId）。
+			const resumed = req.sessionId
+				? [...sessions.entries()].find(([, session]) => session.sessionId === req.sessionId)?.[0]
+				: undefined;
+			const id = resumed || `canonical-${sessions.size}`;
+			if (!sessions.has(id)) sessions.set(id, { sessionId: `session-${id}`, texts: [] });
+			const session = sessions.get(id)!;
+			session.texts.push(req.text);
+			return { conversationId: id, clientId: `plugin:qq:${req.accountId}`, sessionId: session.sessionId };
 		});
 		const cfg = { bindActive, workspace: process.cwd(), allowAllSenders: true };
 		const bridge = new QqBotBridge({
@@ -284,30 +558,39 @@ describe("QQ 运行归属行为", () => {
 			bridge.onInboundMessage(
 				{
 					id: `reset-${++msg}`,
-					author: { id: "u" },
+					author: { id: "u", user_openid: "u" },
 					content,
 				},
 				"C2C_MESSAGE_CREATE",
 			);
-		const finish = () =>
-			bridge.handleRunEvent({
+		const finish = () => {
+			const [id, session] = [...sessions.entries()].at(-1)!;
+			return bridge.handleRunEvent({
 				type: "run_end",
-				conversationId: `canonical-${contexts.size - 1}`,
-				clientId: "plugin:qq:reset",
-				sessionId: `session-canonical-${contexts.size - 1}`,
+				conversationId: id,
+				clientId: `plugin:qq:${peerAccountId("dm:u")}`,
+				sessionId: session.sessionId,
 			});
+		};
 		try {
 			await inbound("旧上下文");
 			await finish();
 			const oldKey = [...bridge.conversationBindings.keys()][0];
 			expect(oldKey).toMatch(/^peer:.*:0$/);
 			expect(bridge.conversationBindings.get(oldKey).replyTarget).toMatchObject({ msgId: "reset-1" });
+			const firstRequest = chat.mock.calls[0][0];
+			expect(bridge.convSessionFor("dm:u", cfg)).toBe("session-canonical-0");
 			bridge.webRunTexts.set(oldKey, "旧网页输出");
 			bridge.conversationBindings.set("other", { authorId: "other", replyTarget: {} });
 			bridge.userModels.set("u", "old-model");
 			bridge.userThinkingLevels.set("u", "low");
 			await inbound(command);
-			expect(bridge.conversationBindings.has(oldKey)).toBe(false);
+			if (command.includes("新提示Ａ")) {
+				// `/new <提示词>` 扔掉旧会话后立刻在新会话上派发新回合，绑定指向最新一条消息。
+				expect(bridge.conversationBindings.get(oldKey)?.replyTarget).toMatchObject({ msgId: "reset-2" });
+			} else {
+				expect(bridge.conversationBindings.has(oldKey)).toBe(false);
+			}
 			expect(bridge.webRunTexts.has(oldKey)).toBe(false);
 			expect(bridge.conversationBindings.has("other")).toBe(true);
 			if (command.includes("新提示Ａ")) {
@@ -317,19 +600,34 @@ describe("QQ 运行归属行为", () => {
 				await inbound("新上下文");
 				await finish();
 			}
-			expect(contexts.get("canonical-1")).toEqual([command.includes("新提示Ａ") ? "新提示Ａ" : "新上下文"]);
-			expect(chat.mock.calls.at(-1)![0].accountId).not.toBe(chat.mock.calls[0][0].accountId);
-			expect(chat.mock.calls.at(-1)![0].cwd).toBe(process.cwd());
+			// 按会话单元拆分：命令之后是**新的一条会话**（旧会话文件不再续开），但单元身份（账号 / 标题）不变。
+			expect([...sessions.keys()]).toEqual(["canonical-0", "canonical-1"]);
+			expect(sessions.get("canonical-0")!.texts).toEqual(["旧上下文"]);
+			expect(sessions.get("canonical-1")!.texts).toEqual([command.includes("新提示Ａ") ? "新提示Ａ" : "新上下文"]);
+			const last = chat.mock.calls.at(-1)![0];
+			expect(last.accountId).toBe(peerAccountId("dm:u"));
+			expect(last.accountId).toBe(firstRequest.accountId);
+			expect(last.conversationId).toBe(firstRequest.conversationId);
+			expect(last.title).toBe("QQ 私聊 u");
+			expect(last.title).toBe(firstRequest.title);
+			expect(last.sessionId).toBeUndefined();
+			expect(bridge.peerSessionSeq.has("u")).toBe(false);
+			expect(last.cwd).toBe(process.cwd());
 			if (/model|\/4|^4|４/.test(command)) {
-				expect(chat.mock.calls.at(-1)![0].model).toBe(command.includes("default") ? undefined : "test-model");
+				expect(last.model).toBe(command.includes("default") ? undefined : "test-model");
 			}
 			if (/thinking|\/5|^5|５/.test(command)) {
-				expect(chat.mock.calls.at(-1)![0].thinkingLevel).toBe(command.includes("default") ? undefined : "high");
+				expect(last.thinkingLevel).toBe(command.includes("default") ? undefined : "high");
 			}
 			await inbound("继续");
-			expect(chat.mock.calls.at(-1)![0].conversationId).toBe("canonical-1");
-			expect(contexts.get("canonical-0")).toEqual(["旧上下文"]);
-			expect(contexts.get("canonical-1")!.at(-1)).toBe("继续");
+			const resumed = chat.mock.calls.at(-1)![0];
+			expect(resumed.sessionId).toBe("session-canonical-1");
+			expect(resumed.accountId).toBe(firstRequest.accountId);
+			expect(resumed.conversationId).toBe(firstRequest.conversationId);
+			expect(sessions.get("canonical-1")!.texts).toEqual([
+				command.includes("新提示Ａ") ? "新提示Ａ" : "新上下文",
+				"继续",
+			]);
 		} finally {
 			await bridge.stop();
 		}
@@ -363,7 +661,7 @@ describe("QQ 运行归属行为", () => {
 		expect(bridge.pendingRuns.has("old")).toBe(true);
 	});
 
-	it("status reports the peer's actual isolated mode after reset", async () => {
+	it("status reports the peer's actual delivery mode after reset", async () => {
 		const cfg = { bindActive: true };
 		const bridge = new QqBotBridge({ host: {}, getConfig: () => cfg });
 		bridge.replyMessage = vi.fn().mockResolvedValue(undefined);
@@ -371,11 +669,17 @@ describe("QQ 运行归属行为", () => {
 			bridge.handleSlashCommand(text, { authorId, replyTarget: {}, cfg });
 		await command("/status");
 		expect(vi.mocked(bridge.replyMessage).mock.calls.at(-1)![1]).toContain("投递到网页活跃会话");
+		// 投递模式只看 epoch：按会话单元拆分后 /reset 也不会自增 epoch。
 		await command("/reset");
+		expect(bridge.peerSessionSeq.has("u")).toBe(false);
 		await command("/status");
-		expect(vi.mocked(bridge.replyMessage).mock.calls.at(-1)![1]).toContain("独立无头会话");
+		expect(vi.mocked(bridge.replyMessage).mock.calls.at(-1)![1]).toContain("投递到网页活跃会话");
 		await command("/status", "other");
 		expect(vi.mocked(bridge.replyMessage).mock.calls.at(-1)![1]).toContain("投递到网页活跃会话");
+		// 只有真正的旧 epoch（历史留下的独立会话）才显示“独立无头会话”。
+		bridge.peerSessionSeq.set("u", 1);
+		await command("/status");
+		expect(vi.mocked(bridge.replyMessage).mock.calls.at(-1)![1]).toContain("独立无头会话");
 	});
 
 	it.each(["reset", "stop", "abort"].flatMap((action) => [false, true].map((reject) => ({ action, reject }))))(
@@ -448,56 +752,63 @@ describe("QQ 运行归属行为", () => {
 				action,
 			})),
 		),
-	)(
-		"chunk delivery webSync=$webSync stops stale output after $action during first send",
-		async ({ webSync, action }) => {
-			const cfg = { bindActive: true };
-			const bridge = new QqBotBridge({ host: {}, getConfig: () => cfg });
-			let release!: () => void;
-			let started!: () => void;
-			const sending = new Promise<void>((resolve) => {
-				started = resolve;
-			});
-			const blocked = new Promise<void>((resolve) => {
-				release = resolve;
-			});
-			const target = { msgId: "old-target" };
-			const text = "旧输出段落\n".repeat(1500);
-			const reply = vi.fn(async (replyTarget: any) => {
-				if (replyTarget === target && reply.mock.calls.filter(([t]) => t === target).length === 1) {
-					started();
-					await blocked;
-				}
-			});
-			bridge.replyMessage = reply;
-			const identity = { conversationId: "old", clientId: "plugin:qq:chunks", sessionId: "chunk-session" };
-			const key = webSync ? "session:chunk-session" : "peer:u:0";
-			bridge.conversationBindings.set(key, { authorId: "u", replyTarget: target });
-			if (webSync) {
-				bridge.bindSessionRoute(identity, "u", target);
-				await bridge.handleRunEvent({ ...identity, type: "run_start" });
-			} else bridge.pendingRuns.set(key, { ...identity, authorId: "u", replyTarget: target });
-			await bridge.handleRunEvent({ ...identity, type: "message", message: { role: "assistant", content: text } });
-			const delivery = bridge.handleRunEvent({ ...identity, type: "run_end" });
-			try {
-				await sending;
-				if (action === "stop") await bridge.stop();
-				else if (action === "rebind") bridge.bindSessionRoute(identity, "u", { msgId: "new-target" });
-				else if (action !== "continue")
-					await bridge.handleSlashCommand(action, { authorId: "u", replyTarget: {}, cfg });
-				release();
-				await delivery;
-				const sent = reply.mock.calls.filter(([t]) => t === target);
+	)("chunk delivery webSync=$webSync reacts to $action during first send", async ({ webSync, action }) => {
+		const cfg = { bindActive: true };
+		const bridge = new QqBotBridge({ host: {}, getConfig: () => cfg });
+		let release!: () => void;
+		let started!: () => void;
+		const sending = new Promise<void>((resolve) => {
+			started = resolve;
+		});
+		const blocked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const target = { msgId: "old-target" };
+		const text = "旧输出段落\n".repeat(1500);
+		const reply = vi.fn(async (replyTarget: any) => {
+			if (replyTarget === target && reply.mock.calls.filter(([t]) => t === target).length === 1) {
+				started();
+				await blocked;
+			}
+		});
+		bridge.replyMessage = reply;
+		const identity = { conversationId: "old", clientId: "plugin:qq:chunks", sessionId: "chunk-session" };
+		const key = webSync ? "session:chunk-session" : "peer:u:0";
+		bridge.conversationBindings.set(key, { authorId: "u", replyTarget: target });
+		if (webSync) {
+			bridge.bindSessionRoute(identity, "u", target);
+			await bridge.handleRunEvent({ ...identity, type: "run_start" });
+		} else bridge.pendingRuns.set(key, { ...identity, authorId: "u", replyTarget: target });
+		await bridge.handleRunEvent({ ...identity, type: "message", message: { role: "assistant", content: text } });
+		const delivery = bridge.handleRunEvent({ ...identity, type: "run_end" });
+		try {
+			await sending;
+			if (action === "stop") await bridge.stop();
+			else if (action === "rebind") bridge.bindSessionRoute(identity, "u", { msgId: "new-target" });
+			else if (action !== "continue") await bridge.handleSlashCommand(action, { authorId: "u", replyTarget: {}, cfg });
+			release();
+			await delivery;
+			const sent = reply.mock.calls.filter(([t]) => t === target);
+			// 按会话单元拆分后 /reset、/model、/thinking 不再自增 epoch：无头 QQ 轮次（webSync=false）在 run_end
+			// 进入投递前就从 pendingRuns 里 forget 了，命令层已经没有对象可撤，在途分块会继续发完。
+			// （webSync=true 靠会话路由失效撤回，stop() 靠 stopGeneration 撤回，两者不受影响。）
+			const unrevocable = !webSync && ["/reset", "/4 test-model", "/5 high"].includes(action);
+			if (unrevocable) {
+				expect(reply.mock.calls.some(([, txt]: any[]) => String(txt).includes("中止失败"))).toBe(false);
+				expect(sent.length).toBe(chunkMarkdownText(text.trim(), 3000).length);
+				expect(bridge.status.messagesReplied).toBe(1);
+				expect(bridge.status.lastReplyAt).not.toBeNull();
+			} else {
 				expect(sent.length).toBe(action === "continue" ? chunkMarkdownText(text.trim(), 3000).length : 1);
 				expect(bridge.status.messagesReplied).toBe(action === "continue" ? 1 : 0);
 				expect(bridge.status.lastReplyAt === null).toBe(action !== "continue");
-			} finally {
-				release();
-				await delivery;
-				await bridge.stop();
 			}
-		},
-	);
+		} finally {
+			release();
+			await delivery;
+			await bridge.stop();
+		}
+	});
 
 	it("/stop 在附件下载前执行", async () => {
 		const bridge = new QqBotBridge({ host: {}, getConfig: () => ({ allowAllSenders: true }) });
@@ -1606,5 +1917,54 @@ describe("QQ 空白名单安全默认", () => {
 		bridge.replyMessage = vi.fn().mockResolvedValue(undefined);
 		await bridge.onInboundMessage({ id: "m1", author: { id: "u1" }, content: "hi" }, "C2C_MESSAGE_CREATE");
 		expect(chat).not.toHaveBeenCalled();
+	});
+});
+
+describe("QQ 群全量消息下的 @ 过滤", () => {
+	const groupEvent = (content: string) => ({
+		id: `m-${content}`,
+		content,
+		group_openid: "g1",
+		author: { id: "u1", member_openid: "u1" },
+	});
+
+	function makeBridge(cfg: Record<string, unknown> = {}) {
+		const chat = vi.fn(async (_req: any) => ({ conversationId: "c-qq", runId: "r-qq" }));
+		const bridge = new QqBotBridge({
+			host: { chat, getActiveConversation: () => null },
+			getConfig: () => ({ allowAllSenders: true, workspace: "", ...cfg }),
+		});
+		bridge.replyMessage = vi.fn().mockResolvedValue(undefined);
+		(bridge as any).botUser = { id: "123456" };
+		return { bridge, chat };
+	}
+
+	it("mentionsBot 只认 @ 当前机器人", () => {
+		expect(mentionsBot("<@!123456> 你好", "123456")).toBe(true);
+		expect(mentionsBot("<@123456> 你好", "123456")).toBe(true);
+		expect(mentionsBot("你好", "123456")).toBe(false);
+		expect(mentionsBot("<@!999> 你好", "123456")).toBe(false);
+		// 还没拿到 botId（READY 之前）：事件只会在 @ 场景下发，按「提到了」放行。
+		expect(mentionsBot("你好", "")).toBe(true);
+	});
+
+	it("默认只回 @ 我的群消息，全量消息被过滤掉", async () => {
+		const { bridge, chat } = makeBridge();
+		await bridge.onInboundMessage(groupEvent("大家好"), "GROUP_AT_MESSAGE_CREATE");
+		expect(chat).not.toHaveBeenCalled();
+	});
+
+	it("关掉 requireMention 后全量群消息都进回合", async () => {
+		const { bridge, chat } = makeBridge({ requireMention: false });
+		await bridge.onInboundMessage(groupEvent("大家好"), "GROUP_AT_MESSAGE_CREATE");
+		expect(chat).toHaveBeenCalledTimes(1);
+	});
+
+	it("@ 我的群消息在两种配置下都进回合", async () => {
+		const { bridge, chat } = makeBridge();
+		bridge.speakerLabels.set("g1:u1", { label: "小明", at: Date.now() });
+		await bridge.onInboundMessage(groupEvent("<@!123456> 看下这个"), "GROUP_AT_MESSAGE_CREATE");
+		expect(chat).toHaveBeenCalledTimes(1);
+		expect(chat.mock.calls[0]?.[0]).toMatchObject({ text: "【小明】看下这个" });
 	});
 });

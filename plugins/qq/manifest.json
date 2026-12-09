@@ -2,10 +2,10 @@
 	"apiVersion": 2,
 	"name": "qq",
 	"nameEn": "QQ",
-	"version": "0.2.9",
+	"version": "0.6.0",
 	"alwaysOn": true,
-	"description": "QQ 机器人：官方出站 WebSocket 双向对话、富媒体收发、用户白名单与 AI qq 工具；支持系统或插件 TTS 语音自动回复，可选择引擎、音色及语音和文字组合。密钥加密存储。",
-	"descriptionEn": "QQ Bot with outbound WebSocket chat, rich media, access control, and an AI qq tool. Automatic voice replies use the shared TTS center with selectable engines and voices, optional text, and encrypted credentials.",
+	"description": "QQ 机器人：官方出站 WebSocket 双向对话、富媒体收发、用户白名单与 AI qq 工具；支持手机 QQ 扫码一键绑定（不用抄 AppID/AppSecret），系统或插件 TTS 语音自动回复可选引擎、音色及语音和文字组合。密钥加密存储。",
+	"descriptionEn": "QQ Bot with outbound WebSocket chat, rich media, access control, and an AI qq tool. One-scan binding with mobile QQ (no AppID/AppSecret copying), automatic voice replies via the shared TTS center, and encrypted credentials.",
 	"author": "pi-web-ui",
 	"homepage": "https://github.com/xing-shuyin/pi-web-ui/tree/main/plugins/qq",
 	"icon": "qq",
@@ -23,22 +23,25 @@
 				"iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 2a8 8 0 0 0-8 8c0 3 1.5 5 2 7-1 .5-2 1.5-2 3h16c0-1.5-1-2.5-2-3 .5-2 2-4 2-7a8 8 0 0 0-8-8z\"/><circle cx=\"9\" cy=\"9\" r=\"1\"/><circle cx=\"15\" cy=\"9\" r=\"1\"/><path d=\"M10 13h4\"/></svg>",
 				"kind": "view",
 				"view": "plugin:qq",
+				"opens": "qq-workspace",
 				"align": "end",
 				"order": 63,
 				"hint": "打开 QQ 机器人工作台",
 				"hintEn": "Open QQ bot workspace"
 			}
 		],
-		"bottombar": [
+		"modal.dialog": [
 			{
-				"id": "qq-status",
-				"label": "🐧 QQ",
-				"labelEn": "🐧 QQ",
-				"hint": "点击打开 QQ 机器人工作台",
-				"hintEn": "Open the QQ bot workbench",
+				"id": "qq-workspace",
+				"label": "QQ 工作台",
+				"labelEn": "QQ workbench",
+				"icon": "qq",
+				"iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M12 3a6.5 6.5 0 0 0-4.9 10.8c.7.8.9 1.7.7 2.6l-.4 1.9h9.2l-.4-1.9c-.2-.9 0-1.8.7-2.6A6.5 6.5 0 0 0 12 3Z\"/><path d=\"M8.4 21h7.2\"/></svg>",
 				"kind": "view",
 				"view": "plugin:qq",
-				"order": 53
+				"slot": "modal.dialog",
+				"chrome": "bare",
+				"order": 10
 			}
 		],
 		"contextmenu.project": [
@@ -150,6 +153,15 @@
 			"default": true,
 			"hint": "QQ 发来的图片/语音/视频/文件下载后存到工作区 .pi-qq-media/，AI 可用 read 直接查看；关 = 只收占位文字",
 			"hintEn": "Images/voice/video/files from QQ are downloaded into the workspace .pi-qq-media/ so the AI can read them directly; off = only placeholder text"
+		},
+		{
+			"key": "requireMention",
+			"type": "boolean",
+			"label": "群里仅 @ 我时回复",
+			"labelEn": "In groups, reply only when @-mentioned",
+			"default": true,
+			"hint": "开（推荐）= 群里只有 @ 机器人时才回复；关 = 群内全部消息都回复（需先在群设置里把「机器人可获取的群聊消息范围」设为获取群内全部消息，并打开「机器人主动在群聊内发言」）。",
+			"hintEn": "On (recommended) = answer only @-mentions in groups; off = answer every group message (first set the group's bot message scope to all messages and enable proactive group speaking)."
 		},
 		{
 			"key": "broadcastChannelId",

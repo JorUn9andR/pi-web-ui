@@ -1,9 +1,25 @@
 import { createPluginI18n, esc } from "@pi-web-ui/plugin-sdk/client";
 import { DICT } from "./i18n.mjs";
+import { ensureQqStyles } from "./style.mjs";
+
+/** 品牌图标（内联单源：头部与收起态共用，禁 emoji）。 */
+const QQ_ICON = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6.5 6.5 0 0 0-4.9 10.8c.7.8.9 1.7.7 2.6l-.4 1.9h9.2l-.4-1.9c-.2-.9 0-1.8.7-2.6A6.5 6.5 0 0 0 12 3Z"/><path d="M9.6 8.7h.01M14.4 8.7h.01"/><path d="M8.4 21h7.2"/></svg>`;
 
 /** 面板文案：语言解析 / 回退 / 插值都在 SDK 里，这里只按当前界面语言取词。禁自建语言偏好，只跟宿主全局语言。 */
 const i18n = createPluginI18n(DICT);
 const t = (key, params) => i18n.t(key, params);
+
+/** 二维码渲染器按需加载（vendored qrcode.js，与 wechat-ilink / bili-scroll 同一份文件）。 */
+let qrFactoryPromise = null;
+function loadQrFactory() {
+	if (!qrFactoryPromise) {
+		qrFactoryPromise = import("./vendor/qrcode.js?v=1").then(
+			(m) => m.default,
+			() => null,
+		);
+	}
+	return qrFactoryPromise;
+}
 
 /** 语言切换时就地重渲染静态文案（输入值与监听保留，动态区由 refresh() 重画）。 */
 function applyStaticTexts(root) {
@@ -84,247 +100,324 @@ export default {
 		try {
 			globalThis.window?.__piWebUiHost?.locale?.current?.();
 		} catch {}
+		ensureQqStyles();
 		let ridSeq = 0;
 		const pendingReplies = new Map();
 		let offData = null;
 		let offLocale = null;
 
 		el.innerHTML = `
-			<div class="qq-root" style="display: flex; flex-direction: column; height: 100%; box-sizing: border-box; background: var(--bg); color: var(--text); font-size: 13px;">
-				<!-- Topbar Header -->
-				<div class="qq-topbar" style="display: flex; align-items: center; justify-content: space-between; padding: 12px 20px; border-bottom: 1px solid var(--border); background: var(--bg-elev); flex-shrink: 0; flex-wrap: wrap; gap: 10px;">
-					<div style="display: flex; align-items: center; gap: 10px;">
-						<span style="font-size: 20px;">🐧</span>
-						<span style="font-weight: 600; font-size: 15px;" data-i18n="workbenchTitle">${esc(t("workbenchTitle"))}</span>
-						<span class="qq-status-badge" style="font-size: 11px; padding: 2px 8px; border-radius: 12px; background: var(--bg-elev2); color: var(--text-dim); border: 1px solid var(--border);" data-i18n="checking">${esc(t("checking"))}</span>
+			<!-- 收起态：工作区面板里只留一张重新打开的卡片 -->
+			<div class="qq-launcher" hidden>
+				<div class="qq-launcher-card">
+					<div class="qq-avatar" aria-hidden="true">${QQ_ICON}</div>
+					<div class="qq-head-main">
+						<div class="qq-title" data-i18n="workbenchTitle">${esc(t("workbenchTitle"))}</div>
+						<div class="qq-faint" data-i18n="launcherHint">${esc(t("launcherHint"))}</div>
 					</div>
-					<div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
-						<button class="qq-btn-refresh" style="padding: 6px 12px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-elev2); color: var(--text); cursor: pointer; font-size: 12px;" data-i18n="refreshStatus">${esc(t("refreshStatus"))}</button>
-						<button class="qq-btn-toggle-bot" style="padding: 6px 14px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-elev2); color: var(--text); cursor: pointer; font-size: 12px; font-weight: 500;" data-i18n="toggleBot">${esc(t("toggleBot"))}</button>
-						<button class="qq-btn-config" style="padding: 6px 14px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-elev2); color: var(--text); cursor: pointer; font-size: 12px;" data-i18n="openConfig">${esc(t("openConfig"))}</button>
-					</div>
+					<button class="qq-btn primary qq-btn-open" data-i18n="launcherOpen">${esc(t("launcherOpen"))}</button>
 				</div>
+			</div>
 
-				<!-- Main Dashboard Body -->
-				<div class="qq-body" style="flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 16px; max-width: 900px; margin: 0 auto; width: 100%; box-sizing: border-box;">
-					
-					<!-- Workspace Cwd Section -->
-					<div style="border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; background: var(--bg-elev);">
-						<div style="font-weight: 600; font-size: 14px; margin-bottom: 8px; display: flex; align-items: center; gap: 6px;">
-							<span>📂</span><span data-i18n="wsTitle">${esc(t("wsTitle"))}</span>
+			<!-- 弹窗面板本体：遮罩/叠层/Esc/滚动锁都由宿主 Modal 提供，这里只画面板 -->
+			<div class="qq-panel qq-scope" role="dialog" aria-modal="true" aria-labelledby="qq-dialog-title" tabindex="-1">
+					<div class="qq-head">
+						<div class="qq-avatar" aria-hidden="true">${QQ_ICON}</div>
+						<div class="qq-head-main">
+							<h1 class="qq-title" id="qq-dialog-title" data-i18n="workbenchTitle">${esc(t("workbenchTitle"))}</h1>
+							<div class="qq-sub qq-metric-username">--</div>
 						</div>
-						<div class="qq-ws-status" style="font-size: 12px; color: var(--text-dim); margin-bottom: 10px; word-break: break-all;" data-i18n="loading">${esc(t("loading"))}</div>
-						<div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
-							<input type="text" class="qq-ws-input" data-i18n-ph="wsPlaceholder" placeholder="${esc(t("wsPlaceholder"))}" style="flex: 2; min-width: 220px; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
-							<select class="qq-ws-select" style="min-width: 150px; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);">
-								<option value="" data-i18n="wsSelectPlaceholder">${esc(t("wsSelectPlaceholder"))}</option>
-							</select>
-							<button class="qq-ws-browse" style="padding: 6px 12px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-elev2); color: var(--text); cursor: pointer;" data-i18n="wsBrowse">${esc(t("wsBrowse"))}</button>
-							<button class="qq-ws-save" style="padding: 6px 14px; border-radius: 4px; border: none; background: var(--accent); color: var(--accent-contrast, #fff); cursor: pointer; font-weight: 500;" data-i18n="wsSetRoot">${esc(t("wsSetRoot"))}</button>
-							<button class="qq-ws-use-cwd" style="padding: 6px 12px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-elev2); color: var(--text); cursor: pointer;" data-i18n="wsUseCwd">${esc(t("wsUseCwd"))}</button>
-							<button class="qq-ws-clear" style="padding: 6px 12px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-elev2); color: var(--text); cursor: pointer;" data-i18n="wsClear">${esc(t("wsClear"))}</button>
+						<span class="qq-status-badge"><span class="qq-status-dot"></span><span class="qq-status-text" data-i18n="checking">${esc(t("checking"))}</span></span>
+						<button class="qq-iconbtn qq-btn-refresh" title="${esc(t("refreshStatus"))}" aria-label="${esc(t("refreshStatus"))}">
+							<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg>
+						</button>
+						<button class="qq-iconbtn qq-panel-close" title="${esc(t("close"))}" aria-label="${esc(t("close"))}">
+							<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+						</button>
+					</div>
+
+					<div class="qq-body">
+						<!-- 白名单拦下的发送者：空名单 = 拒所有人，所以必须能看见「谁想跟我说话」并一键放行 -->
+						<div class="qq-blocked-card" hidden>
+							<div class="qq-section-head">
+								<h2 class="qq-h2" data-i18n="blockedTitle">${esc(t("blockedTitle"))}</h2>
+								<span class="qq-faint" data-i18n="blockedSubtitle">${esc(t("blockedSubtitle"))}</span>
+							</div>
+							<div class="qq-blocked-list"></div>
+						</div>
+
+						<div class="qq-stat-row">
+							<div class="qq-stat">
+								<div class="qq-k" data-i18n="recvCount">${esc(t("recvCount"))}</div>
+								<div class="qq-num qq-metric-recv">--</div>
+							</div>
+							<div class="qq-stat">
+								<div class="qq-k" data-i18n="sentCount">${esc(t("sentCount"))}</div>
+								<div class="qq-num qq-metric-sent">--</div>
+							</div>
+							<div class="qq-stat">
+								<div class="qq-k" data-i18n="connState">${esc(t("connState"))}</div>
+								<div class="qq-num text qq-metric-state" data-i18n="checking">${esc(t("checking"))}</div>
+							</div>
+						</div>
+
+						<div class="qq-qr-card">
+							<div class="qq-qr-body"></div>
+						</div>
+
+						<div>
+							<div class="qq-section-head">
+								<h2 class="qq-h2" data-i18n="recentTitle">${esc(t("recentTitle"))}</h2>
+								<span class="qq-faint" data-i18n="recentSubtitle">${esc(t("recentSubtitle"))}</span>
+							</div>
+							<div class="qq-recent-list"></div>
 						</div>
 					</div>
 
-					<!-- Model & Thinking Level Section -->
-					<div style="border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; background: var(--bg-elev);">
-						<div style="font-weight: 600; font-size: 14px; margin-bottom: 8px; display: flex; align-items: center; gap: 6px;">
-							<span>🤖</span><span data-i18n="modelTitle">${esc(t("modelTitle"))}</span>
-						</div>
-						<div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px;">
-							<input type="text" class="qq-model-input" data-i18n-ph="modelPlaceholder" placeholder="${esc(t("modelPlaceholder"))}" style="flex: 2; min-width: 200px; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
-							<button class="qq-model-browse" style="padding: 6px 12px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-elev2); color: var(--text); cursor: pointer;" data-i18n="modelBrowse">${esc(t("modelBrowse"))}</button>
-							<select class="qq-thinking-select" style="min-width: 140px; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);">
-								<option value="" data-i18n="thinkingDefault">${esc(t("thinkingDefault"))}</option>
-								<option value="off" data-i18n="thinkingOff">${esc(t("thinkingOff"))}</option>
-								<option value="low" data-i18n="thinkingLow">${esc(t("thinkingLow"))}</option>
-								<option value="medium" data-i18n="thinkingMedium">${esc(t("thinkingMedium"))}</option>
-								<option value="high" data-i18n="thinkingHigh">${esc(t("thinkingHigh"))}</option>
-								<option value="max" data-i18n="thinkingMax">${esc(t("thinkingMax"))}</option>
-							</select>
-							<button class="qq-model-save" style="padding: 6px 14px; border-radius: 4px; border: none; background: var(--accent); color: var(--accent-contrast, #fff); cursor: pointer; font-weight: 500;" data-i18n="saveConfig">${esc(t("saveConfig"))}</button>
-							<button class="qq-model-clear" style="padding: 6px 12px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg-elev2); color: var(--text); cursor: pointer;" data-i18n="modelClear">${esc(t("modelClear"))}</button>
-						</div>
-						<div style="background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px;">
-							<label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; font-weight: 500;">
-								<input type="checkbox" class="qq-bind-active-check" style="cursor: pointer;" />
-								<span data-i18n="bindActiveLabel">${esc(t("bindActiveLabel"))}</span>
-							</label>
-							<div style="font-size: 12px; color: var(--text-dim); margin-top: 4px; line-height: 1.5; padding-left: 22px;">
-								${esc(t("bindActiveHint"))}
-							</div>
-						</div>
+					<div class="qq-foot">
+						<button class="qq-btn ghost qq-btn-config" data-i18n="openConfig">${esc(t("openConfig"))}</button>
+						<div style="flex: 1"></div>
+						<button class="qq-btn qq-btn-toggle-bot" data-i18n="toggleBot">${esc(t("toggleBot"))}</button>
 					</div>
 
-					<!-- Recent QQ Chats Section (Direct View on PC) -->
-					<div style="border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; background: var(--bg-elev);">
-						<div style="font-weight: 600; font-size: 14px; margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between;">
-							<div style="display: flex; align-items: center; gap: 6px;">
-								<span>💬</span><span data-i18n="recentTitle">${esc(t("recentTitle"))}</span>
-							</div>
-							<span style="font-size: 11px; color: var(--text-dim); font-weight: normal;" data-i18n="recentSubtitle">${esc(t("recentSubtitle"))}</span>
+					<!-- 设置：弹窗底部滑出的抽屉，不再另开一层浮层 -->
+					<div class="qq-panel-settings" role="group" aria-label="${esc(t("openConfig"))}">
+						<div class="qq-sheet-grab" aria-hidden="true"></div>
+						<div class="qq-sheet-head">
+							<h2 class="qq-h2" data-i18n="openConfig">${esc(t("openConfig"))}</h2>
+							<div style="flex: 1"></div>
+							<button class="qq-iconbtn qq-modal-close" aria-label="${esc(t("close"))}">
+								<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+							</button>
 						</div>
-						<div class="qq-recent-list" style="display: flex; flex-direction: column; gap: 8px;">
-							<div style="color: var(--text-dim); font-size: 12px; padding: 12px; text-align: center; border: 1px dashed var(--border); border-radius: 4px;">
-								${esc(t("recentEmpty"))}
-							</div>
-						</div>
-					</div>
 
-					<!-- Status & Health Card -->
-					<div style="border: 1px solid var(--border); border-radius: 6px; padding: 16px; background: var(--bg-elev);">
-						<div style="font-weight: 600; font-size: 14px; margin-bottom: 12px;" data-i18n="healthTitle">${esc(t("healthTitle"))}</div>
-						<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px;">
-							<div style="padding: 10px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border);">
-								<div style="color: var(--text-dim); font-size: 11px; margin-bottom: 4px;" data-i18n="connState">${esc(t("connState"))}</div>
-								<div class="qq-metric-state" style="font-size: 14px; font-weight: 600;" data-i18n="checking">${esc(t("checking"))}</div>
-							</div>
-							<div style="padding: 10px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border);">
-								<div style="color: var(--text-dim); font-size: 11px; margin-bottom: 4px;" data-i18n="botAccount">${esc(t("botAccount"))}</div>
-								<div class="qq-metric-username" style="font-size: 14px; font-weight: 600;">--</div>
-							</div>
-							<div style="padding: 10px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border);">
-								<div style="color: var(--text-dim); font-size: 11px; margin-bottom: 4px;" data-i18n="recvCount">${esc(t("recvCount"))}</div>
-								<div class="qq-metric-recv" style="font-size: 14px; font-weight: 600;">${esc(t("countMessages", { count: 0 }))}</div>
-							</div>
-							<div style="padding: 10px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border);">
-								<div style="color: var(--text-dim); font-size: 11px; margin-bottom: 4px;" data-i18n="sentCount">${esc(t("sentCount"))}</div>
-								<div class="qq-metric-sent" style="font-size: 14px; font-weight: 600;">${esc(t("countMessages", { count: 0 }))}</div>
-							</div>
-						</div>
-						<div style="margin-top: 12px; font-size: 12px; color: var(--text-dim); line-height: 1.6; border-top: 1px dashed var(--border); padding-top: 10px;">
-							💬 <strong data-i18n="quickCmdTitle">${esc(t("quickCmdTitle"))}</strong>${quickCmdGuide()}
-						</div>
-					</div>
-
-					<!-- Send Message Card -->
-					<div style="border: 1px solid var(--border); border-radius: 6px; padding: 16px; background: var(--bg-elev);">
-						<div style="font-weight: 600; font-size: 14px; margin-bottom: 12px;" data-i18n="sendTitle">${esc(t("sendTitle"))}</div>
-						<div style="display: flex; flex-direction: column; gap: 10px;">
-							<div>
-								<div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-									<label style="color: var(--text-dim);" data-i18n="targetChannel">${esc(t("targetChannel"))}</label>
-									<button class="qq-btn-fetch-channels" style="font-size: 11px; padding: 2px 8px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer;" data-i18n="fetchChannels">${esc(t("fetchChannels"))}</button>
-								</div>
-								<select class="qq-channels-dropdown" style="display: none; width: 100%; box-sizing: border-box; margin-bottom: 6px; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--accent); background: var(--bg-elev); color: var(--text);"></select>
-								<input type="text" class="qq-send-channelid" data-i18n-ph="channelPlaceholder" placeholder="${esc(t("channelPlaceholder"))}" style="width: 100%; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
-							</div>
-							<div>
-								<label style="display: block; margin-bottom: 4px; color: var(--text-dim);" data-i18n="messageText">${esc(t("messageText"))}</label>
-								<textarea class="qq-send-text" rows="2" data-i18n-ph="messagePlaceholder" placeholder="${esc(t("messagePlaceholder"))}" style="width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text); resize: vertical; font-family: inherit;"></textarea>
-							</div>
-							<div>
-								<label style="display: block; margin-bottom: 4px; color: var(--text-dim);" data-i18n="mediaLabel">${esc(t("mediaLabel"))}</label>
-								<input type="text" class="qq-send-media" data-i18n-ph="mediaPlaceholder" placeholder="${esc(t("mediaPlaceholder"))}" style="width: 100%; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
-								<div style="font-size: 11px; color: var(--text-dim); margin-top: 4px;" data-i18n="mediaHint">${esc(t("mediaHint"))}</div>
-							</div>
-							<div>
-								<label style="display: block; margin-bottom: 4px; color: var(--text-dim);" data-i18n="openidLabel">${esc(t("openidLabel"))}</label>
-								<div style="display: flex; gap: 8px;">
-									<select class="qq-send-openid-type" style="padding: 6px 8px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);">
-										<option value="user" data-i18n="openidTypeUser">${esc(t("openidTypeUser"))}</option>
-										<option value="group" data-i18n="openidTypeGroup">${esc(t("openidTypeGroup"))}</option>
-									</select>
-									<input type="text" class="qq-send-openid" data-i18n-ph="openidPlaceholder" placeholder="${esc(t("openidPlaceholder"))}" style="flex: 1; min-width: 0; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
+						<div class="qq-sheet-body">
+							<div class="qq-field">
+								<label data-i18n="appIdLabel">${esc(t("appIdLabel"))}</label>
+								<div class="qq-input">
+									<input type="text" class="qq-cfg-appid" data-i18n-ph="appIdPlaceholder" placeholder="${esc(t("appIdPlaceholder"))}" spellcheck="false" />
 								</div>
 							</div>
-							<div style="display: flex; justify-content: flex-end; gap: 8px;">
-								<button class="qq-btn-send" style="padding: 6px 16px; border-radius: 4px; border: none; background: var(--accent); color: var(--accent-contrast, #fff); cursor: pointer; font-weight: 500;" data-i18n="sendMessage">${esc(t("sendMessage"))}</button>
-							</div>
-						</div>
-					</div>
-				</div>
 
-				<!-- Settings Modal -->
-				<div class="qq-modal-settings" style="display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 1000; align-items: center; justify-content: center;">
-					<div style="width: 540px; max-width: 90vw; max-height: 85vh; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 8px 24px rgba(0,0,0,0.3);">
-						<div style="padding: 12px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; background: var(--bg-elev);">
-							<span style="font-weight: 600;" data-i18n="modalTitle">${esc(t("modalTitle"))}</span>
-							<button class="qq-modal-close" style="background: none; border: none; color: var(--text-dim); cursor: pointer; font-size: 16px;">✕</button>
-						</div>
-						<div style="padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;">
-							<div>
-								<label style="display: block; margin-bottom: 4px; color: var(--text-dim);" data-i18n="appIdLabel">${esc(t("appIdLabel"))}</label>
-								<input type="text" class="qq-cfg-appid" data-i18n-ph="appIdPlaceholder" placeholder="${esc(t("appIdPlaceholder"))}" style="width: 100%; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
-							</div>
-
-							<div>
-								<label style="display: block; margin-bottom: 4px; color: var(--text-dim);" data-i18n="secretLabel">${esc(t("secretLabel"))}</label>
-								<input type="password" class="qq-cfg-clientsecret" data-i18n-ph="secretPlaceholder" placeholder="${esc(t("secretPlaceholder"))}" style="width: 100%; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
-							</div>
-
-							<div style="display: flex; align-items: center; gap: 8px;">
-								<input type="checkbox" id="qq-cfg-sandbox" class="qq-cfg-sandbox" style="cursor: pointer;" />
-								<label for="qq-cfg-sandbox" style="font-size: 12px; cursor: pointer; user-select: none;" data-i18n="sandboxLabel">${esc(t("sandboxLabel"))}</label>
-							</div>
-
-							<div>
-								<label style="display: block; margin-bottom: 4px; color: var(--text-dim);" data-i18n="defaultChannelLabel">${esc(t("defaultChannelLabel"))}</label>
-								<input type="text" class="qq-cfg-default-channel" data-i18n-ph="defaultChannelPlaceholder" placeholder="${esc(t("defaultChannelPlaceholder"))}" style="width: 100%; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
-							</div>
-
-							<div style="border-top: 1px solid var(--border); padding-top: 12px;">
-								<div style="font-weight: 600; margin-bottom: 6px;" data-i18n="broadcastSection">${esc(t("broadcastSection"))}</div>
-								<div style="font-size: 12px; color: var(--text-dim); margin-bottom: 8px;" data-i18n="broadcastDesc">${esc(t("broadcastDesc"))}</div>
-								<div style="margin-bottom: 8px;">
-									<label style="display: block; margin-bottom: 4px; color: var(--text-dim);" data-i18n="broadcastChannelLabel">${esc(t("broadcastChannelLabel"))}</label>
-									<input type="text" class="qq-cfg-broadcast-channel" data-i18n-ph="broadcastChannelPlaceholder" placeholder="${esc(t("broadcastChannelPlaceholder"))}" style="width: 100%; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
+							<div class="qq-field">
+								<label data-i18n="secretLabel">${esc(t("secretLabel"))}</label>
+								<div class="qq-input">
+									<input type="password" class="qq-cfg-clientsecret" data-i18n-ph="secretPlaceholder" placeholder="${esc(t("secretPlaceholder"))}" />
+									<span class="qq-input-trail" data-i18n="secretStored">${esc(t("secretStored"))}</span>
 								</div>
-								<div style="display: flex; flex-direction: column; gap: 6px;">
-									<div style="display: flex; align-items: center; gap: 8px;">
-										<input type="checkbox" id="qq-cfg-notify-question" class="qq-cfg-notify-question" style="cursor: pointer;" />
-										<label for="qq-cfg-notify-question" style="font-size: 12px; cursor: pointer; user-select: none;" data-i18n="notifyQuestionLabel">${esc(t("notifyQuestionLabel"))}</label>
+							</div>
+
+							<div class="qq-toggle-row">
+								<input type="checkbox" id="qq-cfg-sandbox" class="qq-cfg-sandbox" />
+								<label for="qq-cfg-sandbox" data-i18n="sandboxLabel">${esc(t("sandboxLabel"))}</label>
+							</div>
+
+							<div class="qq-field">
+								<label data-i18n="wsTitle">${esc(t("wsTitle"))}</label>
+								<div class="qq-faint qq-ws-status" data-i18n="loading">${esc(t("loading"))}</div>
+								<div class="qq-input-row">
+									<div class="qq-input">
+										<input type="text" class="qq-ws-input" data-i18n-ph="wsPlaceholder" placeholder="${esc(t("wsPlaceholder"))}" spellcheck="false" />
 									</div>
-									<div style="display: flex; align-items: center; gap: 8px;">
-										<input type="checkbox" id="qq-cfg-notify-runend" class="qq-cfg-notify-runend" style="cursor: pointer;" />
-										<label for="qq-cfg-notify-runend" style="font-size: 12px; cursor: pointer; user-select: none;" data-i18n="notifyRunEndLabel">${esc(t("notifyRunEndLabel"))}</label>
+									<div class="qq-input" style="flex: 1; min-width: 150px">
+										<select class="qq-ws-select">
+											<option value="" data-i18n="wsSelectPlaceholder">${esc(t("wsSelectPlaceholder"))}</option>
+										</select>
+									</div>
+								</div>
+								<div class="qq-input-row">
+									<button class="qq-btn sm qq-ws-browse" data-i18n="wsBrowse">${esc(t("wsBrowse"))}</button>
+									<button class="qq-btn sm qq-ws-use-cwd" data-i18n="wsUseCwd">${esc(t("wsUseCwd"))}</button>
+									<button class="qq-btn sm qq-ws-clear" data-i18n="wsClear">${esc(t("wsClear"))}</button>
+									<button class="qq-btn sm primary qq-ws-save" data-i18n="wsSetRoot">${esc(t("wsSetRoot"))}</button>
+								</div>
+							</div>
+
+							<div class="qq-grid-2">
+								<div class="qq-field">
+									<label data-i18n="modelTitle">${esc(t("modelTitle"))}</label>
+									<div class="qq-input">
+										<input type="text" class="qq-model-input" data-i18n-ph="modelPlaceholder" placeholder="${esc(t("modelPlaceholder"))}" spellcheck="false" />
+										<button class="qq-btn sm ghost qq-model-browse" data-i18n="modelBrowse">${esc(t("modelBrowse"))}</button>
+									</div>
+								</div>
+								<div class="qq-field">
+									<label data-i18n="thinkingLabel">${esc(t("thinkingLabel"))}</label>
+									<div class="qq-input">
+										<select class="qq-thinking-select">
+											<option value="" data-i18n="thinkingDefault">${esc(t("thinkingDefault"))}</option>
+											<option value="off" data-i18n="thinkingOff">${esc(t("thinkingOff"))}</option>
+											<option value="low" data-i18n="thinkingLow">${esc(t("thinkingLow"))}</option>
+											<option value="medium" data-i18n="thinkingMedium">${esc(t("thinkingMedium"))}</option>
+											<option value="high" data-i18n="thinkingHigh">${esc(t("thinkingHigh"))}</option>
+											<option value="max" data-i18n="thinkingMax">${esc(t("thinkingMax"))}</option>
+										</select>
 									</div>
 								</div>
 							</div>
 
-							<div style="border-top: 1px solid var(--border); padding-top: 12px;">
-								<div style="font-weight: 600; margin-bottom: 8px;" data-i18n="voiceSection">${esc(t("voiceSection"))}</div>
-								<label style="display: block; margin-bottom: 8px;">${esc(t("replyModeLabel"))}
-									<select class="qq-cfg-reply-mode" style="width: 100%; padding: 6px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px;">
-										<option value="text" data-i18n="replyModeText">${esc(t("replyModeText"))}</option><option value="voice" data-i18n="replyModeVoice">${esc(t("replyModeVoice"))}</option><option value="both" data-i18n="replyModeBoth">${esc(t("replyModeBoth"))}</option>
-									</select>
-								</label>
-								<label style="display: block; margin-bottom: 8px;">${esc(t("voiceEngineLabel"))}
-									<select class="qq-cfg-voice-engine" style="width: 100%; padding: 6px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px;"></select>
-								</label>
-								<label style="display: block; margin-bottom: 8px;">${esc(t("voiceSpeakerLabel"))}
-									<select class="qq-cfg-voice-speaker" style="width: 100%; padding: 6px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px;"></select>
-								</label>
-								<label style="display: block; margin-bottom: 8px;">${esc(t("voiceRateLabel"))}
-									<input type="number" class="qq-cfg-voice-rate" min="0.5" max="2" step="0.1" value="1" style="width: 100%; box-sizing: border-box; padding: 6px; background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 4px;" />
-								</label>
-								<div class="qq-voice-error" role="alert" style="font-size: 12px; color: var(--text-dim); overflow-wrap: anywhere;"></div>
-								<div style="font-size: 12px; color: var(--text-dim);" data-i18n="voiceHint">${esc(t("voiceHint"))}</div>
+							<div class="qq-input-row">
+								<button class="qq-btn sm qq-model-save" data-i18n="saveConfig">${esc(t("saveConfig"))}</button>
+								<button class="qq-btn sm ghost qq-model-clear" data-i18n="modelClear">${esc(t("modelClear"))}</button>
 							</div>
 
-							<div style="border-top: 1px solid var(--border); padding-top: 12px;">
-								<div style="font-weight: 600; margin-bottom: 8px;" data-i18n="botSection">${esc(t("botSection"))}</div>
-								<div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
-									<input type="checkbox" id="qq-cfg-bot-enabled" class="qq-cfg-bot-enabled" style="cursor: pointer;" />
-									<label for="qq-cfg-bot-enabled" style="font-size: 12px; cursor: pointer; user-select: none;" data-i18n="botEnabledLabel">${esc(t("botEnabledLabel"))}</label>
+							<div class="qq-toggle-row">
+								<input type="checkbox" id="qq-bind-active" class="qq-bind-active-check" />
+								<div class="qq-toggle-copy">
+									<label for="qq-bind-active" data-i18n="bindActiveLabel">${esc(t("bindActiveLabel"))}</label>
+									<div class="qq-faint" data-i18n="bindActiveHint">${esc(t("bindActiveHint"))}</div>
 								</div>
-								<div style="margin-bottom: 8px;">
-									<label style="display: block; margin-bottom: 4px; color: var(--text-dim);" data-i18n="allowedUsersLabel">${esc(t("allowedUsersLabel"))}</label>
-									<input type="text" class="qq-cfg-allowed-users" data-i18n-ph="allowedUsersPlaceholder" placeholder="${esc(t("allowedUsersPlaceholder"))}" style="width: 100%; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
+							</div>
+
+							<div class="qq-field">
+								<label data-i18n="timeoutLabel">${esc(t("timeoutLabel"))}</label>
+								<div class="qq-input">
+									<input type="number" class="qq-cfg-timeout" min="15" max="600" placeholder="90" />
 								</div>
-								<div style="display: flex; gap: 10px; align-items: center;">
-									<div style="flex: 1;">
-										<label style="display: block; margin-bottom: 4px; color: var(--text-dim);" data-i18n="timeoutLabel">${esc(t("timeoutLabel"))}</label>
-										<input type="number" class="qq-cfg-timeout" min="15" max="600" placeholder="90" style="width: 100%; box-sizing: border-box; padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text);" />
+							</div>
+
+							<div class="qq-grid-2">
+								<div class="qq-field">
+									<label data-i18n="defaultChannelLabel">${esc(t("defaultChannelLabel"))}</label>
+									<div class="qq-input">
+										<input type="text" class="qq-cfg-default-channel" data-i18n-ph="defaultChannelPlaceholder" placeholder="${esc(t("defaultChannelPlaceholder"))}" spellcheck="false" />
+									</div>
+								</div>
+								<div class="qq-field">
+									<label data-i18n="broadcastChannelLabel">${esc(t("broadcastChannelLabel"))}</label>
+									<div class="qq-input">
+										<input type="text" class="qq-cfg-broadcast-channel" data-i18n-ph="broadcastChannelPlaceholder" placeholder="${esc(t("broadcastChannelPlaceholder"))}" spellcheck="false" />
 									</div>
 								</div>
 							</div>
+
+							<div class="qq-toggle-row">
+								<input type="checkbox" id="qq-notify-question" class="qq-cfg-notify-question" />
+								<label for="qq-notify-question" data-i18n="notifyQuestionLabel">${esc(t("notifyQuestionLabel"))}</label>
+							</div>
+							<div class="qq-toggle-row">
+								<input type="checkbox" id="qq-notify-runend" class="qq-cfg-notify-runend" />
+								<label for="qq-notify-runend" data-i18n="notifyRunEndLabel">${esc(t("notifyRunEndLabel"))}</label>
+							</div>
+
+							<div class="qq-field">
+								<label data-i18n="sendTitle">${esc(t("sendTitle"))}</label>
+								<div class="qq-input-row">
+									<div class="qq-input">
+										<input type="text" class="qq-send-channelid" data-i18n-ph="channelPlaceholder" placeholder="${esc(t("channelPlaceholder"))}" spellcheck="false" />
+									</div>
+									<button class="qq-btn sm qq-btn-fetch-channels" data-i18n="fetchChannels">${esc(t("fetchChannels"))}</button>
+								</div>
+								<div class="qq-input" style="display: none">
+									<select class="qq-channels-dropdown"></select>
+								</div>
+								<div class="qq-input">
+									<textarea class="qq-send-text" rows="2" data-i18n-ph="messagePlaceholder" placeholder="${esc(t("messagePlaceholder"))}"></textarea>
+								</div>
+								<div class="qq-input">
+									<input type="text" class="qq-send-media" data-i18n-ph="mediaPlaceholder" placeholder="${esc(t("mediaPlaceholder"))}" spellcheck="false" />
+								</div>
+								<div class="qq-input-row">
+									<div class="qq-input" style="flex: 0 0 110px; min-width: 110px">
+										<select class="qq-send-openid-type">
+											<option value="user" data-i18n="openidTypeUser">${esc(t("openidTypeUser"))}</option>
+											<option value="group" data-i18n="openidTypeGroup">${esc(t("openidTypeGroup"))}</option>
+										</select>
+									</div>
+									<div class="qq-input">
+										<input type="text" class="qq-send-openid" data-i18n-ph="openidPlaceholder" placeholder="${esc(t("openidPlaceholder"))}" spellcheck="false" />
+									</div>
+									<button class="qq-btn sm qq-btn-send" data-i18n="sendMessage">${esc(t("sendMessage"))}</button>
+								</div>
+								<div class="qq-faint" data-i18n="mediaHint">${esc(t("mediaHint"))}</div>
+							</div>
+
+							<div class="qq-toggle-row">
+								<input type="checkbox" id="qq-require-mention" class="qq-cfg-require-mention" />
+								<div class="qq-toggle-copy">
+									<label for="qq-require-mention" data-i18n="requireMentionLabel">${esc(t("requireMentionLabel"))}</label>
+									<div class="qq-faint" data-i18n="requireMentionHint">${esc(t("requireMentionHint"))}</div>
+								</div>
+							</div>
+
+							<div class="qq-field">
+								<label data-i18n="allowedUsersLabel">${esc(t("allowedUsersLabel"))}</label>
+								<div class="qq-input">
+									<input type="text" class="qq-cfg-allowed-users" data-i18n-ph="allowedUsersPlaceholder" placeholder="${esc(t("allowedUsersPlaceholder"))}" spellcheck="false" />
+								</div>
+							</div>
+
+							<div class="qq-toggle-row">
+								<input type="checkbox" id="qq-allow-all-senders" class="qq-cfg-allow-all" />
+								<div class="qq-toggle-copy">
+									<label for="qq-allow-all-senders" data-i18n="allowAllSendersLabel">${esc(t("allowAllSendersLabel"))}</label>
+									<div class="qq-faint" data-i18n="allowAllSendersHint">${esc(t("allowAllSendersHint"))}</div>
+								</div>
+							</div>
+
+							<div class="qq-toggle-row">
+								<input type="checkbox" id="qq-inbound-media" class="qq-cfg-inbound-media" />
+								<div class="qq-toggle-copy">
+									<label for="qq-inbound-media" data-i18n="inboundMediaLabel">${esc(t("inboundMediaLabel"))}</label>
+								</div>
+							</div>
+
+							<div class="qq-grid-2">
+								<div class="qq-field">
+									<label data-i18n="replyModeLabel">${esc(t("replyModeLabel"))}</label>
+									<div class="qq-input">
+										<select class="qq-cfg-reply-mode">
+											<option value="text" data-i18n="replyModeText">${esc(t("replyModeText"))}</option>
+											<option value="voice" data-i18n="replyModeVoice">${esc(t("replyModeVoice"))}</option>
+											<option value="both" data-i18n="replyModeBoth">${esc(t("replyModeBoth"))}</option>
+										</select>
+									</div>
+								</div>
+								<div class="qq-field">
+									<label data-i18n="voiceEngineLabel">${esc(t("voiceEngineLabel"))}</label>
+									<div class="qq-input">
+										<select class="qq-cfg-voice-engine"></select>
+									</div>
+								</div>
+								<div class="qq-field">
+									<label data-i18n="voiceSpeakerLabel">${esc(t("voiceSpeakerLabel"))}</label>
+									<div class="qq-input">
+										<select class="qq-cfg-voice-speaker"></select>
+									</div>
+								</div>
+								<div class="qq-field">
+									<label data-i18n="voiceRateLabel">${esc(t("voiceRateLabel"))}</label>
+									<div class="qq-input">
+										<input type="number" class="qq-cfg-voice-rate" min="0.5" max="2" step="0.1" value="1" />
+									</div>
+								</div>
+							</div>
+
+							<div class="qq-voice-error" role="alert"></div>
+							<div class="qq-faint" data-i18n="voiceHint">${esc(t("voiceHint"))}</div>
+
+							<div class="qq-toggle-row">
+								<input type="checkbox" id="qq-bot-enabled" class="qq-cfg-bot-enabled" />
+								<label for="qq-bot-enabled" data-i18n="botEnabledLabel">${esc(t("botEnabledLabel"))}</label>
+							</div>
+
+							<div class="qq-field">
+								<label data-i18n="guideTitle">${esc(t("guideTitle"))}</label>
+								<div class="qq-guide">
+									<div class="qq-guide-step"><span class="qq-guide-n">1</span><span>${esc(t("guideCreate"))} <a href="https://q.qq.com/" target="_blank" rel="noopener">q.qq.com</a></span></div>
+									<div class="qq-guide-step"><span class="qq-guide-n">2</span><span>${esc(t("guideBind"))}</span></div>
+									<div class="qq-guide-step"><span class="qq-guide-n">3</span><span>${esc(t("guideGroup"))}</span></div>
+									<div class="qq-guide-step"><span class="qq-guide-n">4</span><span>${esc(t("guideMention"))}</span></div>
+									<div class="qq-guide-step"><span class="qq-guide-n">5</span><span>${esc(t("guideDocs"))} <a href="https://bot.q.qq.com/wiki/agent-qqbot/" target="_blank" rel="noopener">${esc(t("guideDocsAgent"))}</a> · <a href="https://bot.q.qq.com/wiki/develop/api-v2/" target="_blank" rel="noopener">${esc(t("guideDocsApi"))}</a></span></div>
+								</div>
+							</div>
 						</div>
-						<div style="padding: 12px 16px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; background: var(--bg-elev);">
-							<button class="qq-btn-test-cfg" style="padding: 6px 12px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer;" data-i18n="testConnection">${esc(t("testConnection"))}</button>
-							<div style="display: flex; gap: 8px;">
-								<button class="qq-modal-cancel" style="padding: 6px 12px; border-radius: 4px; border: 1px solid var(--border); background: var(--bg); color: var(--text); cursor: pointer;" data-i18n="cancel">${esc(t("cancel"))}</button>
-								<button class="qq-btn-save-cfg" style="padding: 6px 16px; border-radius: 4px; border: none; background: var(--accent); color: var(--accent-contrast, #fff); cursor: pointer; font-weight: 500;" data-i18n="saveConfigBtn">${esc(t("saveConfigBtn"))}</button>
+
+						<div class="qq-sheet-foot">
+							<button class="qq-btn qq-btn-test-cfg" data-i18n="testConnection">${esc(t("testConnection"))}</button>
+							<div class="qq-sheet-actions">
+								<button class="qq-btn ghost qq-modal-cancel" data-i18n="cancel">${esc(t("cancel"))}</button>
+								<button class="qq-btn primary qq-btn-save-cfg" data-i18n="saveConfigBtn">${esc(t("saveConfigBtn"))}</button>
 							</div>
 						</div>
 					</div>
@@ -332,13 +425,64 @@ export default {
 			</div>
 		`;
 
+		// ── 挂载面 ──
+		// `modal`：宿主 Modal 提供遮罩、叠层、Esc、滚动锁与点遮罩关闭，这里只画面板本体。
+		// `view` ：工作区里的那一页，只留一张「打开工作台」卡片。**mount 绝不自己开弹窗**：
+		//          宿主会把每个插件的视图都预先挂在隐藏面板里（切视图不丢状态），mount 里一旦
+		//          调 `openModal`，每次刷新页面都会莫名弹出工作台。开弹窗只由用户点击触发
+		//          （顶栏条目的 `opens` 直连 `modal.dialog`，或这张卡片上的按钮）。
+		const surface = ctx?.surface === "modal" ? "modal" : "view";
+		const hostApi = () => globalThis.window?.__piWebUiHost;
+		// 槽里的条目 id 带插件命名空间（`qq:qq-workspace`），这里用自己的 itemId，宿主按后缀回退匹配。
+		const QQ_MODAL_ID = `${ctx?.pluginId || "qq"}:qq-workspace`;
+
+		if (surface === "view") {
+			// 工作区页只当跳板：面板 DOM 立刻摘掉（宿主弹窗才是唯一外壳），
+			// 免得面板在页里留一份隐藏副本、也免得关掉弹窗后停在一张空页上。
+			const launcher = el.querySelector(".qq-launcher");
+			const strayPanel = el.querySelector(".qq-panel");
+			if (strayPanel) strayPanel.remove();
+
+			// 页里只留卡片：点按钮才开弹窗，开不出来（旧宿主没有弹窗入口）就当场说明原因。
+			if (launcher) {
+				launcher.hidden = false;
+				const hint = launcher.querySelector(".qq-faint");
+				launcher.querySelector(".qq-btn-open")?.addEventListener("click", () => {
+					let opened = false;
+					try {
+						opened = hostApi()?.openModal?.(QQ_MODAL_ID) === true;
+					} catch {
+						opened = false;
+					}
+					if (!opened && hint) hint.textContent = t("launcherUnsupported");
+				});
+			}
+			return () => {};
+		}
+
+		const panelEl = el.querySelector(".qq-panel");
+		const launcherEl = el.querySelector(".qq-launcher");
+		launcherEl?.remove();
+		el.replaceChildren(panelEl);
+		requestAnimationFrame(() => panelEl?.focus?.({ preventScroll: true }));
+
+		/** 收起面板：弹窗由宿主关（它同时解锁滚动、清遮罩）。 */
+		function closePanel() {
+			try {
+				hostApi()?.closeModal?.();
+			} catch {}
+		}
+
 		const q = (sel) => el.querySelector(sel);
+		const qrBodyEl = q(".qq-qr-body");
 		const statusBadge = q(".qq-status-badge");
+		const statusText = q(".qq-status-text");
+		const statusDot = q(".qq-status-dot");
 		const metricState = q(".qq-metric-state");
 		const metricUsername = q(".qq-metric-username");
 		const metricRecv = q(".qq-metric-recv");
 		const metricSent = q(".qq-metric-sent");
-		const modal = q(".qq-modal-settings");
+		const sheet = q(".qq-panel-settings");
 
 		const wsStatusEl = q(".qq-ws-status");
 		const wsInputEl = q(".qq-ws-input");
@@ -365,7 +509,9 @@ export default {
 		const cfgNotifyRunEnd = q(".qq-cfg-notify-runend");
 		const cfgBotEnabled = q(".qq-cfg-bot-enabled");
 		const cfgAllowedUsers = q(".qq-cfg-allowed-users");
+		const cfgAllowAllSenders = q(".qq-cfg-allow-all");
 		const cfgTimeout = q(".qq-cfg-timeout");
+		const cfgRequireMention = q(".qq-cfg-require-mention");
 		const cfgReplyMode = q(".qq-cfg-reply-mode");
 		const cfgVoiceEngine = q(".qq-cfg-voice-engine");
 		const cfgVoiceSpeaker = q(".qq-cfg-voice-speaker");
@@ -383,27 +529,70 @@ export default {
 			ctx.send({ type: "set_workspace", workspace: next });
 		}
 
+		function setBadge(text, color) {
+			if (statusText) statusText.textContent = text;
+			else if (statusBadge) statusBadge.textContent = text;
+			if (statusDot) statusDot.style.background = color;
+		}
+
+		function renderBlockedSenders(b = {}) {
+			const card = q(".qq-blocked-card");
+			const listEl = q(".qq-blocked-list");
+			if (!card || !listEl) return;
+			const list = Array.isArray(b.blockedSenders) ? b.blockedSenders : [];
+			card.hidden = list.length === 0;
+			if (list.length === 0) {
+				listEl.replaceChildren();
+				return;
+			}
+			listEl.replaceChildren(
+				...list.map((item) => {
+					const row = document.createElement("div");
+					row.style.cssText = "display: flex; align-items: center; gap: 10px; padding: 6px 0; min-width: 0;";
+					const idEl = document.createElement("code");
+					idEl.textContent = item.id;
+					idEl.style.cssText = "flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;";
+					const btn = document.createElement("button");
+					btn.className = "qq-btn sm ghost";
+					btn.style.flexShrink = "0";
+					btn.textContent = t("allowSender");
+					btn.addEventListener("click", async () => {
+						btn.disabled = true;
+						try {
+							const res = await sendHost("allow_sender", { authorId: item.id });
+							if (!res?.success) throw new Error(res?.message || t("unknownError"));
+							if (Array.isArray(res.allowedUsers))
+								currentState.config = { ...(currentState.config || {}), allowedUsers: res.allowedUsers };
+						} catch (error) {
+							alert?.(String(error?.message || error));
+						} finally {
+							btn.disabled = false;
+						}
+					});
+					row.append(idEl, btn);
+					return row;
+				}),
+			);
+		}
+
 		function updateStatusView(b = {}) {
+			renderBlockedSenders(b);
 			if (b.state === "connected") {
-				statusBadge.textContent = t("statusOnline");
-				statusBadge.style.color = "var(--green, #22c55e)";
+				setBadge(t("statusOnline"), "var(--green, #22c55e)");
 				metricState.textContent = b.lastError
 					? t("metricDeliveryFailed", { error: b.lastError })
 					: t("metricConnected");
 				metricState.style.color = b.lastError ? "var(--red, #ef4444)" : "var(--green, #22c55e)";
 			} else if (b.state === "connecting") {
-				statusBadge.textContent = t("statusConnecting");
-				statusBadge.style.color = "var(--amber, #eab308)";
+				setBadge(t("statusConnecting"), "var(--amber, #eab308)");
 				metricState.textContent = t("metricConnecting");
 				metricState.style.color = "var(--amber, #eab308)";
 			} else if (b.state === "error") {
-				statusBadge.textContent = t("statusError");
-				statusBadge.style.color = "var(--red, #ef4444)";
+				setBadge(t("statusError"), "var(--red, #ef4444)");
 				metricState.textContent = b.lastError ? t("metricErrored", { error: b.lastError }) : t("metricConnError");
 				metricState.style.color = "var(--red, #ef4444)";
 			} else {
-				statusBadge.textContent = t("notRunning");
-				statusBadge.style.color = "var(--text-dim)";
+				setBadge(t("notRunning"), "var(--text-dim)");
 				metricState.textContent = t("notRunning");
 				metricState.style.color = "var(--text-dim)";
 			}
@@ -474,6 +663,106 @@ export default {
 			}
 		}
 
+		let qrState = { status: "idle", url: "", appId: "", error: null };
+
+		/** 扫码连接卡渲染：状态只来自服务端（同一个状态机），这里不做本地猜测。 */
+		function renderQrConnect(state = {}) {
+			qrState = { ...qrState, ...state };
+			if (!qrBodyEl) return;
+			const status = qrState.status || "idle";
+			const configured = Boolean(currentState?.config?.appId && currentState?.config?.hasClientSecret);
+
+			const line = (() => {
+				if (status === "failed")
+					return `<div class="qq-faint" style="color: var(--red, #ef4444)">${esc(
+						t("qrFailed", { error: qrState.error || t("unknownError") }),
+					)}</div>`;
+				if (status === "success")
+					return `<div class="qq-faint" style="color: var(--green, #22c55e)">${esc(
+						t("qrSuccess", { appId: qrState.appId || "" }),
+					)}</div>`;
+				if (status === "expired") return `<div class="qq-faint">${esc(t("qrExpired"))}</div>`;
+				if (status === "starting") return `<div class="qq-faint">${esc(t("qrStarting"))}</div>`;
+				if (status === "waiting") return `<div class="qq-muted">${esc(t("qrWaiting"))}</div>`;
+				return "";
+			})();
+
+			const cancelBtn = `<button class="qq-btn ghost sm qq-qr-cancel">${esc(t("qrCancel"))}</button>`;
+
+			if ((status === "waiting" || status === "expired") && qrState.url) {
+				qrBodyEl.innerHTML = `
+					<div class="qq-qr-row">
+						<div class="qq-qr-frame" data-qr="1"></div>
+						<div class="qq-qr-copy">
+							<div class="qq-eyebrow">${esc(t("qrTitle"))}</div>
+							${line}
+							<div class="qq-qr-link"><a href="${esc(qrState.url)}" target="_blank" rel="noopener">${esc(t("qrOpenLink"))}</a></div>
+							<div class="qq-qr-actions">${cancelBtn}</div>
+						</div>
+					</div>`;
+				paintQr(qrBodyEl.querySelector('[data-qr="1"]'), qrState.url);
+			} else if (status === "starting" || status === "expired") {
+				qrBodyEl.innerHTML = `<div class="qq-qr-copy">${line}<div class="qq-qr-actions">${cancelBtn}</div></div>`;
+			} else if (status === "success") {
+				qrBodyEl.innerHTML = `<div class="qq-qr-copy"><div class="qq-eyebrow">${esc(t("qrTitle"))}</div>${line}</div>`;
+			} else if (configured) {
+				qrBodyEl.innerHTML = `
+					<div class="qq-qr-copy">
+						<div class="qq-eyebrow">${esc(t("qrTitle"))}</div>
+						<div class="qq-muted">${esc(t("qrConfigured"))}</div>
+					</div>`;
+			} else {
+				qrBodyEl.innerHTML = `
+					<div class="qq-qr-copy">
+						<div class="qq-eyebrow">${esc(t("qrTitle"))}</div>
+						${line}
+						<div class="qq-muted">${esc(t("qrDesc"))}</div>
+						<div class="qq-qr-actions">
+							<button class="qq-btn primary sm qq-qr-start">${esc(t("qrStart"))}</button>
+						</div>
+					</div>`;
+			}
+
+			qrBodyEl.querySelector(".qq-qr-cancel")?.addEventListener("click", () => void cancelQrConnect());
+			qrBodyEl.querySelector(".qq-qr-start")?.addEventListener("click", () => void startQrConnect());
+		}
+
+		/** 本地把绑定 URL 画成二维码：官方 SDK 只给 URL，图片由前端生成，不经第二台服务器。 */
+		function paintQr(slot, url) {
+			if (!slot) return;
+			void loadQrFactory().then((factory) => {
+				if (!slot.isConnected) return;
+				try {
+					if (!factory) throw new Error("no qr encoder");
+					const qr = factory(0, "M");
+					qr.addData(url);
+					qr.make();
+					slot.innerHTML = qr.createSvgTag(4, 0);
+				} catch {
+					slot.innerHTML = `<pre class="qq-faint qq-wrap" style="margin:0">${esc(url)}</pre>`;
+				}
+			});
+		}
+
+		async function startQrConnect() {
+			renderQrConnect({ status: "starting", url: "", error: null });
+			const res = await sendHost("qr_connect_start");
+			if (res?.type !== "qr_connect_state") {
+				renderQrConnect({ status: "failed", error: res?.message || t("hostNotReady") });
+				return;
+			}
+			if (res.success === false) {
+				renderQrConnect({ status: "failed", error: res.message || "" });
+				return;
+			}
+			renderQrConnect(res);
+		}
+
+		async function cancelQrConnect() {
+			await sendHost("qr_connect_cancel");
+			renderQrConnect({ status: "idle", url: "", appId: "", error: null });
+		}
+
 		function renderModelAndThinking(s = {}) {
 			const cfg = s.config || {};
 			if (document.activeElement !== modelInputEl) {
@@ -487,28 +776,27 @@ export default {
 			const listEl = q(".qq-recent-list");
 			if (!listEl) return;
 			if (!Array.isArray(chats) || chats.length === 0) {
-				listEl.innerHTML = `<div style="color: var(--text-dim); font-size: 12px; padding: 12px; text-align: center; border: 1px dashed var(--border); border-radius: 4px;" data-i18n="recentEmpty">${esc(t("recentEmpty"))}</div>`;
+				listEl.innerHTML = `<div class="qq-faint" style="padding: 14px 4px" data-i18n="recentEmpty">${esc(t("recentEmpty"))}</div>`;
 				return;
 			}
 
 			listEl.innerHTML = "";
 			for (const item of chats) {
 				const row = document.createElement("div");
-				row.style.cssText =
-					"display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); gap: 12px; flex-wrap: wrap;";
+				row.style.cssText = "justify-content: space-between; gap: 12px; flex-wrap: wrap;";
 
 				const infoCol = document.createElement("div");
 				infoCol.style.cssText = "flex: 1; min-width: 200px;";
 
 				const metaRow = document.createElement("div");
 				metaRow.style.cssText =
-					"display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-dim); margin-bottom: 4px;";
+					"display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--text-faint); margin-bottom: 4px; min-width: 0;";
 				const timeStr = item.updatedAt ? new Date(item.updatedAt).toLocaleTimeString() : "";
-				metaRow.innerHTML = `<span>👤 ${esc(t("chatUser"))}<strong>${item.authorId}</strong></span>${timeStr ? `<span>• ${timeStr}</span>` : ""}<span>• ${esc(t("chatSession"))}<code>${item.conversationId}</code></span>`;
+				metaRow.innerHTML = `<strong>${esc(item.authorId)}</strong>${timeStr ? `<span>• ${timeStr}</span>` : ""}<span>• ${esc(t("chatSession"))}<code>${item.conversationId}</code></span>`;
 
 				const textDiv = document.createElement("div");
 				textDiv.style.cssText =
-					"font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 550px;";
+					"font-size: 12.5px; color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;";
 				const promptPreview = item.lastUserText
 					? `<strong data-i18n="askPrefix">${esc(t("askPrefix"))}</strong>${item.lastUserText}`
 					: "";
@@ -521,8 +809,8 @@ export default {
 				infoCol.appendChild(textDiv);
 
 				const btn = document.createElement("button");
-				btn.style.cssText =
-					"padding: 6px 14px; border-radius: 4px; border: 1px solid var(--border); background: var(--accent); color: var(--accent-contrast, #fff); cursor: pointer; font-size: 12px; font-weight: 500; flex-shrink: 0;";
+				btn.className = "qq-btn sm ghost";
+				btn.style.flexShrink = "0";
 				btn.textContent = t("openChat");
 				btn.title = t("openChatTitle");
 
@@ -532,7 +820,8 @@ export default {
 					btn.textContent = t("opening");
 					try {
 						if (bridge?.sessions?.open) {
-							await bridge.sessions.open(item.openId || item.conversationId);
+							// 会话文件（`sessionId`）是重启也不变的身份；`conversationId` 只是本进程句柄，重启后已经失效。
+							await bridge.sessions.open(item.sessionId || item.openId || item.conversationId);
 						}
 						bridge?.setView?.("chat");
 					} finally {
@@ -562,6 +851,11 @@ export default {
 				}
 				if (payload?.type === "recent_chats" && Array.isArray(payload.recentChats)) {
 					renderRecentChats(payload.recentChats);
+				}
+				if (payload?.type === "qr_connect_state") {
+					renderQrConnect(payload);
+					// 绑定成功后 AppID / 连接状态都变了：重拉一次，别让面板继续显示旧凭据。
+					if (payload.status === "success") void refresh();
 				}
 			});
 		}
@@ -601,9 +895,13 @@ export default {
 			renderWorkspace(res);
 			renderModelAndThinking(res);
 			renderRecentChats(res.recentChats || []);
+			renderQrConnect(res.qrConnect || { status: "idle" });
 		}
 
 		q(".qq-btn-refresh").addEventListener("click", () => refresh());
+
+		// ── 弹窗壳：打开 / 关闭 / 遮罩 / Esc ──
+		q(".qq-panel-close")?.addEventListener("click", () => closePanel());
 
 		wsSelectEl?.addEventListener("change", () => {
 			const val = wsSelectEl.value;
@@ -749,9 +1047,11 @@ export default {
 			cfgBroadcastChannel.value = cfg.broadcastChannelId || "";
 			cfgNotifyQuestion.checked = cfg.notifyOnQuestion !== false;
 			if (cfgInboundMedia) cfgInboundMedia.checked = cfg.inboundMedia !== false;
+			if (cfgRequireMention) cfgRequireMention.checked = cfg.requireMention !== false;
 			cfgNotifyRunEnd.checked = Boolean(cfg.notifyOnRunEnd);
 			cfgBotEnabled.checked = Boolean(cfg.botEnabled);
 			cfgAllowedUsers.value = Array.isArray(cfg.allowedUsers) ? cfg.allowedUsers.join(", ") : "";
+			if (cfgAllowAllSenders) cfgAllowAllSenders.checked = cfg.allowAllSenders === true;
 			cfgTimeout.value = cfg.replyTimeoutSec || 90;
 			cfgReplyMode.value = cfg.replyMode || "text";
 			cfgVoiceRate.value = cfg.voiceRate || 1;
@@ -765,11 +1065,11 @@ export default {
 			updateVoiceRate();
 			void loadVoices(cfg.voiceSpeaker || "");
 
-			modal.style.display = "flex";
+			sheet.style.display = "flex";
 		});
 
-		q(".qq-modal-close").addEventListener("click", () => (modal.style.display = "none"));
-		q(".qq-modal-cancel").addEventListener("click", () => (modal.style.display = "none"));
+		q(".qq-modal-close").addEventListener("click", () => (sheet.style.display = "none"));
+		q(".qq-modal-cancel").addEventListener("click", () => (sheet.style.display = "none"));
 
 		q(".qq-btn-test-cfg").addEventListener("click", async () => {
 			const appId = cfgAppId.value.trim();
@@ -833,6 +1133,9 @@ export default {
 					inboundMedia: cfgInboundMedia
 						? Boolean(cfgInboundMedia.checked)
 						: currentState.config?.inboundMedia !== false,
+					requireMention: cfgRequireMention
+						? Boolean(cfgRequireMention.checked)
+						: currentState.config?.requireMention !== false,
 					replyMode: cfgReplyMode.value,
 					voiceEngine: cfgVoiceEngine.value,
 					voiceSpeaker: cfgVoiceSpeaker.value,
@@ -842,6 +1145,7 @@ export default {
 						.split(/[,，\s]+/)
 						.map((s) => s.trim())
 						.filter(Boolean),
+					allowAllSenders: cfgAllowAllSenders ? Boolean(cfgAllowAllSenders.checked) : false,
 					replyTimeoutSec: Number(cfgTimeout.value) || 90,
 				};
 
@@ -851,7 +1155,7 @@ export default {
 						...(currentState.config || {}),
 						...newCfg,
 					};
-					modal.style.display = "none";
+					sheet.style.display = "none";
 					await refresh();
 				} else {
 					alert?.(t("saveFailed", { error: res?.message || t("unknownError") }));

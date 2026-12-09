@@ -257,6 +257,11 @@ export interface PluginChatRequest {
 	text: string;
 	accountId?: string;
 	conversationId?: string;
+	/**
+	 * 稳定身份 = 会话文件路径（从上次 `chat()` 的回包拿）。想让同一个聊天对象始终落在同一段对话、
+	 * 重启也不变，就把它一起存盘并在下次回传；没开着时宿主会先续开。
+	 */
+	sessionId?: string;
 	cwd?: string;
 	model?: string;
 	thinkingLevel?: string;
@@ -644,6 +649,8 @@ export interface PluginHost {
 		ok?: boolean;
 		conversationId: string;
 		clientId: string;
+		/** 会话文件：下次聊同一段对话就回传它（稳定身份，重启不变）。 */
+		sessionId?: string;
 		runId?: string;
 	}>;
 	chatWait(

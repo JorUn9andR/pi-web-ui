@@ -202,8 +202,9 @@ export default {
 
 			saveRecords();
 
-			const activeId = getActiveConvId();
-			if (convId === activeId || activeId === "default") {
+			const activeId = data?.clientId ? getActiveConvId(data.clientId) : getActiveConvId();
+			const fallbackId = getActiveConvId();
+			if (convId === activeId || convId === fallbackId || activeId === "default") {
 				refreshBottomBar(convId);
 			}
 
@@ -252,6 +253,7 @@ export default {
 
 		host.onAttach?.((clientId) => {
 			const convId = getActiveConvId(clientId);
+			refreshBottomBar(convId);
 			try {
 				host.sendTo?.(clientId, {
 					type: "response_speed_stats",
@@ -317,6 +319,7 @@ export default {
 						latencyMs: delta,
 						timestamp: now,
 						conversationId: convId,
+						clientId: ev.clientId,
 					});
 				}
 			} else if (ev.type === "turn_end") {
@@ -326,8 +329,8 @@ export default {
 			}
 		});
 
-		host.onUiAction?.("response-speed:show-details", () => {
-			const convId = getActiveConvId();
+		host.onUiAction?.("response-speed:show-details", (ctx) => {
+			const convId = getActiveConvId(ctx?.clientId);
 			const stats = calcStats(getRecords(convId));
 			try {
 				host.broadcast?.({

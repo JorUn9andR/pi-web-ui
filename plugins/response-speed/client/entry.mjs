@@ -211,7 +211,7 @@ function ensureStyles() {
 
 async function fetchStats(targetConvId) {
 	try {
-		const convId = targetConvId || state.conversationId;
+		const convId = targetConvId === null ? undefined : targetConvId || state.conversationId;
 		const query = convId ? `?conversationId=${encodeURIComponent(convId)}` : "";
 		const res = await fetch(`${apiBase()}/stats${query}`);
 		if (res.ok) {
@@ -377,17 +377,25 @@ function showDashboardModal(convId) {
 	}
 
 	renderModalContent();
-	void fetchStats(convId);
+	void fetchStats(convId ?? null);
 }
 
+let initialized = false;
 function init() {
-	void fetchStats();
+	if (initialized) return;
+	initialized = true;
+	void fetchStats(null);
 
 	window.addEventListener("pi-web-ui:plugin-data", (e) => {
 		if (e.detail?.pluginId === "response-speed") {
 			const payload = e.detail.payload;
 			if (payload?.type === "response_speed_stats") {
-				if (!state.conversationId || !payload.conversationId || state.conversationId === payload.conversationId) {
+				if (
+					payload.latestRecord ||
+					!state.conversationId ||
+					!payload.conversationId ||
+					state.conversationId === payload.conversationId
+				) {
 					if (payload.conversationId) state.conversationId = payload.conversationId;
 					if (payload.stats) {
 						state.stats = payload.stats;
