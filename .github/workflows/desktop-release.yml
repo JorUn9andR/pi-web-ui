@@ -262,8 +262,10 @@ jobs:
 
       - name: Package macOS ${{ matrix.arch }}
         run: npx electron-builder -c desktop/electron-builder.yml --mac --${{ matrix.arch }} --publish never
-
-      - name: Build runtime artifacts (shell + runtime)
+        
+      - name: Rename macOS update metadata
+        run: mv release/latest-mac.yml release/latest-mac-${{ matrix.arch }}.yml      - name: Build runtime artifacts (shell + runtime)
+        
         shell: bash
         env:
           DESKTOP_RUNTIME_SIGNING_KEY: ${{ secrets.DESKTOP_RUNTIME_SIGNING_KEY }}
@@ -288,15 +290,15 @@ jobs:
             --public-key "release/runtime/runtime-darwin-$ARCH.pub.pem" \
             --archive "release/runtime/core-*-darwin-$ARCH.tar.zst"
 
-      - name: Upload artifact
+      - name: Upload macOS artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pi-web-ui-desktop-macos
-          path: |
-            release/*.dmg
-            release/*.zip
-            release/latest-mac.yml
-          if-no-files-found: error
+            name: pi-web-ui-desktop-macos-${{ matrix.arch }}
+            path: |
+              release/*.dmg
+              release/*.zip
+              release/latest-mac-${{ matrix.arch }}.yml
+            if-no-files-found: error
 
       - name: Attach to GitHub Release
         if: needs.detect.outputs.target_tag != ''
