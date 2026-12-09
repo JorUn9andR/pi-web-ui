@@ -56,6 +56,8 @@ export class ClaudeAcpDriver extends AcpAgentDriver {
 		supportsAskUser: true,
 		nativeAskUser: true,
 		supportsSubagents: true,
+		// 轮中插队由 ACP 基类按 `initialize._meta.steering.supported` 判定，
+		// 这里不再重复声明「可能有」——广告才是唯一真相。
 		mcpTransport: "http",
 		systemPromptChannel: "turn-prefix",
 	};

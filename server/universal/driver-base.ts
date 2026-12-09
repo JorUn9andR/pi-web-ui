@@ -12,9 +12,31 @@ export interface AgentCapabilities {
 	supportsAskUser?: boolean;
 	nativeAskUser?: boolean;
 	supportsSubagents?: boolean;
+	/**
+	 * The engine can inject a follow-up into the turn that is currently running.
+	 * 只表示「这个引擎**有可能**提供通道」；真正能不能用得看协商结果
+	 * （ACP 的 `initialize._meta.steering.supported`），见 `steerPreempts`。
+	 */
+	supportsSteering?: boolean;
+	/**
+	 * 注入会中止当前生成周期（ACP `_session/steering` 即抢占式）。
+	 * 会话据此决定「工具在飞时能不能注入」——抢占 + 在飞工具 = 工具结果永远不来。
+	 */
+	steerPreempts?: boolean;
 	mcpTransport?: "http" | "stdio" | "none";
 	systemPromptChannel?: "append-flag" | "turn-prefix" | "none";
 }
+
+/**
+ * Result of a mid-turn steering attempt:
+ * - `injected`: the engine accepted the message into the running turn.
+ * - `idle`: no running turn (or the engine could not take it right now); the
+ *   caller should fall back to a normal prompt.
+ * - `unsupported`: this engine/adapter has no steering channel at all.
+ *
+ * 三态是**结论**，不是过程：驱动内部如何探测（广告位 / `-32601` / 超时）不外泄。
+ */
+export type SteerOutcome = "injected" | "idle" | "unsupported";
 
 export interface InternalMcpEndpoint {
 	url: string;
@@ -213,6 +235,23 @@ export abstract class BaseAgentDriver {
 
 	abstract resumeSession(sessionId: string): Promise<void>;
 
+	/**
+	 * Inject a follow-up into the turn that is currently running.
+	 *
+	 * 契约：只有**真的进入了当前这一轮**才返回 `injected`；其余一律 `idle`（调用方回落到
+	 * 正常的 prompt 路径），没有通道的引擎保持默认 `unsupported` 且只报一次。
+	 * 实现方**不得**在返回 `injected` 后自行改动会话转录——消息落账与消息切分由
+	 * `UniversalSession` 统一做（否则同一条消息会被写两遍）。
+	 */
+	async steer(_prompt: string, _attachments?: PromptAttachment[]): Promise<SteerOutcome> {
+		return "unsupported";
+	}
+
+	/** 该引擎的注入是否会中止当前生成周期（默认否，抢占式引擎自行覆盖）。 */
+	get steerPreempts(): boolean {
+		return this.capabilities.steerPreempts ?? false;
+	}
+
 	async forkSession?(_sessionId: string, _atEntryId?: number): Promise<string> {
 		return "";
 	}
@@ -240,6 +279,7 @@ export abstract class BaseAgentDriver {
 			messageEdit: this.capabilities.supportsHistoryEdit ?? false,
 			toolPromptOverride: this.capabilities.supportsToolPromptOverride ?? false,
 			subagents: this.capabilities.supportsSubagents ?? DEFAULT_UNIVERSAL_CAPABILITIES.subagents,
+			steer: this.capabilities.supportsSteering ?? DEFAULT_UNIVERSAL_CAPABILITIES.steer,
 		};
 	}
 

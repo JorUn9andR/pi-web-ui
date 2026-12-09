@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { PromptAttachment, SlashCommandInfo } from "../../protocol.js";
+import type { AgentEngineCapabilities, PromptAttachment, SlashCommandInfo } from "../../protocol.js";
 import {
 	extractPlanStepsFromMarkdown,
 	normalizeSolPlanToPlanSteps,
@@ -13,6 +13,7 @@ import {
 	type AgentSubagentSink,
 	type AgentTurnUsage,
 	type InternalMcpEndpoint,
+	type SteerOutcome,
 } from "../driver-base.js";
 import { spawnChildPiped } from "../../spawn-child.js";
 import { collectEnabledMcpServers, withInternalMcpServer } from "../engine-mcp.js";
@@ -48,6 +49,13 @@ export interface AcpLaunchSpec {
 	args: string[];
 	env?: Record<string, string | undefined>;
 }
+
+/**
+ * ACP steering extension (v1). Advertised by the agent through
+ * `initialize._meta.steering.supported`; the request injects the prompt into the
+ * running turn instead of queuing a new `session/prompt`.
+ */
+const ACP_STEER_METHOD = "_session/steering";
 
 export interface AcpUpdateContext {
 	readonly sessionId: string;
@@ -181,6 +189,14 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 	private nativeSlashCommands: AcpAvailableCommand[] = [];
 	private slashCommandsChanged = false;
 	private approvalSeq = 0;
+	/**
+	 * 单源三态：`unknown`（还没协商）/ `supported` / `unsupported`。
+	 *
+	 * 判定优先级只有一条：`initialize._meta.steering.supported` 是权威广告；运行期
+	 * `-32601` 可以把它降为 `unsupported`（老适配器），但**没有任何路径**能把它升回来——
+	 * 升回来只会让用户反复点到一个已知不存在的通道。
+	 */
+	private steeringState: "unknown" | "supported" | "unsupported" = "unknown";
 
 	constructor(
 		cwd: string,
@@ -1028,6 +1044,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 
 		try {
 			const initResult = await connection.initialize(this.getInitializeOptions());
+			this.noteSteeringSupport(initResult);
 			await this.beforeSessionOpen(connection, initResult);
 			const mcpServers = this.getMcpServers(cwd);
 			const sessionParams = this.getSessionParams(cwd, mcpServers);
@@ -1126,6 +1143,82 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 
 	/** Optional cleanup hook invoked after each `sendPrompt` run settles. */
 	protected async afterRunCleanup(): Promise<void> {}
+
+	/**
+	 * Inject a follow-up into the turn that is currently running through the ACP
+	 * steering extension. The request answers as soon as the agent accepts the
+	 * content; its output streams through the same `session/update` channel as the
+	 * original prompt. `promptRequired` (the turn already settled) and transport
+	 * failures return `idle` so the caller can fall back to a normal prompt.
+	 */
+	override get steerPreempts(): boolean {
+		// `_session/steering` 接收内容即中止当前生成周期（扩展契约如此），与具体适配器无关。
+		return true;
+	}
+
+	override async steer(prompt: string, attachments?: PromptAttachment[]): Promise<SteerOutcome> {
+		const run = this.active;
+		if (!run || !run.sessionId) return "idle";
+		// 广告缺席也算没有通道：只有适配器明说 `supported` 才发这次 RPC，
+		// 免得每个 ACP 引擎的第一次「插队」都白等一次 -32601。
+		if (this.steeringState !== "supported") {
+			if (this.steeringState === "unknown") this.steeringState = "unsupported";
+			return "unsupported";
+		}
+		let content: AcpContentBlock[];
+		try {
+			content = buildAcpPromptContent(prompt, attachments, {
+				hasExistingSession: true,
+				systemPromptAppendix: this.systemPromptAppendix,
+				driverLabel: this.name,
+			});
+		} catch {
+			// e.g. an image format this engine cannot take: let the normal prompt path
+			// surface its own error instead of losing the message here.
+			return "idle";
+		}
+		try {
+			const result = await run.connection.request<{ outcome?: string }>(
+				ACP_STEER_METHOD,
+				{
+					sessionId: run.sessionId,
+					prompt: content,
+					_meta: { steering: { idleBehavior: "promptRequired" } },
+				},
+				30_000,
+			);
+			return result?.outcome === "injected" ? "injected" : "idle";
+		} catch (error) {
+			if (error instanceof AcpRpcError && error.code === -32601) {
+				// Method not found: this adapter predates the steering extension. 单向：不再尝试。
+				this.steeringState = "unsupported";
+				return "unsupported";
+			}
+			return "idle";
+		}
+	}
+
+	/**
+	 * Read the steering advertisement from the ACP `initialize` response.
+	 *
+	 * 广告缺省时保持 `unknown`（= 没有通道）：适配器自己才是权威，驱动不替它猜。
+	 */
+	private noteSteeringSupport(initResult: AcpInitializeResult): void {
+		// 单向：`unsupported` 不会再被任何后来的广告翻回 `supported`。
+		if (this.steeringState === "unsupported") return;
+		this.steeringState = initResult._meta?.steering?.supported === true ? "supported" : "unsupported";
+	}
+
+	/**
+	 * 能力位的唯一推导：**适配器广告为真才有**。
+	 *
+	 * 子类不再需要声明 `supportsSteering` —— 那会让「静态猜一次 + 运行期再校正」变成两个真相，
+	 * 而广告本来就在第一轮之前就拿到了。
+	 */
+	override getEngineCapabilities(): AgentEngineCapabilities {
+		const base = super.getEngineCapabilities();
+		return this.steeringState === "supported" ? { ...base, steer: true } : { ...base, steer: false };
+	}
 
 	private stopRun(run: ActiveAcpRun): Promise<void> {
 		if (run.stopped) return run.stopped;

@@ -77,6 +77,11 @@ export interface AcpInitializeResult {
 	agentCapabilities?: AcpAgentCapabilities;
 	agentInfo?: { name?: string; title?: string; version?: string } | null;
 	authMethods?: unknown[];
+	/** Extension metadata; `steering.supported` advertises `_session/steering`. */
+	_meta?: {
+		steering?: { supported?: boolean };
+		[key: string]: unknown;
+	};
 }
 
 export interface AcpKeyValue {

@@ -32,6 +32,19 @@
   - [Durable 引擎的数据来源：只认 AgentEvent，不读 `pi.live` 槽位（`server/durable/durable-event-projector.ts`）](#durable-引擎的数据来源只认-agentevent不读-pilive-槽位serverdurabledurable-event-projectorts)
   - [Correlated host conversation creation](#correlated-host-conversation-creation)
 
+## 流式期的轮中注入：一种新的投递形态（#1138）
+
+回合正在跑时再塞一段文字，原先只有三种出路（排插队队列 / 排跟随队列 / 中断重发），现在多了一种：**真投进当前这一轮**。这四种出路的知识收在 `server/universal/live-delivery.ts` 的纯函数 `planLiveDelivery()`——没有 IO、不碰 `Conversation`，加引擎只改输入不改分支（与 `conversation-delivery.ts` 同一条思路：判定是纯函数，副作用留给调用方）。
+
+两条不变式优先于一切：
+
+1. **抢占式注入不能与在飞工具共存**。ACP 的 `_session/steering` 接收内容即中止当前生成周期（`AcpAgentDriver.steerPreempts` / `AgentCapabilities.steerPreempts`），工具在飞时注入会让那个调用的结果永远不到——转录里留下一条永远「运行中」的调用。所以 `planLiveDelivery` 在这一格返回 `enqueue-steer`，不是 `inject`。
+2. **不越过已在排队的消息**。插队队列或跟随队列非空时一律排队，否则新消息先于先来者被模型看到。
+
+能力位只有**一个**推导：`initialize._meta.steering.supported` 广告为真才算支持，`-32601` 单向降级为不支持且不再翻回。适配器没说支持就当没有——驱动不再声明「这个引擎类可能有」，那会让「静态猜 + 运行期校正」变成两个真相，作用域也对不上（driver 是每对话一份）。本 PR 之前会话层还存了一份 `steeringUnsupported`，已删。
+
+一个回合被注入切成多段后，**孤儿工具调用收口必须从本回合第一段 assistant 消息往后扫**（`ActiveUniversalTurn.stretchStartId`）。只看最后一段会漏掉前面几段里没拿到结果的调用，那正是 #1113 修掉的那种「永远运行中」。同理，注入是异步的（含 30s RPC 超时），回来时这一轮可能已经收口：此时内容必须照常落账（引擎已经收下了），但**不再**开新的流式消息。
+
 ## 压缩期的入站投递：一个门、一个队列、一个排空点（issues/929）
 
 往一个对话里塞文字只有四种可能：投进正在跑的一轮、开新一轮、**现在不能投（门关）**、对话没了。压缩是第三种——`session.prompt()` 在压缩期间直接抛错，而 `session.steer()` 只是把消息塞进「只有活轮才会取」的 steering 队列。旧实现让十几个调用点各自判断这件事，于是每多出一种门（压缩、等回话、过户）都会漏掉几处：子代理完成通知重试 8 秒后放弃、先把子代理记成「已通知」，`steer` 塞进一轮永远不会发生的队列，压缩结束后没人再送（issue #929 的两个症状）。

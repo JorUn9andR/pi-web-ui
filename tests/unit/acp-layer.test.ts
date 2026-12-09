@@ -604,6 +604,192 @@ describe("AcpAgentDriver", () => {
 		]);
 	});
 
+	it("injects a steered prompt through _session/steering with attachment notes", async () => {
+		let pendingPromptId: number | undefined;
+		const steerParams: any[] = [];
+		const child = makeFakeChild((msg) => {
+			if (msg.method === "initialize") {
+				return {
+					protocolVersion: 1,
+					agentCapabilities: { loadSession: true },
+					_meta: { steering: { supported: true } },
+				};
+			}
+			if (msg.method === "session/new") return { sessionId: "acp-steer-1" };
+			if (msg.method === "session/prompt") {
+				pendingPromptId = msg.id;
+				return undefined;
+			}
+			if (msg.method === "_session/steering") {
+				steerParams.push(msg.params);
+				return { outcome: "injected" };
+			}
+			return undefined;
+		});
+		spawnMock.mockReturnValueOnce(child);
+
+		const driver = new TestAcpDriver(process.cwd());
+		const sink = makeSink();
+		const done = driver.sendPrompt("run", undefined, sink as unknown as AgentEventSink);
+		await vi.waitFor(() => expect(pendingPromptId).toBeDefined());
+
+		expect(await driver.steer("more", [{ path: "src/app.ts" }])).toBe("injected");
+		expect(steerParams).toHaveLength(1);
+		expect(steerParams[0]).toMatchObject({
+			sessionId: "acp-steer-1",
+			_meta: { steering: { idleBehavior: "promptRequired" } },
+		});
+		expect(steerParams[0].prompt).toEqual([{ type: "text", text: 'more\nFile reference: "src/app.ts"' }]);
+
+		child.emitJson({ id: pendingPromptId, result: { stopReason: "end_turn" } });
+		await done;
+	});
+
+	it("maps steering outcomes and stops retrying when the adapter has no steering method", async () => {
+		const makeChild = (outcome: Record<string, unknown> | undefined) =>
+			makeFakeChild((msg) => {
+				if (msg.method === "initialize") {
+					// 适配器广告为真：只有广告了才会真的发这次 RPC（见上面的能力位用例）。
+					return {
+						protocolVersion: 1,
+						agentCapabilities: { loadSession: true },
+						_meta: { steering: { supported: true } },
+					};
+				}
+				if (msg.method === "session/new") return { sessionId: "acp-steer-2" };
+				if (msg.method === "session/prompt") return undefined;
+				if (msg.method === "_session/steering") return outcome;
+				return undefined;
+			});
+
+		const idleChild = makeChild({ outcome: "promptRequired" });
+		spawnMock.mockReturnValueOnce(idleChild);
+		const idleDriver = new TestAcpDriver(process.cwd());
+		const idleDone = idleDriver.sendPrompt("run", undefined, makeSink() as unknown as AgentEventSink);
+		await vi.waitFor(() => expect(idleChild.messages.some((m) => m.method === "session/prompt")).toBe(true));
+		expect(await idleDriver.steer("later")).toBe("idle");
+		idleChild.emitJson({
+			id: idleChild.messages.find((m) => m.method === "session/prompt")?.id,
+			result: { stopReason: "end_turn" },
+		});
+		await idleDone;
+
+		const missingChild = makeChild({ __rpcError: { code: -32601, message: "Method not found" } });
+		spawnMock.mockReturnValueOnce(missingChild);
+		const missingDriver = new TestAcpDriver(process.cwd());
+		const missingDone = missingDriver.sendPrompt("run", undefined, makeSink() as unknown as AgentEventSink);
+		await vi.waitFor(() => expect(missingChild.messages.some((m) => m.method === "session/prompt")).toBe(true));
+		expect(await missingDriver.steer("first")).toBe("unsupported");
+		expect(await missingDriver.steer("second")).toBe("unsupported");
+		expect(missingChild.messages.filter((m) => m.method === "_session/steering")).toHaveLength(1);
+		missingChild.emitJson({
+			id: missingChild.messages.find((m) => m.method === "session/prompt")?.id,
+			result: { stopReason: "end_turn" },
+		});
+		await missingDone;
+	});
+
+	it("derives the steer capability from the advertisement, one-way", async () => {
+		const makeChild = (advertise: boolean | undefined) =>
+			makeFakeChild((msg) => {
+				if (msg.method === "initialize") {
+					return {
+						protocolVersion: 1,
+						agentCapabilities: { loadSession: true },
+						_meta: advertise === undefined ? {} : { steering: { supported: advertise } },
+					};
+				}
+				if (msg.method === "session/new") return { sessionId: "acp-cap-1" };
+				if (msg.method === "session/prompt") return undefined;
+				if (msg.method === "_session/steering") return { outcome: "injected" };
+				return undefined;
+			});
+
+		const settle = async (driver: TestAcpDriver, child: ReturnType<typeof makeChild>) => {
+			const done = driver.sendPrompt("run", undefined, makeSink() as unknown as AgentEventSink);
+			await vi.waitFor(() => expect(child.messages.some((m) => m.method === "session/prompt")).toBe(true));
+			return { done };
+		};
+
+		// 广告为 false：能力位立刻关掉，输入框不再给「插队」。
+		const deniedChild = makeChild(false);
+		spawnMock.mockReturnValueOnce(deniedChild);
+		const denied = new TestAcpDriver(process.cwd());
+		const { done: deniedDone } = await settle(denied, deniedChild);
+		expect(denied.getEngineCapabilities().steer).toBe(false);
+		expect(await denied.steer("x")).toBe("unsupported");
+		deniedChild.emitJson({
+			id: deniedChild.messages.find((m) => m.method === "session/prompt")?.id,
+			result: { stopReason: "end_turn" },
+		});
+		await deniedDone;
+
+		// 广告为 true：能力位为真，注入可用。
+		const grantedChild = makeChild(true);
+		spawnMock.mockReturnValueOnce(grantedChild);
+		const granted = new TestAcpDriver(process.cwd());
+		const { done: grantedDone } = await settle(granted, grantedChild);
+		expect(granted.getEngineCapabilities().steer).toBe(true);
+		expect(await granted.steer("y")).toBe("injected");
+		grantedChild.emitJson({
+			id: grantedChild.messages.find((m) => m.method === "session/prompt")?.id,
+			result: { stopReason: "end_turn" },
+		});
+		await grantedDone;
+
+		// 广告缺省：适配器没说自己支持 ⇒ 没有通道。驱动不替它猜，也不发一次白等的 RPC。
+		const silentChild = makeChild(undefined);
+		spawnMock.mockReturnValueOnce(silentChild);
+		const silent = new TestAcpDriver(process.cwd());
+		const { done: silentDone } = await settle(silent, silentChild);
+		expect(silent.getEngineCapabilities().steer).toBe(false);
+		expect(await silent.steer("z")).toBe("unsupported");
+		expect(silentChild.messages.filter((m) => m.method === "_session/steering")).toHaveLength(0);
+		silentChild.emitJson({
+			id: silentChild.messages.find((m) => m.method === "session/prompt")?.id,
+			result: { stopReason: "end_turn" },
+		});
+		await silentDone;
+	});
+
+	it("never re-enables the steer capability after the adapter proves the method missing", async () => {
+		const child = makeFakeChild((msg) => {
+			if (msg.method === "initialize") {
+				// 先广告为真，再在真正调用时暴露 -32601（老适配器）。
+				return {
+					protocolVersion: 1,
+					agentCapabilities: { loadSession: true },
+					_meta: { steering: { supported: true } },
+				};
+			}
+			if (msg.method === "session/new") return { sessionId: "acp-cap-2" };
+			if (msg.method === "session/prompt") return undefined;
+			if (msg.method === "_session/steering") return { __rpcError: { code: -32601, message: "Method not found" } };
+			return undefined;
+		});
+		spawnMock.mockReturnValueOnce(child);
+		const driver = new TestAcpDriver(process.cwd());
+		const done = driver.sendPrompt("run", undefined, makeSink() as unknown as AgentEventSink);
+		await vi.waitFor(() => expect(child.messages.some((m) => m.method === "session/prompt")).toBe(true));
+
+		expect(driver.getEngineCapabilities().steer).toBe(true);
+		expect(await driver.steer("first")).toBe("unsupported");
+		expect(driver.getEngineCapabilities().steer).toBe(false);
+		// 单向：第二次直接拒，不再发 RPC（否则每次点击都白等一次超时）。
+		expect(await driver.steer("second")).toBe("unsupported");
+		expect(child.messages.filter((m) => m.method === "_session/steering")).toHaveLength(1);
+		child.emitJson({
+			id: child.messages.find((m) => m.method === "session/prompt")?.id,
+			result: { stopReason: "end_turn" },
+		});
+		await done;
+	});
+
+	it("returns idle when no turn is running", async () => {
+		const driver = new TestAcpDriver(process.cwd());
+		expect(await driver.steer("nobody home")).toBe("idle");
+	});
+
 	it("protects host-owned slash commands, preserves argumentHint, and caches commands in dataDir", async () => {
 		const dataDir = mkdtempSync(join(tmpdir(), "acp-cmd-cache-"));
 		try {

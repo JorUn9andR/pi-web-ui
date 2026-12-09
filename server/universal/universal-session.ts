@@ -39,6 +39,7 @@ import type {
 	QuestionAnswer,
 	PlanState,
 	PlanStep,
+	AgentEngineCapabilities,
 } from "../protocol.js";
 import { PlanStore } from "../../packages/keel/src/domains/goals/plan-store.js";
 import { FilesService } from "../files-service.js";
@@ -58,8 +59,10 @@ import type {
 	AgentSubagentSink,
 	AgentTurnMeta,
 	BaseAgentDriver,
+	SteerOutcome,
 } from "./driver-base.js";
 import { turnCostOf } from "./turn-cost.js";
+import { planLiveDelivery, type LiveDeliveryPlan } from "./live-delivery.js";
 import {
 	CLAUDE_CODE_MODELS,
 	ClaudeCodeDriver,
@@ -370,6 +373,13 @@ interface ActiveUniversalTurn {
 	streamingThinking: string;
 	streamingText: string;
 	streamingBlockRaw: string;
+	/** All assistant text emitted in this turn, across steering-split stretches. */
+	markerText: string;
+	/**
+	 * 本回合落进转录的**第一段** assistant 消息 id。插队会把一个回合切成多段，
+	 * 收口孤儿工具调用必须从第一段往后扫——只看最后一段会漏掉前面几段里没拿到结果的调用。
+	 */
+	stretchStartId?: string;
 	pendingToolResults: UiMessage[];
 	steeringQueue: QueuedMessageEntry[];
 	followUpQueue: QueuedMessageEntry[];
@@ -1298,7 +1308,7 @@ export class UniversalSession implements DispatchSession {
 			},
 			tools: [],
 			version: this.version,
-			engineCapabilities: this.driver.getEngineCapabilities?.() ?? DEFAULT_UNIVERSAL_CAPABILITIES,
+			engineCapabilities: this.engineCapabilities(),
 			sandbox: this.sandboxes.getByCwd(this.cwd) ?? null,
 			worktree: this.worktreeInfo,
 			workspaceRoots: this.stateStore?.getWorkspaceRoots(this.clientId, this.cwd) ?? [],
@@ -1327,6 +1337,17 @@ export class UniversalSession implements DispatchSession {
 	}
 
 	getCapabilities() {
+		return this.engineCapabilities();
+	}
+
+	/**
+	 * 能力位只有**一个**写者：驱动自己。
+	 *
+	 * 曾经这里还折了第二层（会话级 `steeringUnsupported`），但「适配器有没有 steering 通道」
+	 * 是安装级事实、归驱动持有；会话再存一份就成了两个真相，谁先写谁生效、作用域还对不上
+	 * （driver 是每对话一份）。能力位的推导链现在是 `initialize` 广告 → 驱动 `getEngineCapabilities()`。
+	 */
+	private engineCapabilities(): AgentEngineCapabilities {
 		return this.driver.getEngineCapabilities?.() ?? DEFAULT_UNIVERSAL_CAPABILITIES;
 	}
 
@@ -1489,12 +1510,24 @@ export class UniversalSession implements DispatchSession {
 				);
 				return;
 			}
-			// 智能混合打断：工具执行期或已有排队积压时走 steer（不掐断工具）；纯流式吐字期直接 abort 立即重发。
-			if (
-				activeTurn.pendingToolCalls > 0 ||
-				activeTurn.steeringQueue.length > 0 ||
-				activeTurn.followUpQueue.length > 0
-			) {
+			// 怎么投是纯函数的事（`planLiveDelivery`）：这里只做三件副作用——真注入、入插队队列、
+			// 或中断重发。加引擎只改输入、不改分支。
+			const liveInput = {
+				isSlash: Boolean(parseSlash(text)),
+				injectPreempts: activeTurn.driver.steerPreempts,
+				pendingToolCalls: activeTurn.pendingToolCalls,
+				steerQueueDepth: activeTurn.steeringQueue.length,
+				followUpQueueDepth: activeTurn.followUpQueue.length,
+			};
+			const plan = planLiveDelivery({ ...liveInput, canInject: this.canSteerTurn(activeTurn) });
+			if (plan === "inject") {
+				if (await this.steerActiveTurn(activeTurn, text, attachments)) return;
+				// 注入没成（回合已结束 / 传输错误 / 通道缺失）：回到「没有注入通道」时的既有判定，
+				// 而不是另外发明一条回落路径——这样两种引擎的体验只有一处差别，就是真的注入了。
+			}
+			const fallback: LiveDeliveryPlan =
+				plan === "inject" ? planLiveDelivery({ ...liveInput, canInject: false }) : plan;
+			if (fallback === "enqueue-steer") {
 				const entry = createQueuedEntry(text, { clientId, attachments });
 				activeTurn.steeringQueue.push(entry);
 				this.flushSnapshot();
@@ -1604,6 +1637,7 @@ export class UniversalSession implements DispatchSession {
 			streamingThinking: "",
 			streamingText: "",
 			streamingBlockRaw: "",
+			markerText: "",
 			pendingToolResults: [],
 			steeringQueue: [],
 			followUpQueue: [],
@@ -1955,6 +1989,115 @@ export class UniversalSession implements DispatchSession {
 		return dangling.length;
 	}
 
+	private canSteerTurn(turn: ActiveUniversalTurn): boolean {
+		return turn.driver.getEngineCapabilities?.().steer !== false;
+	}
+
+	/**
+	 * Inject a follow-up into the running turn. Returns `false` when the engine
+	 * cannot take it (no channel / settled turn / transport error), in which case
+	 * the caller keeps the legacy abort+resend fallback.
+	 */
+	private async steerActiveTurn(
+		turn: ActiveUniversalTurn,
+		text: string,
+		attachments?: PromptAttachment[],
+	): Promise<boolean> {
+		const conv = turn.conv;
+		let finalPrompt: string;
+		let effectiveAttachments: ReturnType<typeof materializeUploads>;
+		try {
+			const availableSkills = await this.collectUniversalSkills(turn.cwd);
+			if (this.activeTurns.get(conv.id) !== turn) return false;
+			const scanResult = scanAtMentions(text, turn.cwd, availableSkills, attachments ?? []);
+			effectiveAttachments = materializeUploads([...(attachments ?? []), ...scanResult.detectedAttachments], {
+				clientId: this.clientId,
+				dataDir: this.dataDir,
+				maxInlineImageBytes: turn.driver.maxInlineImageBytes,
+			});
+			finalPrompt = formatPromptWithSkills(text, scanResult.detectedSkills);
+		} catch {
+			return false;
+		}
+		let outcome: SteerOutcome;
+		try {
+			outcome = await turn.driver.steer(finalPrompt, effectiveAttachments);
+		} catch {
+			return false;
+		}
+		if (outcome !== "injected") {
+			// `unsupported` 已由驱动自己落到能力位上（`getEngineCapabilities().steer === false`），
+			// 这里只需让界面立刻知道，不再维护第二份状态。
+			if (outcome === "unsupported") this.flushSnapshot();
+			return false;
+		}
+		// 注入是异步的（含 30s RPC 超时）：回来时这一轮可能已经收口。此时**内容不能丢**
+		// （引擎已经收下了），但也不能再给它开一条新的流式消息——那会留下一个永远等不到
+		// 后续的空消息。判定只影响「要不要开新段」，不影响「要不要落账」。
+		const turnStillLive = this.activeTurns.get(conv.id) === turn;
+
+		// Split the assistant stretch at the injection point so the user message
+		// lands between what the model said before and after the steer, then start
+		// a fresh streaming message for the continuation.
+		this.flushAssistantStretch(turn);
+		const now = Date.now();
+		conv.messages.push({
+			id: `u-${now}-${randomUUID().slice(0, 6)}`,
+			role: "user",
+			content: [{ type: "text", text }],
+			timestamp: now,
+		});
+		if (effectiveAttachments.length > 0) {
+			for (const card of createAttachmentUiMessages(effectiveAttachments, now)) conv.messages.push(card);
+		}
+		conv.updatedAt = now;
+		if (!conv.isEphemeral) void this.store.saveConversation(turn.cwd, conv).catch(() => undefined);
+		this.sessionDrafts.delete(conv.id);
+		this.emitConversations();
+		if (turnStillLive) {
+			turn.streamingMessage = {
+				id: `a-${now}-${randomUUID().slice(0, 6)}`,
+				role: "assistant",
+				content: [],
+				timestamp: now,
+				model: this.currentModel,
+			};
+		}
+		this.flushSnapshot();
+		return true;
+	}
+
+	/**
+	 * Move the in-progress assistant message (and any settled tool results) into
+	 * the transcript and reset the per-stretch accumulators. Used both at turn end
+	 * and when a steering message splits the turn.
+	 */
+	private flushAssistantStretch(turn: ActiveUniversalTurn): void {
+		if (turn.streamingText) turn.markerText += turn.streamingText;
+		if (turn.streamingMessage) {
+			if (turn.streamingText.includes("[[")) {
+				for (const block of turn.streamingMessage.content) {
+					if (block.type === "text") {
+						(block as UiTextBlock).text = stripMarkers((block as UiTextBlock).text);
+					}
+				}
+			}
+			// 首 token 之前就插队时这一段是空的：推进转录只会在对话里留一个空气泡。
+			if (turn.streamingMessage.content.length > 0) {
+				turn.stretchStartId ??= turn.streamingMessage.id;
+				turn.conv.messages.push(turn.streamingMessage);
+			}
+			turn.streamingMessage = null;
+		}
+		if (turn.pendingToolResults.length > 0) {
+			turn.conv.messages.push(...turn.pendingToolResults);
+			turn.pendingToolResults = [];
+		}
+		turn.streamingThinking = "";
+		turn.streamingText = "";
+		turn.streamingBlockRaw = "";
+	}
+
 	private emitDelta(turn: ActiveUniversalTurn, assistantMessageEvent: { type: string; delta?: string }): void {
 		if (!turn.streamingMessage) return;
 		const seq = (this.deltaSeqByConversation.get(turn.conv.id) ?? 0) + 1;
@@ -1990,26 +2133,10 @@ export class UniversalSession implements DispatchSession {
 		}
 
 		const conv = turn.conv;
-		// 先记下本轮 assistant 消息 id：下面 push 完会把 `turn.streamingMessage` 置空，
-		// 而收口孤儿调用要从这条消息往后扫（只收本回合，不重扫历史）。
-		const turnMessageId = turn.streamingMessage?.id;
-		if (turn.streamingMessage) {
-			if (turn.streamingText.includes("[[")) {
-				for (const block of turn.streamingMessage.content) {
-					if (block.type === "text") {
-						(block as UiTextBlock).text = stripMarkers((block as UiTextBlock).text);
-					}
-				}
-			}
-			conv.messages.push(turn.streamingMessage);
-			turn.streamingMessage = null;
-		}
-
-		if (turn.pendingToolResults.length > 0) {
-			conv.messages.push(...turn.pendingToolResults);
-			turn.pendingToolResults = [];
-		}
-		this.closeOrphanToolCalls(conv, turnMessageId);
+		this.flushAssistantStretch(turn);
+		// 从**本回合第一段** assistant 消息往后扫（只收本回合，不重扫历史）。
+		// 插队会把回合切成多段，用最后一段当起点会漏掉前面几段里的孤儿调用（#1113 的老形态）。
+		this.closeOrphanToolCalls(conv, turn.stretchStartId);
 
 		const stats = this.ensureStats(conv);
 
@@ -2043,7 +2170,7 @@ export class UniversalSession implements DispatchSession {
 		if (!conv.isEphemeral) {
 			this.store.queueWrite(turn.cwd, conv);
 		}
-		const finalText = turn.streamingText;
+		const finalText = turn.markerText;
 		if (finalText && finalText.includes("[[")) {
 			this.markerOrigins.set(conv.id, { conv, cwd: turn.cwd });
 			void this.markerSvc.handleAssistantText(conv.id, finalText);
