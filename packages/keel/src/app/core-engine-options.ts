@@ -63,6 +63,12 @@ export interface CoreEngineOptions extends HostFaceFactories {
 	agentDir?: string;
 	/** 孤儿运行时过户给新 clientId 时的回调（让宿主把按 clientId 索引的视图/映射一起迁移）。 */
 	onClientAdopted?(oldId: string, newId: string): void;
+	/** 跨引擎同项目并行对话查询（宿主汇总其他引擎的运行者），供 `checkParallelWork` 弹出 UI 并行提醒。 */
+	externalParallelPeers?: (
+		cwd: string,
+		excludeConvId?: string,
+		excludeClientId?: string,
+	) => Array<{ title: string; isSubagent?: boolean; sameClient?: boolean }>;
 	/** 设置存储端口实例（宿主 `server/core-state-adapter.ts`）；引擎的设置/项目/模型记忆全读它。 */
 	stateStore: SettingsStorePort;
 	/** 模型/供应商管理面工厂（宿主实现：`server/core-model-adapter.ts`）；缺省 = 能力未接。 */

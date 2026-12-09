@@ -174,7 +174,9 @@ import { makePhoneTool } from "./phone-tool.js";
 import { runWorkspaceCommand } from "./workspace-queue.js";
 import { makeBrowserScriptTool } from "./browser-script-tool.js";
 import { makeBrowserDesignTool } from "./browser-design-tool.js";
-import { makeClaimFilesTool } from "./claim-files-tool.js";
+import { claimBriefingText, makeClaimFilesTool } from "./claim-files-tool.js";
+import { extractTouches } from "./conversation-touches.js";
+import { makeEnginePluginTool } from "./engine-plugin-tool.js";
 import { makeObsRecallTool } from "./obs-recall-tool.js";
 import { ClaimStore } from "./claim-store.js";
 import { makeCanvasTool } from "./canvas/canvas-agent-tool.js";
@@ -952,11 +954,13 @@ let currentDefaultEngine: EngineId =
 					? "codex"
 					: EXPLICIT_ENGINE_ARG === "durable"
 						? "durable"
-						: EXPLICIT_ENGINE_ARG === "claude"
-							? "claude"
-							: EXPLICIT_ENGINE_ARG === "pi"
-								? "pi"
-								: (sharedStateStore.getDefaultEngine() ?? "pi");
+						: EXPLICIT_ENGINE_ARG === "keel"
+							? "keel"
+							: EXPLICIT_ENGINE_ARG === "claude"
+								? "claude"
+								: EXPLICIT_ENGINE_ARG === "pi"
+									? "pi"
+									: (sharedStateStore.getDefaultEngine() ?? "pi");
 const clientEngines = new Map<string, EngineId>();
 
 /**
@@ -1972,6 +1976,7 @@ import { MultiEngineBroker } from "./multi-engine.js";
 import { ENGINE_CATALOG } from "./engine-catalog.js";
 import { findEngineHoldingClient, resolveOwnerRoute, type EngineHolder } from "./engine-owner-route.js";
 import { DurableAgentService } from "./durable/index.js";
+import { KeelAgentService } from "./keel-engine/index.js";
 import {
 	probeAllEngines,
 	probeEngine,
@@ -2007,6 +2012,7 @@ function getInternalMcpUrl(): string | null {
 	return port > 0 ? `http://127.0.0.1:${port}/__pi/internal-mcp` : null;
 }
 let durableServiceInstance: DurableAgentService | null = null;
+let keelServiceInstance: KeelAgentService | null = null;
 let wireEngineHooks: ((svc: EngineService) => void) | null = null;
 let sharedSocketCount = 0;
 let sharedQuiesced = false;
@@ -2024,13 +2030,12 @@ const coreWebUis = new Map<string, WebUIContext>();
 function coreWebUiOf(
 	clientId: string,
 	send?: (msg: ServerMessage) => void,
-	context?: { activeConversationId: () => string | null; isConversationAlive: (convId: string) => boolean },
+	context?: { activeConversationId: () => string | null },
 ): WebUIContext {
 	const existing = coreWebUis.get(clientId);
 	if (existing) return existing;
 	const created = new WebUIContext((msg) => send?.(msg), {
 		activeConversationId: context?.activeConversationId ?? (() => null),
-		isConversationAlive: context?.isConversationAlive ?? (() => true),
 	});
 	coreWebUis.set(clientId, created);
 	return created;
@@ -2052,11 +2057,29 @@ function engineHolders(): EngineHolder[] {
 	add("opencode", opencodeServiceInstance);
 	add("dsh", dshServiceInstance);
 	add("durable", durableServiceInstance);
+	add("keel", keelServiceInstance);
 	return list;
 }
 
 function activeEngines(): EngineService[] {
 	return engineHolders().map((h) => h.service);
+}
+
+/** 汇总所有活跃引擎在同一工作目录的并行运行对话（供 UI 并行提醒与 AI 认领简报跨引擎共用）。 */
+function allParallelProjectPeers(
+	cwd: string,
+	excludeConvId?: string,
+	excludeClientId?: string,
+	skipService?: EngineService | null,
+): Array<{ title: string; isSubagent?: boolean; sameClient?: boolean }> {
+	if (!cwd) return [];
+	const out: Array<{ title: string; isSubagent?: boolean; sameClient?: boolean }> = [];
+	for (const svc of activeEngines()) {
+		if (skipService && svc === skipService) continue;
+		const peers = svc.listParallelProjectPeers?.(cwd, excludeConvId, excludeClientId);
+		if (peers?.length) out.push(...peers);
+	}
+	return out;
 }
 
 /**
@@ -2178,6 +2201,22 @@ function ensureEngine(engine: EngineId): EngineService {
 			wireEngineHooks?.(durableServiceInstance);
 		}
 		return durableServiceInstance;
+	}
+	if (engine === "keel") {
+		if (!keelServiceInstance) {
+			keelServiceInstance = new KeelAgentService({
+				cwd: CWD,
+				dataDir: DATA_DIR,
+				agentDir: getAgentDir(),
+				stateStore: sharedStateStore,
+				backgroundTasks,
+				internalMcpUrl: getInternalMcpUrl,
+			});
+			for (let i = 0; i < sharedSocketCount; i++) keelServiceInstance.noteSocketOpen();
+			if (sharedQuiesced) keelServiceInstance.quiesce();
+			wireEngineHooks?.(keelServiceInstance);
+		}
+		return keelServiceInstance;
 	}
 	if (engine === "claude") {
 		if (!claudeServiceInstance) {
@@ -2347,6 +2386,8 @@ function ensureEngine(engine: EngineId): EngineService {
 			toolInfo: (sinks) => createCoreToolInfoAdapter(sinks),
 			// 随手问：转录摘取与磁盘历史读都在宿主叶子里，内核只解析会话。
 			quickAsk: () => createCoreQuickAskAdapter(),
+			externalParallelPeers: (cwd, excludeConvId, excludeClientId) =>
+				allParallelProjectPeers(cwd, excludeConvId, excludeClientId, piServiceInstance),
 			// UI 桥：装 pi CLI 的进程归宿主，探针真值读宿主环境（`env.piConfigured` / `piAgentInstalled`）。
 			uiBridge: (clientId, send, context) =>
 				coreUiBridges.portOf(clientId, coreWebUiOf(clientId, send, context), () => {
@@ -2400,6 +2441,21 @@ function ensureEngine(engine: EngineId): EngineService {
 						{ cwd: () => cwd, self: () => ({ convId: conversationId, title }), store: () => claimStore },
 						lang as () => ServerLang,
 					),
+				// 认领表的读侧出口：每轮开工前把「这个项目里别人认领了什么 + 当前并行运行者」交给内核，
+				// 追加成请求的最后一条 system 消息。无并行且无他人认领 = 返回 undefined（零上下文开销）。
+				claimReminder:
+					({ clientId, cwd, conversationId, title }) =>
+					(input) => {
+						const parallelOn = sharedStateStore.getSettings(clientId)?.parallelReminderEnabled !== false;
+						const peers = parallelOn ? allParallelProjectPeers(cwd, conversationId, clientId) : [];
+						return claimBriefingText({
+							cwd,
+							self: { convId: conversationId, title },
+							claims: claimStore.list(cwd),
+							peers,
+							touches: () => extractTouches(input.messages as never),
+						});
+					},
 				// 取回被上下文打包层外置的工具输出：objects 目录在 agentDir/sessions 下，路径只有宿主知道。
 				obsRecall: ({ sessionFile }) =>
 					makeObsRecallTool({ sessionsDir: join(getAgentDir(), "sessions"), sessionFile }),
@@ -2421,6 +2477,9 @@ function ensureEngine(engine: EngineId): EngineService {
 					),
 				// 画布流水线编辑：runtime / broadcaster 已在模块里设好，工具只认 dataDir 与 cwd。
 				canvas: ({ cwd, lang }) => makeCanvasTool({ dataDir: DATA_DIR, getCwd: () => cwd }, lang as () => ServerLang),
+				// 引擎自带插件行（DSH profile）：组合树读 dsh 自己的 home，覆盖层写 dataDir；
+				// 「装包」不在这里——`dsh plugin --profile acp add <pkg>` 仍归人（供应链动作）。
+				enginePlugin: ({ lang }) => makeEnginePluginTool({ dataDir: () => DATA_DIR }, lang as () => ServerLang),
 				// 全局持久化记忆：共享进程单例 memoryService，按工作区自动派生 scope，默认联合检索工作区+全局。
 				memory: ({ cwd, conversationId, readOnly }) => {
 					const wsScope = workspaceScopeForCwd(cwd);
@@ -3182,6 +3241,14 @@ wireEngineHooks = (svc: EngineService) => {
 	if ("claimStore" in svc) {
 		(svc as unknown as { claimStore: typeof claimStore }).claimStore = claimStore;
 	}
+	if ("parallelPeersProvider" in svc) {
+		(
+			svc as unknown as {
+				parallelPeersProvider: typeof allParallelProjectPeers;
+			}
+		).parallelPeersProvider = (cwd, excludeConvId, excludeClientId) =>
+			allParallelProjectPeers(cwd, excludeConvId, excludeClientId);
+	}
 };
 for (const s of activeEngines()) wireEngineHooks(s);
 
@@ -3202,6 +3269,7 @@ pluginMgr.conversationProvider = (opts) => {
 		...(opencodeServiceInstance ? ([["opencode", opencodeServiceInstance]] as Array<[EngineId, EngineService]>) : []),
 		...(dshServiceInstance ? ([["dsh", dshServiceInstance]] as Array<[EngineId, EngineService]>) : []),
 		...(durableServiceInstance ? ([["durable", durableServiceInstance]] as Array<[EngineId, EngineService]>) : []),
+		...(keelServiceInstance ? ([["keel", keelServiceInstance]] as Array<[EngineId, EngineService]>) : []),
 	];
 	const snapshots = entries.map(([id, svc]) => {
 		try {
@@ -3531,15 +3599,18 @@ wss.on("connection", (ws) => {
 	};
 
 	const windowTap = new MessageWindowTap(sendRaw, readMessageWindowConfig(process.env));
-	let lastSentPluginsEpoch = -1;
+	let lastSentPluginsSig = "";
 	/**
 	 * 本连接的投递入口。返回 false = 这一帧没送到（视图切换过滤 / 背压），
 	 * 出帧闸据此不把它记成已送达（issue #965）。
 	 */
 	const send = (msg: ServerMessage): boolean | void => {
 		if (msg.type === "plugins") {
-			if (msg.epoch === lastSentPluginsEpoch) return true;
-			lastSentPluginsEpoch = msg.epoch;
+			// `epoch` 只随重载/授权递增，ui.update/patch/settings 推送不会改 epoch；
+			// 按 epoch+负载快照去重，避免把运行时 UI 更新（如底栏徽标刷新）误吞掉。
+			const sig = `${msg.epoch}:${JSON.stringify(msg.plugins)}`;
+			if (sig === lastSentPluginsSig) return true;
+			lastSentPluginsSig = sig;
 		}
 		if (
 			clientId &&
@@ -3609,17 +3680,19 @@ wss.on("connection", (ws) => {
 							? "codex"
 							: msg.engine === "durable"
 								? "durable"
-								: msg.engine === "claude"
-									? "claude"
-									: msg.engine === "pi"
-										? "pi"
-										: null;
+								: msg.engine === "keel"
+									? "keel"
+									: msg.engine === "claude"
+										? "claude"
+										: msg.engine === "pi"
+											? "pi"
+											: null;
 		if (!targetEngine) {
 			send({
 				type: "notice",
 				level: "error",
-				text: `无效的引擎类型：${String(msg.engine)}（仅支持 pi / codex / claude / agy / opencode / dsh / durable）`,
-				textEn: `Invalid engine "${String(msg.engine)}" (supported: pi, codex, claude, agy, opencode, dsh, durable)`,
+				text: `无效的引擎类型：${String(msg.engine)}（仅支持 pi / keel / codex / claude / agy / opencode / dsh / durable）`,
+				textEn: `Invalid engine "${String(msg.engine)}" (supported: pi, keel, codex, claude, agy, opencode, dsh, durable)`,
 			});
 			return;
 		}
@@ -3756,6 +3829,12 @@ wss.on("connection", (ws) => {
 						"info",
 						"已热切换至 Pi Durable 引擎（其他引擎后台会话保持运行，可随时切回）",
 						"Switched to Pi Durable engine in-place (other background conversations keep running)",
+					);
+				} else if (targetEngine === "keel") {
+					newCs.emitNotice(
+						"info",
+						"已热切换至 Keel 独立引擎（其他引擎后台会话保持运行，可随时切回）",
+						"Switched to Keel engine in-place (other background conversations keep running)",
 					);
 				} else {
 					newCs.emitNotice(
@@ -4635,7 +4714,7 @@ wss.on("connection", (ws) => {
 				broker = new MultiEngineBroker({
 					clientId: cid,
 					initialEngine: resolveClientEngine(cid),
-					allEngines: ["pi", "claude", "codex", "agy", "opencode", "dsh", "durable"],
+					allEngines: ["pi", "keel", "claude", "codex", "agy", "opencode", "dsh", "durable"],
 					ensureEngine,
 					probeEngine: (engine, force) => probeEngine(engine, force, { skipUpdateCheck: true }),
 					send,

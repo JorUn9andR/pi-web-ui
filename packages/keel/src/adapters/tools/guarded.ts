@@ -77,6 +77,24 @@ export function withBashAbortHandle(
 }
 
 /**
+ * 「写盘前先认领」的提示词单源：`edit` / `write` 是模型真正动手改文件的那个点，认领表的触发点
+ * 只能长在这里——`claim_files` 自己的 snippet 只说得清「有这个工具」，不说「什么时候轮到它」。
+ *
+ * 为什么归内核而不是宿主：这两个工具的定义在内核（`createGuardedBuiltinTools`），宿主插不进
+ * `promptGuidelines`；而 `claim_files` 工具本体在宿主（`server/claim-files-tool.ts`）——
+ * 两边共用一个工作目录、同一张认领表，文案却必须各说各的那一半，所以只共享一个常量。
+ */
+export const PARALLEL_CLAIM_EDIT_GUIDELINE =
+	"In a shared project, claim the paths you are about to write (claim_files) so a parallel run can steer around you";
+
+/** 给写盘类工具补上「先认领」一条（已有的 guidelines 原样保留、顺序不动）。 */
+function withClaimGuidance<T extends { promptGuidelines?: readonly string[] }>(def: T): T {
+	const existing = Array.isArray(def.promptGuidelines) ? def.promptGuidelines : [];
+	if (existing.includes(PARALLEL_CLAIM_EDIT_GUIDELINE)) return def;
+	return { ...def, promptGuidelines: [...existing, PARALLEL_CLAIM_EDIT_GUIDELINE] } as T;
+}
+
+/**
  * 内置 `bash` / `edit` 在 SDK 里是直接执行、没有审批钩子的（审批只能长在工具定义里）。
  * 这里用 SDK 自己的定义工厂重建同名工具，再过 `withToolGuard` 的审批闸，
  * 由 `customTools` 覆盖内置同名项（SDK 的 definitionRegistry 是 `set(name, …)`，自定义后写覆盖内置）。
@@ -186,11 +204,12 @@ export function createGuardedBuiltinTools(
 			return await baseBash.execute(toolCallId, params as never, signal, onUpdate, ctx);
 		},
 	};
-	const write = createWriteToolDefinition(
-		options.cwd,
-		remoteOps ? { operations: remoteOps.write as never } : undefined,
+	const write = withClaimGuidance(
+		createWriteToolDefinition(options.cwd, remoteOps ? { operations: remoteOps.write as never } : undefined),
 	);
-	const edit = createEditToolDefinition(options.cwd, remoteOps ? { operations: remoteOps.edit as never } : undefined);
+	const edit = withClaimGuidance(
+		createEditToolDefinition(options.cwd, remoteOps ? { operations: remoteOps.edit as never } : undefined),
+	);
 	// 插件守卫只在宿主装了 `toolGuard` 时才包一层：没装 = 连包装都不加（不为「空守卫」付一层 await）。
 	const guard = options.guard ? makeLateToolGuard(options.guard) : undefined;
 	const common = {

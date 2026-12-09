@@ -282,6 +282,21 @@ describe("serializeMessage: assistant thinking 与 custom details 的体积闸�
 		expect(msg?.content[0]).toEqual({ type: "thinking", thinking: "短思维链" });
 	});
 
+	it("已结束消息中的空/空白 thinking 块会被过滤，避免对话结束后多出空思考胶囊", () => {
+		const msg = serializeMessage(
+			{
+				role: "assistant",
+				content: [
+					{ type: "text", text: "需要我审一遍代码 / 合入吗？" },
+					{ type: "thinking", thinking: "   \n" },
+				],
+				timestamp: 1,
+			} as unknown as Parameters<typeof serializeMessage>[0],
+			0,
+		);
+		expect(msg?.content).toEqual([{ type: "text", text: "需要我审一遍代码 / 合入吗？", truncated: false }]);
+	});
+
 	it("custom details 超 TOOL_DETAILS_CAP → 整丢（与 toolResult details 同一口径）", () => {
 		const msg = serializeMessage(
 			{

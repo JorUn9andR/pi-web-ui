@@ -24,11 +24,10 @@ function isEmptyPlainObject(value: unknown): boolean {
 
 /**
  * 入参**值**是否值得落盘/展示。
- * `undefined`（引擎没给参数）与空对象/空数组/`null` 一律算没有。
+ * `undefined`（引擎没给参数）与空对象/空数组/`null`（含序列化后等价于 `{}` 的对象，如 `{ a: undefined }`）一律算没有。
  */
 export function hasToolArguments(args: unknown): boolean {
-	if (args === undefined || args === null) return false;
-	return !isEmptyPlainObject(args);
+	return formatToolArgumentsText(args, { pretty: false }) !== undefined;
 }
 
 /**
@@ -37,8 +36,10 @@ export function hasToolArguments(args: unknown): boolean {
  * `pretty` 默认缩进 2 空格（聊天里直接可读）；pi 侧沿用紧凑格式以免改变既有转录形态。
  */
 export function formatToolArgumentsText(args: unknown, opts: { pretty?: boolean } = {}): string | undefined {
-	if (!hasToolArguments(args)) return undefined;
-	return opts.pretty === false ? JSON.stringify(args) : JSON.stringify(args, null, 2);
+	if (args === undefined || args === null || isEmptyPlainObject(args)) return undefined;
+	const text = opts.pretty === false ? JSON.stringify(args) : JSON.stringify(args, null, 2);
+	// 对 `JSON.stringify` 结果再用同一消费者判定兜底（覆盖 `{ a: undefined }`、自定义 `toJSON()` 等）。
+	return hasToolArgumentsText(text) ? text : undefined;
 }
 
 /**

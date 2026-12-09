@@ -137,33 +137,40 @@ function serializeAssistantContent(
 	content: Extract<AgentMessage, { role: "assistant" }>["content"],
 	streaming = false,
 ): UiContentBlock[] {
-	return content.map((b) => {
+	return content.flatMap((b, idx): UiContentBlock[] => {
 		if (b.type === "text") {
 			const cleaned = stripMarkers(b.text, { stripTrailingIncomplete: streaming });
 			const { text, truncated } = truncate(cleaned, TEXT_CAP);
-			return { type: "text", text, truncated };
+			return [{ type: "text", text, truncated }];
 		}
 		if (b.type === "thinking") {
-			const { text } = truncate(b.thinking, TEXT_CAP);
-			return { type: "thinking", thinking: text };
+			const raw = typeof b.thinking === "string" ? b.thinking : "";
+			// 已结束或非末尾的空思考块（如仅带签名的尾块）不再下发，避免对话结束后多出空思考胶囊
+			if (!raw.trim() && !(streaming && idx === content.length - 1)) {
+				return [];
+			}
+			const { text } = truncate(raw, TEXT_CAP);
+			return [{ type: "thinking", thinking: text }];
 		}
 		if (b.type === "toolCall") {
 			// 没有入参（`undefined` / `{}` / `[]`）就不写 `argumentsText`：生产者口径单源在
 			// `tool-args-text.ts`，与消费侧 `hasToolArgumentsText` 成对（#1136）。
 			const text = formatToolArgumentsText(b.arguments, { pretty: false });
 			if (text === undefined) {
-				return { type: "toolCall", id: b.id, name: b.name };
+				return [{ type: "toolCall", id: b.id, name: b.name }];
 			}
 			const capped = truncate(text, ARGS_CAP);
-			return {
-				type: "toolCall",
-				id: b.id,
-				name: b.name,
-				argumentsText: capped.text,
-				argumentsTruncated: capped.truncated,
-			};
+			return [
+				{
+					type: "toolCall",
+					id: b.id,
+					name: b.name,
+					argumentsText: capped.text,
+					argumentsTruncated: capped.truncated,
+				},
+			];
 		}
-		return { type: "unknown", ...(b as unknown as Record<string, unknown>) };
+		return [{ type: "unknown", ...(b as unknown as Record<string, unknown>) }];
 	});
 }
 

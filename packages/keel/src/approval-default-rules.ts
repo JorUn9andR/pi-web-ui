@@ -1,6 +1,6 @@
 import type { ApprovalRule } from "./approval-rules.js";
 import { PHONE_APPROVAL_GROUPS, phoneOpRulePattern } from "./phone-approval.js";
-import { PHONE_TOOL_NAME, WORKTREE_TOOL_NAME } from "./tool-catalog.js";
+import { PHONE_TOOL_NAME, WORKTREE_TOOL_NAME, ENGINE_PLUGIN_TOOL_NAME } from "./tool-catalog.js";
 
 /** 手机操控档（#902）：按 `PHONE_APPROVAL_GROUPS` 逐档生成 ask 规则；读屏档不建规则（默认不拦截）。 */
 const PHONE_CONTROL_RULES: ApprovalRule[] = PHONE_APPROVAL_GROUPS.map((group) => ({
@@ -207,4 +207,20 @@ export const DEFAULT_APPROVAL_RULES: ApprovalRule[] = [
 		builtin: true,
 	},
 	...PHONE_CONTROL_RULES,
+	{
+		// 改引擎插件行的开关 = 改引擎的装配；模型能自己干，但得先问一句。
+		id: "builtin.engine-plugin.toggle",
+		enabled: true,
+		tools: [ENGINE_PLUGIN_TOOL_NAME],
+		field: "params",
+		match: "regex",
+		value: '"action"\\s*:\\s*"(?:enable|disable|clear)"',
+		action: "ask",
+		label: "改引擎插件行开关",
+		labelEn: "Toggle engine plugin rows",
+		reason: "模型要改写引擎自带的插件行开关（写在我们的覆盖层，不动用户配置）",
+		reasonEn: "The model wants to rewrite engine plugin row switches (our overlay only; user config untouched)",
+		categoryId: "engine.plugin",
+		builtin: true,
+	},
 ];

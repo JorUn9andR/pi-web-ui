@@ -45,7 +45,7 @@ import { sessionHostToolsOf } from "./session-tool-mounts.js";
 import { formatPlanSummary } from "../domains/goals/plan-store.js";
 import type { CommunicationHostBundle } from "./communication-host.js";
 import type { TranscriptClaims } from "./transcript-claims.js";
-import { hostOwnedToolsOf } from "./host-tool-mounts.js";
+import { hostOwnedToolsOf, hostToolMountContext } from "./host-tool-mounts.js";
 import { routePageCall, routePhoneCall } from "./host-call-routing.js";
 export interface EngineSessionDeps {
 	agentDir: string;
@@ -249,6 +249,19 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 			askApproval: askApprovalFor(conv),
 		});
 
+	/**
+	 * 每轮尾部提醒（现在只有一个：并行认领简报）：与 `claim_files` 同一支端口、同一份认领表，
+	 * 挂载条件也跟工具对齐（Bot 执行不参与）。缺端口 = 不挂 `context` 钩子。
+	 */
+	const requestReminderFor = (conv: Conversation) => {
+		const make = deps.hostTools?.claimReminder;
+		if (!make || botFaceOf(conv)) return undefined;
+		return make({
+			...hostToolMountContext({ conv, lang: () => deps.langOf(deps.clientId) }),
+			title: conv.meta.title,
+		});
+	};
+
 	return createRegistry();
 
 	function createRegistry(): SessionRegistry {
@@ -307,6 +320,7 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 			dataDir: deps.stateStore.dataDir,
 			clientId: deps.clientId,
 			claims: deps.claims,
+			requestReminderFor,
 			// 扩展的 UI 上下文：子代理用 headless（dialog 立刻 null、不等浏览器），真对话用浏览器那份。
 			uiContextOf: (conv) =>
 				deps.getFaces().uiBridge?.uiContextFor(conv.meta.kind === "subagent" ? undefined : conv.id),
@@ -561,6 +575,8 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 					m.delete(conversationId);
 				}
 				deps.pluginTools.forget(deps.clientId, conversationId);
+				// 扩展绑定没了 = 它写下的 statuses / widgets 到此为止（回收只有这一个时机，#1130）。
+				deps.getFaces().uiBridge?.releaseConversation?.(conversationId);
 			},
 			onTransferred: (other, sourceId, targetId) => {
 				const src = registryResources.get(other);
@@ -577,6 +593,8 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 					}
 				}
 				src.forgetPluginTools(sourceId);
+				// 同一 context 内的 id 重映射：条目跟着走；跨客户端过户仍拿不到源侧条目（已知缺口）。
+				deps.getFaces().uiBridge?.transferConversation?.(sourceId, targetId);
 			},
 			onSessionFile: (conv, sessionFile) =>
 				bindSessionFileWithNotice(deps.getRuntime().registry, deps.transport, conv, sessionFile),

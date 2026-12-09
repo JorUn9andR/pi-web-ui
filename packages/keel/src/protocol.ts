@@ -2557,7 +2557,16 @@ export interface UiContribution {
 	value?: string;
 	progress?: number;
 	options?: UiSelectOption[];
+	/** `bare` = 宿主只提供遮罩与叠层，弹窗外壳由插件自己画（无标题栏、无默认关闭键）。 */
+	chrome?: UiModalChrome;
+	/**
+	 * 点击该项时改为打开 `modal.dialog` 槽里 id 为该值的条目（而不是切工作区视图）。
+	 * 让「顶栏一个入口 → 弹窗」不必先切页再浮层。
+	 */
+	opens?: string;
 }
+
+export type UiModalChrome = "bare";
 
 export interface UiArrangeOp {
 	id: string;

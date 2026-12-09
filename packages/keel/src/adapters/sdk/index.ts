@@ -6,3 +6,4 @@ export {
 	type OpenSessionPhase,
 } from "./session-opener.js";
 export { readSessionName, renameSessionFile, type RenameSessionFileInput } from "./session-info.js";
+export { createRequestReminderExtension, type RequestReminder } from "./request-reminder.js";

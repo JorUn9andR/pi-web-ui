@@ -54,6 +54,8 @@ import {
 import {
 	findSessionOwnerWithClaims,
 	checkParallelWork,
+	listParallelProjectPeers,
+	type ParallelProjectPeer,
 	chatFromScheduler,
 	releaseSchedulerClient,
 	wakeConversation,
@@ -543,11 +545,23 @@ export class CoreEngine implements EngineService {
 	findSessionOwner(sessionFile: string, excludeClientId?: string) {
 		return findSessionOwnerWithClaims(this.runtimes, this.sockets, this.claims, sessionFile, excludeClientId);
 	}
+	listParallelProjectPeers(cwd: string, excludeConvId?: string, excludeClientId?: string): ParallelProjectPeer[] {
+		return listParallelProjectPeers(this.runtimes, this.sockets, cwd, excludeConvId, excludeClientId);
+	}
 	private checkParallelWork(clientId: string, conv: Conversation | undefined): void {
+		const enabled = this.stateStore.getSettings(clientId)?.parallelReminderEnabled !== false;
+		const externalPeers =
+			enabled && conv?.meta.cwd ? this.options.externalParallelPeers?.(conv.meta.cwd, conv.id, clientId) : undefined;
 		checkParallelWork(
-			{ runtimes: this.runtimes, sockets: this.sockets, deliverTo: (cid, msg) => this.deliverTo(cid, msg) },
+			{
+				runtimes: this.runtimes,
+				sockets: this.sockets,
+				deliverTo: (cid, msg) => this.deliverTo(cid, msg),
+				...(externalPeers ? { externalPeers } : {}),
+			},
 			clientId,
 			conv,
+			enabled,
 		);
 	}
 	private coordination() {

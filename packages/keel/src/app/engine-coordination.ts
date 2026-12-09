@@ -66,41 +66,81 @@ export function findSessionOwnerWithClaims(
 	return findSessionOwner(runtimes, sockets, sessionFile, excludeClientId);
 }
 
+export interface ParallelProjectPeer {
+	clientId: string;
+	convId: string;
+	title: string;
+	isSubagent: boolean;
+	sameClient: boolean;
+}
+
+/**
+ * 列出同一工作目录下正在运行的并行对话（按 `convId` 排除自身，不再按 `clientId` 漏掉同窗口并发）。
+ * 跨客户端仅纳入在线连接；同客户端内的多对话与子代理直接纳入。
+ */
+export function listParallelProjectPeers(
+	runtimes: ReadonlyMap<string, ClientRuntime>,
+	sockets: ReadonlyMap<string, Set<FrameSender>>,
+	targetCwd: string,
+	excludeConvId?: string,
+	excludeClientId?: string,
+): ParallelProjectPeer[] {
+	if (!targetCwd) return [];
+	const targetKey = normalizePathKey(targetCwd);
+	const peers: ParallelProjectPeer[] = [];
+	for (const [cid, rt] of runtimes) {
+		const sameClient = excludeClientId !== undefined && cid === excludeClientId;
+		if (!sameClient && (sockets.get(cid)?.size ?? 0) === 0) continue;
+		for (const other of rt.registry.list()) {
+			if (other.id === excludeConvId) continue;
+			if (!other.meta.cwd || normalizePathKey(other.meta.cwd) !== targetKey || other.phase !== "running") continue;
+			peers.push({
+				clientId: cid,
+				convId: other.id,
+				title: other.meta.title,
+				isSubagent: other.meta.kind === "subagent",
+				sameClient,
+			});
+		}
+	}
+	return peers;
+}
+
 export function checkParallelWork(
 	deps: {
 		runtimes: Map<string, ClientRuntime>;
 		sockets: ReadonlyMap<string, Set<FrameSender>>;
 		deliverTo: (clientId: string, msg: ServerMessage) => void;
+		externalPeers?: Array<{ title: string; isSubagent?: boolean; sameClient?: boolean }>;
 	},
 	clientId: string,
 	conv: Conversation | undefined,
+	enabled = true,
 ): void {
-	if (!conv || !conv.meta.cwd) return;
-	const targetCwd = conv.meta.cwd;
-	const streamingOthers: Array<{ clientId: string; title: string }> = [];
-	for (const [cid, rt] of deps.runtimes) {
-		if (cid === clientId) continue;
-		if ((deps.sockets.get(cid)?.size ?? 0) === 0) continue;
-		for (const other of rt.registry.list()) {
-			if (other.meta.cwd === targetCwd && other.phase === "running") {
-				streamingOthers.push({ clientId: cid, title: other.meta.title });
-				break;
-			}
-		}
-	}
-	if (streamingOthers.length === 0) return;
-	const shown = streamingOthers
-		.map((o) => `另一处「${o.title}」`)
+	if (!enabled || !conv || !conv.meta.cwd) return;
+	const localPeers = listParallelProjectPeers(deps.runtimes, deps.sockets, conv.meta.cwd, conv.id, clientId);
+	const extPeers = deps.externalPeers ?? [];
+	const totalPeers = localPeers.length + extPeers.length;
+	if (totalPeers === 0) return;
+	const shown = [
+		...localPeers.map((o) =>
+			o.sameClient ? (o.isSubagent ? `本窗口子代理「${o.title}」` : `本窗口「${o.title}」`) : `另一处「${o.title}」`,
+		),
+		...extPeers.map((o) => (o.isSubagent ? `另一引擎子代理「${o.title}」` : `另一引擎「${o.title}」`)),
+	]
 		.slice(0, 3)
 		.join("、");
-	const more = streamingOthers.length > 3 ? `等 ${streamingOthers.length} 处` : "";
+	const more = totalPeers > 3 ? `等 ${totalPeers} 处` : "";
 	deps.deliverTo(clientId, {
 		type: "notice",
 		level: "info",
 		text: `同项目并行提醒：${shown}${more}正在同一项目运行。你可以继续（适合改不同文件），改动同一文件前请先确认；拿不准就等它跑完。`,
 		textEn: `Parallel-work notice: ${shown}${more ? " and more" : ""} running in the same project. You may continue (fine for different files); confirm before touching the same files, or wait for it to finish when unsure.`,
 	});
-	for (const other of streamingOthers) {
+	const notifiedClients = new Set<string>();
+	for (const other of localPeers) {
+		if (other.sameClient || notifiedClients.has(other.clientId)) continue;
+		notifiedClients.add(other.clientId);
 		deps.deliverTo(other.clientId, {
 			type: "notice",
 			level: "info",

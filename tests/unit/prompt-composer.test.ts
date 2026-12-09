@@ -366,10 +366,18 @@ describe("READONLY_PROMPT_SOURCES / isReadonlyPromptSource — 只读来源判�
 		for (const s of ["soul", "append"]) {
 			expect(READONLY_PROMPT_SOURCES).not.toContain(s);
 		}
-		// 已下线的来源（guidelines / pi_docs）不得回到在册列表
-		for (const s of ["guidelines", "pi_docs"]) {
-			expect(isKnown(s)).toBe(false);
-		}
+		// 已下线的来源（pi_docs）不得回到在册列表；guidelines 已作为精简行为要求恢复
+		expect(isKnown("pi_docs")).toBe(false);
+		expect(isKnown("guidelines")).toBe(true);
+	});
+
+	it("guidelines 只在启用 claim_files 时输出声明要求，未启用时返回空串", () => {
+		const withClaim = resolveSectionTexts(inputs({ selectedTools: ["read", "edit", "claim_files"] }));
+		expect(withClaim.guidelines).toContain("Guidelines:");
+		expect(withClaim.guidelines).toContain("claim_files");
+
+		const withoutClaim = resolveSectionTexts(inputs({ selectedTools: ["read", "edit"] }));
+		expect(withoutClaim.guidelines).toBe("");
 	});
 
 	it("isReadonlyPromptSource 判定正确", () => {

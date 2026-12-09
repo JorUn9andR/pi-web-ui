@@ -37,7 +37,8 @@ describe("生产者：没有入参就不写 argumentsText", () => {
 
 	it("hasToolArguments 与格式化同口径", () => {
 		expect(hasToolArguments({})).toBe(false);
-		expect(hasToolArguments({ a: undefined })).toBe(true);
+		expect(hasToolArguments({ a: undefined })).toBe(false);
+		expect(hasToolArguments({ toJSON: () => ({}) })).toBe(false);
 		expect(hasToolArguments("text")).toBe(true);
 	});
 });
@@ -58,7 +59,17 @@ describe("消费者：空形态不渲染，半截 JSON 不消失", () => {
 
 describe("生产者与消费者互补：不会出现「写了却不显示」或「没写却显示」", () => {
 	it("同一组入参在两个方向上都一致", () => {
-		const cases: unknown[] = [{}, [], [], undefined, null, { a: 1 }, [1], { n: 0 }];
+		const cases: unknown[] = [
+			{},
+			{ a: undefined },
+			{ toJSON: () => ({}) },
+			[],
+			undefined,
+			null,
+			{ a: 1 },
+			[1],
+			{ n: 0 },
+		];
 		for (const args of cases) {
 			const text = formatToolArgumentsText(args);
 			expect(hasToolArgumentsText(text), JSON.stringify(args)).toBe(hasToolArguments(args));

@@ -185,6 +185,14 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 		offHintKey: "mcpManageOffHint",
 	},
 	{
+		// 改引擎自带的插件行（当前只有 DSH profile）：默认关——等于允许模型动引擎的装配配置。
+		name: toolNames.ENGINE_PLUGIN_TOOL_NAME,
+		group: "other",
+		defaultOn: false,
+		descKey: "enginePluginEnabledDesc",
+		offHintKey: "enginePluginOffHint",
+	},
+	{
 		name: toolNames.SANDBOX_TOOL_NAME,
 		group: "other",
 		defaultOn: false,

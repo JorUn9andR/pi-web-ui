@@ -53,6 +53,8 @@ export const OBS_RECALL_TOOL_NAME = "obs_recall";
 export const PATCH_TOOL_NAME = "patch";
 export const LSP_TOOL_NAME = "lsp";
 export const MCP_MANAGE_TOOL_NAME = "mcp_manage";
+/** 引擎自带的插件体系（当前只有 DSH 的 profile 行）：列出 / 启停，安装仍由人来。 */
+export const ENGINE_PLUGIN_TOOL_NAME = "engine_plugin";
 export const SANDBOX_TOOL_NAME = "sandbox";
 export const WORKTREE_TOOL_NAME = "worktree";
 export const DEVICE_COLLAB_TOOL_NAME = "device_collab";
