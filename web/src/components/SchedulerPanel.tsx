@@ -240,6 +240,9 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 	const t = useT();
 	const projects = useAppField("projects") ?? [];
 	const [draft, setDraft] = useState<Draft | null>(null);
+	// 编辑弹窗自己也是叠栈里的一层：面板住在设置弹窗里，弹窗还得再往上开目录选择器，
+	// 写死 z-index 只能二选一（要么压住设置、要么被选择器压住）。
+	const draftZIndex = useOverlayZIndex(Boolean(draft));
 	const [pathPickerOpen, setPathPickerOpen] = useState(false);
 	const [isNew, setIsNew] = useState(false);
 	const [graphs, setGraphs] = useState<CanvasGraphSummary[]>([]);
@@ -467,7 +470,11 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 			{draft &&
 				typeof document !== "undefined" &&
 				createPortal(
-					<div className="modal-backdrop scheduler-modal-backdrop" onClick={() => setDraft(null)}>
+					<div
+						className="modal-backdrop scheduler-modal-backdrop"
+						style={{ zIndex: draftZIndex }}
+						onClick={() => setDraft(null)}
+					>
 						<div className="modal scheduler-modal" onClick={(e) => e.stopPropagation()}>
 							<div className="modal-head">
 								<div className="scheduler-head-icon">

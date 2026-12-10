@@ -175,6 +175,16 @@ describe("浮层层级的样式契约", () => {
 				pattern: /useOverlayZIndex\(/,
 				why: "审批是打断式浮层，必须盖住已打开的预览",
 			},
+			{
+				file: join(SRC_DIR, "components", "DirectoryBrowser.tsx"),
+				pattern: /useOverlayZIndex\(\)/,
+				why: "目录选择器会从定时任务编辑弹窗 / 设置里的 Bot 编辑 / 画布节点抽屉里打开，写死 200 会被弹窗盖住",
+			},
+			{
+				file: join(SRC_DIR, "components", "SchedulerPanel.tsx"),
+				pattern: /useOverlayZIndex\(Boolean\(draft\)\)/,
+				why: "定时任务编辑弹窗住在设置弹窗里，又要再开目录选择器",
+			},
 		];
 		for (const { file, pattern, why } of expectations) {
 			expect(pattern.test(readText(file)), `${file} 未接入叠栈：${why}`).toBe(true);
