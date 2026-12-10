@@ -311,6 +311,25 @@ export abstract class EngineSeatService implements EngineService {
 				return { ok: false, error: error instanceof Error ? error.message : String(error) };
 			}
 		}
+		// 没有席位持有不算「对话不存在」：通用引擎的会话存在 store 里，按 cwd 载入就能续上
+		//（`UniversalSession` 构造 / `setCwd` 会 listConversations，驱动侧再 `resumeSession`）。
+		// 这样「任务自己的对话」在引擎重启后仍然「有就用」，而不是每次新建一条。
+		const cwd = String(opts?.cwd ?? "").trim();
+		if (cwd) {
+			const safe = String(opts?.taskId ?? "task").replace(/[^A-Za-z0-9_-]/g, "") || "task";
+			const clientId = `scheduler:wake-${safe}`;
+			try {
+				const cs = await this.attach(clientId, () => {});
+				if (cs.cwd !== cwd) await cs.setCwd(cwd);
+				const session = this.sessions.get(clientId);
+				if (session?.heldConversations().some((c) => c.id === conversationId)) {
+					await session.wakeConversation(conversationId, text);
+					return { ok: true, conversationId };
+				}
+			} catch (error) {
+				return { ok: false, error: error instanceof Error ? error.message : String(error) };
+			}
+		}
 		return undefined;
 	}
 

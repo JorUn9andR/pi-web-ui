@@ -82,6 +82,28 @@ describe("通用引擎的定时任务唤醒（#1112）", () => {
 		await service.disposeAll();
 	});
 
+	it("引擎重启后仍能投回任务自己的对话（按 cwd 载入 store 并恢复驱动会话）", async () => {
+		const first = makeService();
+		const res = await first.service.chatFromScheduler({
+			id: "job-10",
+			name: "巡检",
+			cwd: dir,
+			prompt: "[定时任务 巡检] 检查构建",
+		});
+		expect(res.ok, res.error).toBe(true);
+		await first.service.disposeAll();
+
+		// 「重启」：同一份 dataDir / agentDir 新建一个引擎席位，内存里没有任何会话。
+		const restarted = makeService();
+		const receipt = await restarted.service.wakeConversation(res.conversationId!, "[定时任务 巡检] 继续", {
+			cwd: dir,
+			taskId: "job-10",
+		});
+		expect(receipt?.ok, receipt?.error).toBe(true);
+		expect(restarted.prompts).toContain("[定时任务 巡检] 继续");
+		await restarted.service.disposeAll();
+	});
+
 	it("对话不在内存里就不接：返回 undefined，交给上层如实转后台执行", async () => {
 		const { service, prompts } = makeService();
 		await service.attach("u1", () => {});
