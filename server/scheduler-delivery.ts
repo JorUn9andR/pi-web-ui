@@ -151,12 +151,27 @@ export async function deliverScheduledRun(
 			ok: r.ok,
 			...(r.conversationId ? { conversationId: r.conversationId } : {}),
 			...(r.sessionFile ? { sessionFile: r.sessionFile } : {}),
-			// 成功但没投回原对话时也记原因：面板会把 error 原样跟在状态后面（「成功 · 已转后台执行：…」）。
-			...(r.error ? { error: r.error } : why ? { error: `已转后台执行：${why}` } : {}),
+			// 成功但没投回原对话时也记原因：面板会把 error 原样跟在状态后面（「成功 · 已转任务对话：…」）。
+			...(r.error ? { error: r.error } : why ? { error: `已转任务对话：${why}` } : {}),
 		};
 	};
 
+	// 可选：每次运行新建一条对话。不投旧地址、也不复用任务自己的那条（地址由运行记录承载）。
+	if (task.newConversationPerRun) return headless();
+
 	if (!hasConversationAddress(task)) {
+		if (task.ownConversation) {
+			// 任务还没有自己的对话：第一次运行就建一条正常对话，结果留在里面（地址由执行器记住）。
+			const first = await headless();
+			if (first.ok) {
+				host.notice(
+					"info",
+					`定时任务「${name}」已建好任务对话：报告就留在那条对话里，之后每次都在同一条里继续（可从历史或任务面板打开）。`,
+					`Scheduled task "${name}" now has its own conversation; the report stays there and later runs continue in the same one (open it from History or the Scheduled tasks panel).`,
+				);
+			}
+			return first;
+		}
 		// 创建时没拿到对话（老任务 / 引擎没有对话上下文）：本来就是无头任务，不是降级。
 		return headless();
 	}
@@ -199,12 +214,22 @@ export async function deliverScheduledRun(
 		};
 	}
 
-	// 目标不可达：说清原因，然后后台执行。**不改绑**——下次触发仍然先找原对话。
+	// 目标不可达：说清原因，然后继续跑。
 	const why = receipt.error ?? "原对话不可用";
+	if (task.ownConversation) {
+		// 任务自己的对话没了（转录被删/项目搬走）：按「没有就新建」重建一条，并改绑到新的那条。
+		host.notice(
+			"warning",
+			`定时任务「${name}」的任务对话不在了（${why}），已新建一条继续；之后都会落在新的这条里。`,
+			`Scheduled task "${name}": its own conversation is gone (${why}); a new one was created and will be reused from now on.`,
+		);
+		return headless(why);
+	}
+	// 用户的对话**绝不改绑**——下次触发仍然先找原对话（#959）。
 	host.notice(
 		"warning",
-		`定时任务「${name}」没能投递到原对话（${why}），本次已转后台执行；任务绑定不变，报告可在「定时任务」面板的调度历史里查看。`,
-		`Scheduled task "${name}" could not reach its original conversation (${why}); this run went headless instead. The binding is unchanged and the report is in the Scheduled tasks panel history.`,
+		`定时任务「${name}」没能投递到原对话（${why}），本次改在任务对话里执行；任务绑定不变，报告可在「定时任务」面板的调度历史里查看。`,
+		`Scheduled task "${name}" could not reach its original conversation (${why}); this run ran in the task conversation instead. The binding is unchanged and the report is in the Scheduled tasks panel history.`,
 	);
 	return headless(why);
 }

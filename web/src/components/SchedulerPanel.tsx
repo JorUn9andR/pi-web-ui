@@ -24,7 +24,7 @@ import type {
 } from "../types";
 import { searchCanvasMentions } from "../canvas-mentions";
 import { useT } from "../i18n";
-import { appSend, useAppField } from "../app-globals";
+import { appSend, useAppField, useEngineStatuses } from "../app-globals";
 import { requestJson } from "../api-client";
 import { THINKING_VALUES } from "../thinking-levels";
 import { useEscapeKey } from "../shortcut-stack";
@@ -123,6 +123,10 @@ export interface Draft {
 	thinkingLevel: string;
 	botId: string;
 	catchUp: boolean;
+	/** 每次运行都新建一条对话（默认关闭 = 有就复用、没有就新建）。 */
+	newConversationPerRun: boolean;
+	/** 用哪个引擎跑（缺省 pi）。 */
+	engine: string;
 }
 
 export function blankDraft(cwd: string): Draft {
@@ -142,6 +146,8 @@ export function blankDraft(cwd: string): Draft {
 		thinkingLevel: "",
 		botId: "",
 		catchUp: false,
+		newConversationPerRun: false,
+		engine: "pi",
 	};
 }
 
@@ -163,6 +169,8 @@ export function draftFromTask(t: SchedulerTaskView): Draft {
 		thinkingLevel: t.thinkingLevel,
 		botId: t.botId ?? "",
 		catchUp: t.catchUp === "once",
+		newConversationPerRun: t.newConversationPerRun === true,
+		engine: t.engine || "pi",
 	};
 }
 
@@ -174,7 +182,10 @@ export function canSaveDraft(draft: Draft, graphs: CanvasGraphSummary[], loading
 	);
 }
 
-export function taskInputFromDraft(draft: Draft): SchedulerTaskInput {
+/** 面板会带上「每次新建对话」这个扩展字段；协议输入不为此多一行（服务端输入类型本来就有它）。 */
+export type SchedulerDraftInput = SchedulerTaskInput & { newConversationPerRun?: boolean };
+
+export function taskInputFromDraft(draft: Draft): SchedulerDraftInput {
 	return {
 		...(draft.id ? { id: draft.id } : {}),
 		target: draft.target,
@@ -193,6 +204,8 @@ export function taskInputFromDraft(draft: Draft): SchedulerTaskInput {
 			? { thinkingLevel: draft.thinkingLevel.trim() }
 			: {}),
 		...(draft.target === "conversation" && draft.botId.trim() ? { botId: draft.botId.trim() } : {}),
+		newConversationPerRun: draft.newConversationPerRun,
+		engine: draft.engine.trim() || "pi",
 		catchUp: draft.catchUp ? "once" : "skip",
 	};
 }
@@ -239,6 +252,9 @@ export function runOpenMessage(taskId: string, run: SchedulerRunInfo) {
 export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 	const t = useT();
 	const projects = useAppField("projects") ?? [];
+	// 可选执行引擎：pi 恒在（默认），其余按宿主的引擎状态列出来（未安装的也能选，运行时如实报错）。
+	const engineStatuses = useEngineStatuses();
+	const engineIds = ["pi", ...engineStatuses.map((e) => e.id).filter((id) => id !== "pi")];
 	const [draft, setDraft] = useState<Draft | null>(null);
 	// 编辑弹窗自己也是叠栈里的一层：面板住在设置弹窗里，弹窗还得再往上开目录选择器，
 	// 写死 z-index 只能二选一（要么压住设置、要么被选择器压住）。
@@ -385,6 +401,23 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 								{task.history.length > 1 && (
 									<button type="button" className="scheduler-link" onClick={() => toggleHistory(task.id)}>
 										{t("schedulerHistory")} ({task.history.length})
+									</button>
+								)}
+								{task.sessionFile && !task.newConversationPerRun && (
+									<button
+										type="button"
+										className="scheduler-link"
+										title={t("schedulerOpenConversationTip")}
+										onClick={() =>
+											appSend({
+												type: "open_scheduled_conversation",
+												taskId: task.id,
+												...(task.conversationId ? { conversationId: task.conversationId } : {}),
+												sessionFile: task.sessionFile,
+											})
+										}
+									>
+										<FiMessageSquare /> {t("schedulerOpenConversation")}
 									</button>
 								)}
 								{viewableRun(task) && (
@@ -560,6 +593,39 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 											</div>
 										</div>
 									</div>
+
+									{draft.target === "conversation" && (
+										<div className="scheduler-field">
+											<label className="scheduler-field-label">{t("schedulerEngineLabel")}</label>
+											<select
+												className="set-select"
+												aria-label={t("schedulerEngineLabel")}
+												value={draft.engine}
+												onChange={(e) => setDraft({ ...draft, engine: e.target.value })}
+											>
+												{!engineIds.includes(draft.engine.trim() || "pi") && (
+													<option value={draft.engine}>{draft.engine || "pi"}</option>
+												)}
+												{engineIds.map((id) => (
+													<option key={id} value={id}>
+														{id}
+													</option>
+												))}
+											</select>
+										</div>
+									)}
+
+									{draft.target === "conversation" && (
+										<label className="scheduler-check">
+											<input
+												type="checkbox"
+												checked={draft.newConversationPerRun}
+												onChange={(e) => setDraft({ ...draft, newConversationPerRun: e.target.checked })}
+											/>
+											<span>{t("schedulerNewConversation")}</span>
+											<span className="scheduler-check-hint">{t("schedulerNewConversationHint")}</span>
+										</label>
+									)}
 
 									{draft.target === "conversation" && (
 										<div className="scheduler-field" style={{ marginTop: 2 }}>

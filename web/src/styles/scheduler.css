@@ -518,3 +518,26 @@
 		display: none;
 	}
 }
+
+/* 「每次运行新建对话」：一行开关 + 一句边界说明（复用 `.scheduler-field` 的间距节奏）。 */
+.scheduler-check {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-top: 10px;
+	font-size: var(--fs-12);
+	color: var(--text);
+	cursor: pointer;
+	user-select: none;
+}
+.scheduler-check input {
+	width: 14px;
+	height: 14px;
+	margin: 0;
+	cursor: pointer;
+	accent-color: var(--accent);
+}
+.scheduler-check-hint {
+	color: var(--muted);
+	font-size: var(--fs-11);
+}

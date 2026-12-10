@@ -13,7 +13,7 @@
  *
  * 边界：本类只管**席位**（谁开着、算不算静默、能不能接管），不碰单条对话的状态机（那在 `UniversalSession`）。
  */
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { PlanStore } from "../../packages/keel/src/domains/goals/plan-store.js";
 import type { DispatchSession, EngineService } from "../engine-service.js";
@@ -217,6 +217,60 @@ export abstract class EngineSeatService implements EngineService {
 			if (conv) return { cwd: conv.cwd ?? this.cwd };
 		}
 		return undefined;
+	}
+
+	/**
+	 * 定时任务在这个引擎里跑一轮（无头）：建一条正常对话、跑完整一轮、结果留在里面。
+	 *
+	 * 与 pi 的 `chatFromScheduler` 同契约：返回落点（`conversationId` / `sessionFile`），
+	 * 由调度执行器决定要不要记住地址。差别只有一处：通用引擎的持久地址就是对话 id。
+	 */
+	async chatFromScheduler(task: {
+		id: string;
+		name?: string;
+		cwd: string;
+		prompt: string;
+		model?: string;
+		thinkingLevel?: string;
+	}): Promise<{ ok: boolean; conversationId?: string; sessionFile?: string; error?: string }> {
+		const text = String(task.prompt ?? "");
+		if (!text.trim()) return { ok: false, error: "触发指令为空" };
+		if (this.quiesced) return { ok: false, error: "服务器正忙（quiesced），请稍后重试" };
+		const cwd = String(task.cwd ?? "").trim();
+		try {
+			if (!cwd || !statSync(cwd).isDirectory()) throw new Error("not-a-dir");
+		} catch {
+			return { ok: false, error: `目标项目不存在或不是目录：${cwd || "（空）"}` };
+		}
+		const safe = String(task.id ?? "task").replace(/[^A-Za-z0-9_-]/g, "") || "task";
+		const clientId = `scheduler:${safe}`;
+		try {
+			const cs = await this.attach(clientId, () => {});
+			if (cs.cwd !== cwd) await cs.setCwd(cwd);
+			const model = String(task.model ?? "").trim();
+			if (model) {
+				try {
+					await cs.setModel(model);
+				} catch (err) {
+					return { ok: false, error: `切换模型失败（${model}）：${(err as Error).message}` };
+				}
+			}
+			const thinking = String(task.thinkingLevel ?? "").trim();
+			if (thinking) {
+				try {
+					cs.setThinking(thinking);
+				} catch (err) {
+					return { ok: false, error: `切换思考强度失败（${thinking}）：${(err as Error).message}` };
+				}
+			}
+			// 每次都开一条新的正常对话：通用引擎的会话就是它自己的 id，没有「按转录恢复」这回事。
+			await cs.newChat(undefined, false);
+			const conversationId = this.sessions.get(clientId)?.activeConversationId() ?? "";
+			await cs.prompt(text);
+			return { ok: true, conversationId, sessionFile: conversationId };
+		} catch (error) {
+			return { ok: false, error: error instanceof Error ? error.message : String(error) };
+		}
 	}
 
 	/**

@@ -70,6 +70,25 @@ function recorder(over: Partial<SchedulerDeliveryHost> = {}): Recorder {
 	return rec;
 }
 
+describe("每次运行新建对话", () => {
+	it("打开这个开关就不投旧地址：直接新建一条（地址由运行历史承载）", async () => {
+		const rec = recorder();
+		const result = await deliverScheduledRun(task({ newConversationPerRun: true }), rec.host);
+		expect(result.ok).toBe(true);
+		expect(rec.wakes).toHaveLength(0);
+		expect(rec.headless).toBe(1);
+		// 不算「降级」，不写 error。
+		expect(result.error).toBeUndefined();
+	});
+
+	it("关闭时还是先投原对话（不变）", async () => {
+		const rec = recorder();
+		await deliverScheduledRun(task(), rec.host);
+		expect(rec.wakes).toHaveLength(1);
+		expect(rec.headless).toBe(0);
+	});
+});
+
 describe("hasConversationAddress", () => {
 	it("转录文件或老运行时 id 任一存在即视为有地址", () => {
 		expect(hasConversationAddress({ conversationId: "", sessionFile: "" })).toBe(false);

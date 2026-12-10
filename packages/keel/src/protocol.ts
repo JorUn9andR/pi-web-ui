@@ -3,6 +3,8 @@ import type { PromptAttachment, QueuedPromptAttachment } from "./protocol-attach
 import type { ComposerDraftValue } from "./composer-drafts.js";
 export type { PromptAttachment, QueuedImageRef, QueuedPromptAttachment, TextQuote } from "./protocol-attachments.js";
 import type { BgServer } from "./protocol-background.js";
+import type { SchedulerTaskInput, SchedulerTaskView } from "./protocol-scheduler.js";
+export type { SchedulerRunInfo, SchedulerTaskInput, SchedulerTaskView } from "./protocol-scheduler.js";
 import type { ModelErrorReport } from "./model-error.js";
 import type { ChatDecorationSpec } from "../../../shared/chat-decorations.js";
 import type {
@@ -2158,69 +2160,6 @@ export interface PlanState {
 	 * 只作游标：真值仍是会话转录里的 `plan/update` 事件；游标不在当前分支时缓存判废。
 	 */
 	sourceEntryId?: string;
-}
-
-export interface SchedulerRunInfo {
-	target?: "conversation" | "canvas";
-	graphId?: string;
-	runId?: string;
-	at: number;
-	ok: boolean;
-	durationMs: number;
-	conversationId?: string;
-	/** 本次运行落盘的会话文件：持有方没了（服务重启/对话被回收）也能按文件打开历史 */
-	sessionFile?: string;
-	error?: string;
-	manual?: boolean;
-}
-
-export interface SchedulerTaskInput {
-	target?: "conversation" | "canvas";
-	graphId?: string;
-	id?: string;
-	name?: string;
-	description?: string;
-	cwd?: string;
-	kind?: "cron" | "interval";
-	spec?: string | number;
-	prompt?: string;
-	/** 任务材料指针（工作区相对路径），每次执行时归一 + 清单化 */
-	materials?: string[];
-	enabled?: boolean;
-	model?: string;
-	thinkingLevel?: string;
-	catchUp?: "skip" | "once";
-	conversationId?: string;
-	sessionFile?: string;
-	botId?: string;
-	oneShot?: boolean;
-}
-
-export interface SchedulerTaskView {
-	target?: "conversation" | "canvas";
-	graphId?: string;
-	id: string;
-	name: string;
-	description: string;
-	cwd: string;
-	kind: "cron" | "interval";
-	spec: string;
-	prompt: string;
-	materials?: string[];
-	enabled: boolean;
-	model: string;
-	thinkingLevel: string;
-	catchUp: "skip" | "once";
-	conversationId: string;
-	sessionFile: string;
-	botId?: string;
-	oneShot: boolean;
-	createdAt: number;
-	updatedAt: number;
-	nextFire: number | null;
-	lastRun: SchedulerRunInfo | null;
-	history: SchedulerRunInfo[];
-	running: boolean;
 }
 
 export interface FileSearchResult {

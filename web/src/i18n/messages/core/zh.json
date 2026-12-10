@@ -4238,5 +4238,8 @@
 	"settingsGroupInteraction": "交互与输入",
 	"settingsGroupAppearance": "外观与声音",
 	"settingsGroupOps": "扩展与运维",
-	"settingsTabContextQueue": "上下文与投递"
+	"settingsTabContextQueue": "上下文与投递",
+	"schedulerNewConversation": "每次运行新建对话",
+	"schedulerNewConversationHint": "关闭时：有任务对话就复用，没有就新建",
+	"schedulerEngineLabel": "执行引擎"
 }

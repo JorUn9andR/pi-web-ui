@@ -3046,7 +3046,8 @@ const scheduler = new SchedulerStore(DATA_DIR, {
 		canvas: canvasOrchestrator,
 		store: () => scheduler,
 		engines: () => engineHolders(),
-		ensurePi: () => ensureEngine("pi") as unknown as SchedulerWakeEngine,
+		ensureEngine: (engine) =>
+			ensureEngine(engine as Parameters<typeof ensureEngine>[0]) as unknown as SchedulerWakeEngine,
 		notice: (level, text, textEn) => pushNoticeToAll(level, text, textEn ?? text),
 		publish: (notification) => {
 			notificationService.push(notification);

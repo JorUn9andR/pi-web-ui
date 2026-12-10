@@ -225,6 +225,8 @@ export async function chatFromScheduler(
 		model?: string;
 		thinkingLevel?: string;
 		botId?: string;
+		/** 每次运行新建一条对话（不用任务自己那条）。 */
+		newConversation?: boolean;
 	},
 ): Promise<{ ok: boolean; conversationId?: string; sessionFile?: string; error?: string }> {
 	const safe = String(task.id ?? "task").replace(/[^A-Za-z0-9_-]/g, "") || "task";
@@ -241,9 +243,29 @@ export async function chatFromScheduler(
 	try {
 		const cs = await deps.attach(clientId, () => {});
 		if (cs.cwd !== cwd) await cs.setCwd(cwd);
+		const runtime = deps.runtimes.get(clientId);
+		if (!runtime) return { ok: false, error: "无法为定时任务建立执行通道" };
 		const botId = String(task.botId ?? "").trim();
 		if (botId) {
 			await cs.newChat(undefined, false, undefined, true, botId);
+		} else if (task.newConversation) {
+			// 可选：每次运行都新开一条正常对话（id 仍然全局唯一），结果各留在各自那条里。
+			const fresh = runtime.openBackgroundConversation({
+				id: `sched-${safe}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`,
+				cwd,
+			});
+			runtime.registry.activate(fresh.id);
+		} else {
+			// 任务**自己的对话**：id 全局唯一且稳定（`sched-<taskId>`），不用每个 runtime 都从头数的 `c-N`。
+			// 规则就是一句话：有就用，没有就新建。第二次跑、重启后跑，都落回同一条。
+			const ownId = `sched-${safe}`;
+			const cached = runtime.registry.get(ownId);
+			// 转录被删了 = 这条对话已经不在了（「没有」）：换一条新的，别对着一个空壳反复失败。
+			const gone = Boolean(cached?.meta.sessionFile && !existsSync(cached.meta.sessionFile));
+			const own = gone
+				? runtime.openBackgroundConversation({ id: `${ownId}-${Date.now().toString(36)}`, cwd })
+				: (cached ?? runtime.openBackgroundConversation({ id: ownId, cwd }));
+			runtime.registry.activate(own.id);
 		}
 		const model = String(task.model ?? "").trim();
 		if (model) {
@@ -261,7 +283,7 @@ export async function chatFromScheduler(
 				return { ok: false, error: `切换思考强度失败（${thinking}）：${(err as Error).message}` };
 			}
 		}
-		const conv = deps.runtimes.get(clientId)?.registry.activeConv();
+		const conv = runtime.registry.activeConv();
 		// 最后一道闸（防串台）：无头执行只允许落在**目标项目**的对话里。真出现「活动对话是别人的」
 		// （续最近一份 / 恢复最近会话之类的回归），这里 fail-closed，绝不把报告写进那个对话。
 		if (conv?.meta.cwd && normalizePathKey(conv.meta.cwd) !== normalizePathKey(cwd)) {
@@ -273,10 +295,17 @@ export async function chatFromScheduler(
 		const conversationId = conv?.id ?? "";
 		const taskTitle = (task.name || "").trim() || (text.length > 30 ? text.slice(0, 30) : text);
 		if (conversationId && taskTitle && conv) {
-			conv.meta.title = taskTitle;
+			// 正常对话的正常标题：走 `rename`（不是裸改 meta），跑完后写进转录，历史里就叫这个名字。
+			conv.rename(taskTitle, Date.now());
 		}
 		await cs.prompt(text);
-		return { ok: true, conversationId, sessionFile: conv?.meta.sessionFile };
+		const sessionFile = conv?.meta.sessionFile;
+		if (sessionFile && taskTitle) {
+			try {
+				await runtime.options.persistSessionTitle?.(sessionFile, taskTitle);
+			} catch {}
+		}
+		return { ok: true, conversationId, sessionFile };
 	} catch (err) {
 		return { ok: false, error: (err as Error).message };
 	}

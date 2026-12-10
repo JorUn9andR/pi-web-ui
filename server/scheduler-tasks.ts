@@ -52,6 +52,15 @@ export interface SchedulerTaskInput {
 	sessionFile?: string;
 	botId?: string;
 	oneShot?: boolean;
+	/**
+	 * 这条地址是**任务自己的对话**（面板建的任务第一次运行时新建并记住的），不是用户的对话。
+	 * 区别只在「地址没了怎么办」：自己的可以重建并改绑，用户的绝不改绑（#959）。
+	 */
+	ownConversation?: boolean;
+	/** 每次运行都新建一条对话（不复用任务自己的那条）。缺省 false = 有就复用、没有就新建。 */
+	newConversationPerRun?: boolean;
+	/** 用哪个引擎跑（pi / pi-acp / dsh / claude / codex / agy / opencode…）。缺省 pi。 */
+	engine?: string;
 }
 
 export interface SchedulerTask {
@@ -82,6 +91,9 @@ export interface SchedulerTask {
 	sessionFile: string;
 	botId?: string;
 	oneShot: boolean;
+	ownConversation: boolean;
+	newConversationPerRun: boolean;
+	engine: string;
 	createdAt: number;
 	updatedAt: number;
 }
@@ -305,6 +317,9 @@ export function normalizeSchedulerInput(input: SchedulerTaskInput, now = Date.no
 	const botId = String(input.botId ?? "")
 		.trim()
 		.slice(0, 64);
+	const engine = String(input.engine ?? "")
+		.trim()
+		.slice(0, 32);
 	const materials = sanitizeMaterials(input.materials);
 	return {
 		id,
@@ -326,6 +341,10 @@ export function normalizeSchedulerInput(input: SchedulerTaskInput, now = Date.no
 		sessionFile: target === "canvas" ? "" : sessionFile,
 		...(target !== "canvas" && botId ? { botId } : {}),
 		oneShot: input.oneShot === true,
+		// 是否「任务自有对话」由 upsert 按**最终地址**裁定（面板编辑不带地址，不能在这里猜）。
+		ownConversation: input.ownConversation === true,
+		newConversationPerRun: input.newConversationPerRun === true,
+		engine: engine || "pi",
 		createdAt: now,
 		updatedAt: now,
 	};
@@ -498,6 +517,9 @@ function openSchedulerDb(dbPath: string): DatabaseSync {
 			session_file TEXT NOT NULL DEFAULT '',
 			bot_id TEXT,
 			one_shot INTEGER NOT NULL DEFAULT 0,
+			own_conversation INTEGER NOT NULL DEFAULT 0,
+			new_conversation_per_run INTEGER NOT NULL DEFAULT 0,
+			engine TEXT NOT NULL DEFAULT 'pi',
 			origin_json TEXT,
 			started_at INTEGER,
 			occurrence_json TEXT,
@@ -521,6 +543,17 @@ function openSchedulerDb(dbPath: string): DatabaseSync {
 		);
 		CREATE INDEX IF NOT EXISTS idx_scheduler_runs_task_seq ON scheduler_runs(task_id, seq DESC);
 	`);
+	// 老库补列（`CREATE TABLE IF NOT EXISTS` 不会给已有表加列）：任务自有对话是后加的语义。
+	const cols = db.prepare("PRAGMA table_info(scheduler_tasks)").all() as { name?: string }[];
+	if (!cols.some((c) => c.name === "own_conversation")) {
+		db.exec("ALTER TABLE scheduler_tasks ADD COLUMN own_conversation INTEGER NOT NULL DEFAULT 0");
+	}
+	if (!cols.some((c) => c.name === "new_conversation_per_run")) {
+		db.exec("ALTER TABLE scheduler_tasks ADD COLUMN new_conversation_per_run INTEGER NOT NULL DEFAULT 0");
+	}
+	if (!cols.some((c) => c.name === "engine")) {
+		db.exec("ALTER TABLE scheduler_tasks ADD COLUMN engine TEXT NOT NULL DEFAULT 'pi'");
+	}
 	return db;
 }
 
@@ -564,6 +597,9 @@ function parseLegacyJsonTasks(filePath: string): Map<string, StoredTask> {
 				conversationId: r.conversationId as string,
 				sessionFile: (r as { sessionFile?: unknown }).sessionFile as string,
 				botId: (r as { botId?: unknown }).botId as string,
+				ownConversation: (r as { ownConversation?: unknown }).ownConversation as boolean,
+				newConversationPerRun: (r as { newConversationPerRun?: unknown }).newConversationPerRun as boolean,
+				engine: (r as { engine?: unknown }).engine as string,
 				materials: (r as { materials?: unknown }).materials as string[],
 				oneShot: r.oneShot as boolean,
 			});
@@ -637,6 +673,9 @@ function readTasksFromDb(db: DatabaseSync): Map<string, StoredTask> {
 				conversationId: r.conversation_id as string,
 				sessionFile: r.session_file as string,
 				botId: (r.bot_id as string) ?? undefined,
+				ownConversation: Number(r.own_conversation) === 1,
+				newConversationPerRun: Number(r.new_conversation_per_run) === 1,
+				engine: (r.engine as string) ?? undefined,
 				materials,
 				oneShot: Number(r.one_shot) === 1,
 			});
@@ -650,6 +689,9 @@ function readTasksFromDb(db: DatabaseSync): Map<string, StoredTask> {
 				...(validOrigin(origin) ? { origin: { ...origin } } : {}),
 				...(typeof r.started_at === "number" && Number.isFinite(r.started_at) ? { startedAt: r.started_at } : {}),
 				...(validOccurrence(occurrence) ? { occurrence: { ...occurrence } } : {}),
+				// 老库没有这一列：没有地址的行本来就是「任务自己找一条」，按自有处理。
+				ownConversation:
+					Number(r.own_conversation) === 1 || (task.target !== "canvas" && !task.conversationId && !task.sessionFile),
 				history: sanitizeHistory(runsByTask.get(id) ?? []),
 			});
 		} catch {}
@@ -662,9 +704,9 @@ function upsertTaskStmt(db: DatabaseSync) {
 		INSERT INTO scheduler_tasks (
 			id, target, graph_id, name, description, cwd, kind, spec, timezone, prompt,
 			materials_json, enabled, model, thinking_level, catch_up, conversation_id,
-			session_file, bot_id, one_shot, origin_json, started_at, occurrence_json,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			session_file, bot_id, one_shot, own_conversation, new_conversation_per_run, engine,
+			origin_json, started_at, occurrence_json, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			target = excluded.target,
 			graph_id = excluded.graph_id,
@@ -684,6 +726,9 @@ function upsertTaskStmt(db: DatabaseSync) {
 			session_file = excluded.session_file,
 			bot_id = excluded.bot_id,
 			one_shot = excluded.one_shot,
+			own_conversation = excluded.own_conversation,
+			new_conversation_per_run = excluded.new_conversation_per_run,
+			engine = excluded.engine,
 			origin_json = excluded.origin_json,
 			started_at = excluded.started_at,
 			occurrence_json = excluded.occurrence_json,
@@ -713,6 +758,9 @@ function runUpsertTask(stmt: ReturnType<DatabaseSync["prepare"]>, t: StoredTask)
 		t.sessionFile ?? "",
 		t.botId ?? null,
 		t.oneShot ? 1 : 0,
+		t.ownConversation ? 1 : 0,
+		t.newConversationPerRun ? 1 : 0,
+		t.engine,
 		t.origin ? JSON.stringify(t.origin) : null,
 		t.startedAt ?? null,
 		t.occurrence ? JSON.stringify(t.occurrence) : null,
@@ -1042,6 +1090,9 @@ export class SchedulerStore {
 					sessionFile: t.sessionFile ?? "",
 					...(t.botId ? { botId: t.botId } : {}),
 					oneShot: t.oneShot,
+					ownConversation: t.ownConversation,
+					newConversationPerRun: t.newConversationPerRun,
+					engine: t.engine,
 					...(t.origin ? { origin: { ...t.origin } } : {}),
 					...(t.startedAt !== undefined ? { startedAt: t.startedAt } : {}),
 					createdAt: t.createdAt,
@@ -1074,6 +1125,8 @@ export class SchedulerStore {
 			if (input.enabled === undefined) task.enabled = prev.enabled;
 			if (input.timezone === undefined && prev.timezone) task.timezone = prev.timezone;
 			if (input.oneShot === undefined) task.oneShot = prev.oneShot;
+			if (input.newConversationPerRun === undefined) task.newConversationPerRun = prev.newConversationPerRun;
+			if (input.engine === undefined) task.engine = prev.engine;
 			// 面板编辑不会重发 materials（它是 AI 侧输入）：省略 = 保持原值；显式 [] = 清空。
 			if (input.materials === undefined && prev.materials?.length) task.materials = [...prev.materials];
 			if (
@@ -1086,6 +1139,12 @@ export class SchedulerStore {
 				task.conversationId = prev.conversationId;
 				task.sessionFile = prev.sessionFile ?? "";
 			}
+			// 自有/绑定只跟**原值**走：面板编辑不带地址，不能靠 normalize 猜（那会把用户对话标成自有，
+			// 一旦投递失败就会违规改绑，#959）。
+			if (input.ownConversation === undefined) task.ownConversation = prev.ownConversation;
+		} else if (task.target !== "canvas" && !task.conversationId && !task.sessionFile) {
+			// 新建时没有地址 = 这条任务还没有自己的对话：第一次运行会建一条并记住。
+			task.ownConversation = true;
 		}
 		this.opts.validateTask?.(task);
 		const history = prev?.history ? sanitizeHistory(prev.history) : [];

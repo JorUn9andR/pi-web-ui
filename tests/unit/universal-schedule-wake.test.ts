@@ -66,6 +66,22 @@ describe("通用引擎的定时任务唤醒（#1112）", () => {
 		await service.disposeAll();
 	});
 
+	it("定时任务能在通用引擎里跑一轮：新建一条正常对话，结果留在里面", async () => {
+		const { service, prompts } = makeService();
+		const res = await service.chatFromScheduler({
+			id: "job-9",
+			name: "日报",
+			cwd: dir,
+			prompt: "[定时任务 日报] 汇报",
+		});
+		expect(res.ok, res.error).toBe(true);
+		expect(res.conversationId).toBeTruthy();
+		expect(prompts).toContain("[定时任务 日报] 汇报");
+		// 落点就是这条正常对话（通用引擎的持久地址 = 对话 id）。
+		expect(service.getConversation(res.conversationId!)?.cwd).toBe(dir);
+		await service.disposeAll();
+	});
+
 	it("对话不在内存里就不接：返回 undefined，交给上层如实转后台执行", async () => {
 		const { service, prompts } = makeService();
 		await service.attach("u1", () => {});
@@ -114,8 +130,9 @@ describe("通用引擎的定时任务唤醒（#1112）", () => {
 		const executorPath = join(__dirname, "../..", "server/scheduler-executor.ts");
 		const executor = readFileSync(executorPath, "utf8");
 		expect(executor).toContain("deps.engines()");
+		expect(executor).toContain("deps.ensureEngine(engineId)");
 		expect(executor).toContain("holderSvc.wakeConversation");
-		expect(executor).toContain('holder.engine === "pi"');
+		expect(executor).toContain("holder.engine === engineId");
 		// 引导文件只做接线：不许再长回一份独立的路由。
 		const index = readFileSync(join(__dirname, "../..", "server/index.ts"), "utf8");
 		expect(index).toContain("createSchedulerExecutor({");

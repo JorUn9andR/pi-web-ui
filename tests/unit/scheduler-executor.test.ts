@@ -32,7 +32,11 @@ function engine(over: Partial<SchedulerWakeEngine> = {}): SchedulerWakeEngine {
 	return { ...over };
 }
 
-function harness(input: { holders: SchedulerEngineHolder[]; pi: SchedulerWakeEngine }) {
+function harness(input: {
+	holders: SchedulerEngineHolder[];
+	pi: SchedulerWakeEngine;
+	ensureEngine?: (id: string) => SchedulerWakeEngine;
+}) {
 	const rebind = vi.fn(async () => true);
 	const publish = vi.fn();
 	const notice = vi.fn();
@@ -41,7 +45,7 @@ function harness(input: { holders: SchedulerEngineHolder[]; pi: SchedulerWakeEng
 		canvas: { runAll: vi.fn(async () => {}) },
 		store: () => ({ rebind }) as never,
 		engines: () => input.holders,
-		ensurePi: () => input.pi,
+		ensureEngine: (id) => input.ensureEngine?.(id) ?? input.pi,
 		notice,
 		publish,
 	});
@@ -86,7 +90,7 @@ describe("定时任务执行器路由", () => {
 		// 失败转后台不改绑：没有成功投递的回执就没有 backfill。
 		expect(h.rebind).not.toHaveBeenCalled();
 		expect(result.ok).toBe(true);
-		expect(result.error).toContain("已转后台执行");
+		expect(result.error).toContain("已转任务对话");
 	});
 
 	it("没人持有但任务有转录：回退 pi 按转录恢复", async () => {
@@ -123,6 +127,76 @@ describe("定时任务执行器路由", () => {
 			sessionFile: "/sessions/p/y.jsonl",
 			conversationId: "c-9",
 		});
+	});
+
+	it("任务自有对话：没地址时第一次运行就把地址记住（下次「有就用」）", async () => {
+		const headless = vi.fn(async () => ({
+			ok: true,
+			conversationId: "sched-task-1",
+			sessionFile: "/sessions/sched/own.jsonl",
+		}));
+		const pi = engine({ wakeConversation: vi.fn(), chatFromScheduler: headless });
+		const h = harness({ holders: [], pi });
+		const own = task({ conversationId: "", sessionFile: "", ownConversation: true });
+		const result = await h.executor(own, {});
+		expect(result.ok).toBe(true);
+		expect(h.rebind).toHaveBeenCalledWith("task-1", {
+			sessionFile: "/sessions/sched/own.jsonl",
+			conversationId: "sched-task-1",
+		});
+	});
+
+	it("任务自有对话不可达：重建后改绑到新地址（用户的对话则绝不改绑）", async () => {
+		const headless = vi.fn(async () => ({
+			ok: true,
+			conversationId: "sched-task-1-abc",
+			sessionFile: "/sessions/sched/own2.jsonl",
+		}));
+		const pi = engine({
+			wakeConversation: vi.fn(async () => ({ ok: false, error: "转录文件不存在" })),
+			chatFromScheduler: headless,
+		});
+		const h = harness({ holders: [], pi });
+		const result = await h.executor(task({ ownConversation: true }), {});
+		expect(result.ok).toBe(true);
+		expect(h.rebind).toHaveBeenCalledWith("task-1", {
+			sessionFile: "/sessions/sched/own2.jsonl",
+			conversationId: "sched-task-1-abc",
+		});
+	});
+
+	it("每次新建对话：把开关传给执行器，且不记地址", async () => {
+		const headless = vi.fn(async () => ({
+			ok: true,
+			conversationId: "sched-task-1-xyz",
+			sessionFile: "/sessions/sched/run.jsonl",
+		}));
+		const pi = engine({ wakeConversation: vi.fn(), chatFromScheduler: headless });
+		const h = harness({ holders: [], pi });
+		const result = await h.executor(task({ newConversationPerRun: true }), {});
+		expect(result.ok).toBe(true);
+		expect(headless).toHaveBeenCalledWith(expect.objectContaining({ newConversation: true }));
+		expect(h.rebind).not.toHaveBeenCalled();
+	});
+
+	it("任务可以选择引擎：无头执行走所选引擎，不落到 pi", async () => {
+		const claudeHeadless = vi.fn(async () => ({
+			ok: true,
+			conversationId: "uconv-1",
+			sessionFile: "uconv-1",
+		}));
+		const piHeadless = vi.fn(async () => ({ ok: true, conversationId: "c-9", sessionFile: "/s.jsonl" }));
+		const claude: SchedulerWakeEngine = { chatFromScheduler: claudeHeadless };
+		const pi = engine({ wakeConversation: vi.fn(), chatFromScheduler: piHeadless });
+		const h = harness({
+			holders: [{ engine: "claude", service: claude }],
+			pi,
+			ensureEngine: (id) => (id === "claude" ? claude : pi),
+		});
+		const result = await h.executor(task({ engine: "claude", conversationId: "", sessionFile: "" }), {});
+		expect(result.ok).toBe(true);
+		expect(claudeHeadless).toHaveBeenCalledOnce();
+		expect(piHeadless).not.toHaveBeenCalled();
 	});
 
 	it("画布目标不经过对话投递", async () => {

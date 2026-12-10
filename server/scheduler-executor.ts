@@ -55,8 +55,8 @@ export interface SchedulerExecutorDeps {
 	store: () => SchedulerStore;
 	/** 当前活跃引擎（宿主 `engineHolders()` 的同一份清单，不另建引擎表）。 */
 	engines: () => SchedulerEngineHolder[];
-	/** 保证 pi 引擎实例存在（按转录恢复的能力只它有）。 */
-	ensurePi: () => SchedulerWakeEngine;
+	/** 按引擎 id 取活跃引擎实例（缺省会拉起；未知引擎抛错由调用方兜住）。 */
+	ensureEngine: (engine: string) => SchedulerWakeEngine;
 	notice: (level: "info" | "warning" | "error", text: string, textEn?: string) => void;
 	publish: (notification: NotificationPushInput) => void;
 }
@@ -66,9 +66,10 @@ export function createSchedulerExecutor(deps: SchedulerExecutorDeps): SchedulerE
 		if (task.target === "canvas") {
 			return executeScheduledCanvas(deps.dataDir, deps.canvas, task);
 		}
-		const pi = deps.ensurePi();
-		if (typeof pi.chatFromScheduler !== "function" && typeof pi.wakeConversation !== "function") {
-			return { ok: false, error: "当前引擎不支持定时任务（仅标准 pi 引擎）" };
+		const engineId = String(task.engine ?? "").trim() || "pi";
+		const target = deps.ensureEngine(engineId);
+		if (typeof target.chatFromScheduler !== "function" && typeof target.wakeConversation !== "function") {
+			return { ok: false, error: `所选引擎「${engineId}」不支持定时任务` };
 		}
 		const conversationId = String(task.conversationId ?? "");
 		const holders = deps.engines();
@@ -84,7 +85,7 @@ export function createSchedulerExecutor(deps: SchedulerExecutorDeps): SchedulerE
 			runCwd: (t) => {
 				const id = String(t.conversationId ?? "").trim();
 				if (!id) return undefined;
-				const cwd = holderSvc?.getConversation?.(id)?.cwd ?? pi.getConversation?.(id)?.cwd;
+				const cwd = holderSvc?.getConversation?.(id)?.cwd ?? target.getConversation?.(id)?.cwd;
 				return String(cwd ?? "").trim() || undefined;
 			},
 			wake: async (o) => {
@@ -101,15 +102,16 @@ export function createSchedulerExecutor(deps: SchedulerExecutorDeps): SchedulerE
 				if (!holder && !String(o.sessionFile ?? "").trim()) {
 					return { ok: false, error: "原对话已关闭，且没有可恢复的转录地址" };
 				}
-				if ((!holder || holder.engine === "pi") && pi.wakeConversation) {
-					const receipt = await pi.wakeConversation(o.conversationId, o.text, opts);
+				// 回退到**所选引擎**：pi 能按转录恢复（并会自验转录所有权），通用引擎只认自己开着的对话。
+				if ((!holder || holder.engine === engineId) && target.wakeConversation) {
+					const receipt = await target.wakeConversation(o.conversationId, o.text, opts);
 					if (receipt) return receipt;
 				}
-				return { ok: false, error: "原对话已不在运行中（通用引擎不能按转录恢复）" };
+				return { ok: false, error: `原对话已不在运行中（${engineId} 无法按转录恢复）` };
 			},
 			headless: (t) =>
-				pi.chatFromScheduler
-					? pi.chatFromScheduler({
+				target.chatFromScheduler
+					? target.chatFromScheduler({
 							id: t.id,
 							name: t.name,
 							cwd: t.cwd,
@@ -117,25 +119,49 @@ export function createSchedulerExecutor(deps: SchedulerExecutorDeps): SchedulerE
 							model: t.model,
 							thinkingLevel: t.thinkingLevel,
 							...(t.botId ? { botId: t.botId } : {}),
+							...(t.newConversationPerRun ? { newConversation: true } : {}),
 						})
-					: Promise.resolve({ ok: false, error: "当前引擎不支持后台执行定时任务" }),
+					: Promise.resolve({ ok: false, error: `所选引擎「${engineId}」不支持运行定时任务` }),
 			notice: (level, text, textEn) => deps.notice(level, text, textEn),
 		});
-		// 老任务只存了运行时 id：补录持久地址必须是「成功投递」的显式产物（issue #959）。
-		// 不能用任意结果里的 sessionFile 反推：唤醒失败转无头执行时它也带着一个 sessionFile，
-		// 那会把绑定永久改到无头会话上。
-		const backfill = result.backfill;
-		if (!String(task.sessionFile ?? "").trim() && backfill?.sessionFile) {
+		const nextAddress = addressToPersist(task, result);
+		if (nextAddress) {
 			try {
 				await deps.store().rebind(task.id, {
-					sessionFile: backfill.sessionFile,
-					conversationId: backfill.conversationId ?? "",
+					sessionFile: nextAddress.sessionFile ?? "",
+					conversationId: nextAddress.conversationId ?? "",
 				});
 			} catch {}
 		}
 		publishResult(deps, task, result);
 		return result;
 	};
+}
+
+/**
+ * 地址回写：下一次该投哪条对话。
+ *
+ * - **任务自有对话**（面板建的任务，第一次运行时新建）：这次跑在哪条就记哪条 —— 下次「有就用」；
+ * - **用户对话**（`ownConversation=false`）：只接受「成功投回原对话」的显式回执（#959）。
+ *   转无头产生的地址**绝不**写回绑定：那会把报告永久挪到别处。
+ */
+function addressToPersist(
+	task: SchedulerTask,
+	result: Awaited<ReturnType<SchedulerExecutor>>,
+): { conversationId?: string; sessionFile?: string } | null {
+	if (!result.ok) return null;
+	// 每次新建对话的任务不记地址：每次运行各自一条，地址由运行历史承载（任务级「查看对话」也不显示）。
+	if (task.newConversationPerRun) return null;
+	if (!task.ownConversation) return result.backfill ?? null;
+	const next = {
+		...(result.conversationId ? { conversationId: result.conversationId } : {}),
+		...(result.sessionFile ? { sessionFile: result.sessionFile } : {}),
+	};
+	if (!next.conversationId && !next.sessionFile) return null;
+	const unchanged =
+		(next.conversationId ?? "") === (task.conversationId ?? "") &&
+		(next.sessionFile ?? "") === (task.sessionFile ?? "");
+	return unchanged ? null : next;
 }
 
 /** 一次执行的通知回执（失败也不许抛：通知中心坏了不能影响调度记账）。 */

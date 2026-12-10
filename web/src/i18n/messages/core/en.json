@@ -4238,5 +4238,8 @@
 	"settingsGroupInteraction": "Interaction & Input",
 	"settingsGroupAppearance": "Appearance & Sound",
 	"settingsGroupOps": "Extensions & Ops",
-	"settingsTabContextQueue": "Context & Queue"
+	"settingsTabContextQueue": "Context & Queue",
+	"schedulerNewConversation": "New conversation each run",
+	"schedulerNewConversationHint": "Off: reuse the task conversation; create it when missing",
+	"schedulerEngineLabel": "Engine"
 }

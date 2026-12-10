@@ -31,6 +31,63 @@ const BASE = {
 	prompt: "审计依赖并报告",
 };
 
+describe("任务自有对话（有就用，没有就新建）", () => {
+	let ownDir = "";
+	beforeEach(() => {
+		ownDir = mkdtempSync(join(tmpdir(), "sched-own-"));
+	});
+	afterEach(() => {
+		try {
+			rmSync(ownDir, { recursive: true, force: true });
+		} catch {}
+	});
+
+	it("没地址的新任务 = 自有对话；编辑不带地址也不会把它翻成 false", async () => {
+		const s = new SchedulerStore(ownDir, { executor: async () => ({ ok: true }) });
+		const created = await s.upsert({ ...BASE, id: "own-1", prompt: "汇报" });
+		expect(created.ownConversation).toBe(true);
+
+		// 面板编辑走同一条 upsert（不带地址）：归一化不能靠输入猜，否则会把任务误判成「用户对话」。
+		await s.upsert({ ...BASE, id: "own-1", name: "改名", prompt: "汇报" });
+		expect(s.list().find((t) => t.id === "own-1")!.ownConversation).toBe(true);
+	});
+
+	it("从对话里建的任务不是自有：用户那条对话永不改绑", async () => {
+		const s = new SchedulerStore(ownDir, { executor: async () => ({ ok: true }) });
+		const bound = await s.upsert({
+			...BASE,
+			id: "bound-1",
+			prompt: "汇报",
+			conversationId: "c-2",
+			sessionFile: process.platform === "win32" ? "C:\\s\\x.jsonl" : "/s/x.jsonl",
+		});
+		expect(bound.ownConversation).toBe(false);
+	});
+
+	it("「每次运行新建对话」默认关闭；打开后随任务持久化", async () => {
+		const s = new SchedulerStore(ownDir, { executor: async () => ({ ok: true }) });
+		const plain = await s.upsert({ ...BASE, id: "mode-1", prompt: "汇报" });
+		expect(plain.newConversationPerRun).toBe(false);
+
+		await s.upsert({ ...BASE, id: "mode-2", prompt: "汇报", newConversationPerRun: true });
+		const reloaded = new SchedulerStore(ownDir);
+		reloaded.load();
+		expect(reloaded.list().find((t) => t.id === "mode-2")!.newConversationPerRun).toBe(true);
+
+		// 面板编辑不带这个字段：保持原值（不能被静默重置）。
+		await s.upsert({ ...BASE, id: "mode-2", name: "改名", prompt: "汇报" });
+		expect(s.list().find((t) => t.id === "mode-2")!.newConversationPerRun).toBe(true);
+	});
+
+	it("重启后仍记住（SQLite 补列的老库也按「没地址 = 自有」恢复）", async () => {
+		const s = new SchedulerStore(ownDir, { executor: async () => ({ ok: true }) });
+		await s.upsert({ ...BASE, id: "own-2", prompt: "汇报" });
+		const reloaded = new SchedulerStore(ownDir);
+		reloaded.load();
+		expect(reloaded.list().find((t) => t.id === "own-2")!.ownConversation).toBe(true);
+	});
+});
+
 describe("槽位推进（周期不随执行时长漂移）", () => {
 	const interval = { kind: "interval" as const, spec: String(60 * 60_000) };
 

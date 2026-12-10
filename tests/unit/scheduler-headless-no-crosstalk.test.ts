@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -44,8 +45,12 @@ function plantTranscript(dir: string, name: string, cwd: string): string {
 beforeEach(() => {
 	root = mkdtempSync(join(tmpdir(), "pi-sched-crosstalk-"));
 	openTurnSession.mockReset();
-	openTurnSession.mockImplementation(async (openedPath?: string) => {
-		const sessionFile = typeof openedPath === "string" ? openedPath : join(root, "run.jsonl");
+	let opened = 0;
+	openTurnSession.mockImplementation(async (input?: { sessionFile?: string }) => {
+		// 已有转录就沿用（恢复），没有就新建一份 —— 与 SDK 同口径；文件真实存在，方便测「还在不在」。
+		const sessionFile = input?.sessionFile ?? join(root, "runs", `run-${++opened}.jsonl`);
+		mkdirSync(dirname(sessionFile), { recursive: true });
+		if (!existsSync(sessionFile)) writeFileSync(sessionFile, "", "utf8");
 		const session = {
 			isStreaming: false,
 			sessionFile,
@@ -55,7 +60,8 @@ beforeEach(() => {
 			subscribe: () => () => {},
 			dispose: () => {},
 		};
-		return { session, sessionId: "s1", dispose: () => {} };
+		// `OpenedSession` 的 `sessionFile` 是顶层字段：注册表据此把转录地址写回对话（`setSessionFile`）。
+		return { session, sessionId: "s1", sessionFile, dispose: () => {} };
 	});
 });
 
@@ -111,21 +117,66 @@ describe("定时任务无头执行不串台", () => {
 		const engine = createEngine();
 
 		const res = await engine.chatFromScheduler({ id: "job-2", name: "巡检", cwd: other, prompt: "检查构建" });
-		expect(res.ok).toBe(true);
+		expect(res.ok, res.error).toBe(true);
 
 		const convs = schedulerRuntime(engine, "job-2").registry.list();
 		expect(convs.some((c) => c.meta.sessionFile === victim)).toBe(false);
+	});
+
+	it("任务有自己的对话：id 全局唯一且稳定，第二次运行仍落在同一条", async () => {
+		const engine = createEngine();
+		const first = await engine.chatFromScheduler({ id: "job-4", name: "日报", cwd: root, prompt: "汇报" });
+		expect(first.ok).toBe(true);
+		expect(first.conversationId).toBe("sched-job-4");
+		expect(first.sessionFile).toBeTruthy();
+
+		const second = await engine.chatFromScheduler({ id: "job-4", name: "日报", cwd: root, prompt: "再汇报" });
+		expect(second.ok).toBe(true);
+		expect(second.conversationId).toBe("sched-job-4");
+		// 有就用：运行时里只有这一条，不重复新建。
+		const owned = schedulerRuntime(engine, "job-4")
+			.registry.list()
+			.filter((c) => c.id === "sched-job-4");
+		expect(owned).toHaveLength(1);
+	});
+
+	it("每次新建对话：两次运行是两条不同的正常对话", async () => {
+		const engine = createEngine();
+		const first = await engine.chatFromScheduler({
+			id: "job-5",
+			name: "日报",
+			cwd: root,
+			prompt: "汇报",
+			newConversation: true,
+		});
+		const second = await engine.chatFromScheduler({
+			id: "job-5",
+			name: "日报",
+			cwd: root,
+			prompt: "再汇报",
+			newConversation: true,
+		});
+		expect(first.ok, first.error).toBe(true);
+		expect(second.ok, second.error).toBe(true);
+		expect(first.conversationId).not.toBe(second.conversationId);
+		expect(first.conversationId?.startsWith("sched-job-5-")).toBe(true);
+		expect(second.conversationId?.startsWith("sched-job-5-")).toBe(true);
 	});
 
 	it("万一活动对话落在别的项目：fail-closed，不在那条对话里跑", async () => {
 		const { chatFromScheduler } = await import("../../packages/keel/src/app/engine-coordination.js");
 		const prompt = vi.fn(async () => {});
 		const foreign = { id: "c-9", meta: { cwd: join(root, "elsewhere"), sessionFile: join(root, "elsewhere.jsonl") } };
+		const own = { id: "sched-job-3", meta: { cwd: root, sessionFile: undefined } };
+		const runtime = {
+			registry: { get: () => undefined, activeConv: () => foreign, activate: vi.fn() },
+			openBackgroundConversation: () => own,
+		};
 		const res = await chatFromScheduler(
 			{
 				isQuiesced: () => false,
 				attach: async () => ({ cwd: root, prompt, setCwd: vi.fn(async () => {}) }) as any,
-				runtimes: new Map([["scheduler:job-3", { registry: { activeConv: () => foreign } }]]) as any,
+				runtimes: new Map([["scheduler:job-3", runtime]]) as any,
 			},
 			{ id: "job-3", name: "越界", cwd: root, prompt: "汇报" },
 		);

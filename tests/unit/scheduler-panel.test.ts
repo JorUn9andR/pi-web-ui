@@ -29,6 +29,8 @@ function existingTask(overrides: Partial<SchedulerTaskView> = {}): SchedulerTask
 		conversationId: "",
 		sessionFile: "",
 		oneShot: false,
+		newConversationPerRun: false,
+		engine: "pi",
 		createdAt: 1,
 		updatedAt: 1,
 		nextFire: null,
@@ -38,6 +40,27 @@ function existingTask(overrides: Partial<SchedulerTaskView> = {}): SchedulerTask
 		...overrides,
 	};
 }
+
+describe("每次运行新建对话（可选）", () => {
+	it("草稿默认关闭；往返都带上这个开关", () => {
+		expect(blankDraft("/p").newConversationPerRun).toBe(false);
+		const draft = { ...blankDraft("/p"), name: "日报", prompt: "汇报", newConversationPerRun: true };
+		expect(taskInputFromDraft(draft).newConversationPerRun).toBe(true);
+		expect(draftFromTask(existingTask({ newConversationPerRun: true })).newConversationPerRun).toBe(true);
+		expect(draftFromTask(existingTask()).newConversationPerRun).toBe(false);
+	});
+});
+
+describe("执行引擎（可选）", () => {
+	it("草稿默认 pi；引擎随草稿往返", () => {
+		expect(blankDraft("/p").engine).toBe("pi");
+		expect(taskInputFromDraft({ ...blankDraft("/p"), name: "日报", prompt: "汇报", engine: "claude" }).engine).toBe(
+			"claude",
+		);
+		expect(draftFromTask(existingTask({ engine: "dsh" })).engine).toBe("dsh");
+		expect(draftFromTask(existingTask()).engine).toBe("pi");
+	});
+});
 
 describe("scheduler panel targets", () => {
 	it("prefills the reusable canvas editor from a cron anchor", () => {

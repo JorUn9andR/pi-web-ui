@@ -152,6 +152,12 @@
 - 只有运行时 id 可认、且多个客户端里都有同名 id 时，**拒绝猜测**（如实失败 → 转后台执行），绝不挑第一条算「大概就是它」；
 - 失败转后台**不改任务绑定**（#959 不变式），补录持久地址只来自「真的投回原对话」的回执。
 
+**任务有自己的对话（有就用，没有就新建）**：面板建的任务没有「创建它的对话」，第一次运行时在项目里建一条**正常对话**（id `sched-<taskId>`，全局唯一且稳定），报告落在里面，之后每轮都回到同一条；转录被删就按「没有就新建」重建并改绑（`own_conversation` 标记决定「地址没了能不能重建」，用户的对话永远不能）。从对话里建的任务绑的是用户那条对话，投递失败**绝不**改绑（#959）。所谓「无头」只描述一件事：这条对话当前没有页面持有者 —— 执行仍走正常回合（工具 / 审批 / 流式 / 转录），页面关了也照跑（调度器由 server 的 `backgroundExecutors` 托管，与 WS 连接无关）。地址记忆由执行器按结果回写：`ownConversation` 任务记「这次实际跑的那条」，其他任务只接受「成功投回原对话」的回执。
+
+**可选：执行引擎**（`engine`，缺省 `pi`）：无头执行走所选引擎（`server/scheduler-executor.ts` 按 `ensureEngine(engineId)` 取实例，实例必须实现 `chatFromScheduler`）；投递（wake）仍按「谁现在持有这条对话」路由，回退按所选引擎自验。pi 能按转录恢复已关闭的对话；通用引擎只在对话开着时能投，关掉就按「没有就新建」在所选引擎里继续。引擎不支持定时任务时如实报错，不暗中改回 pi。
+
+**可选：每次运行新建对话**（`new_conversation_per_run`）：打开后每轮都是新的一条正常对话，地址只由运行历史承载、不写回任务（任务级「查看对话」随之隐藏，逐次运行各有一个）；关闭（默认）就是上一段的「有就复用、没有就新建」。它和 `own_conversation` 是两件事：前者决定**要不要复用**，后者决定**地址没了能不能重建**。
+
 **无头持有者不「续最近一份会话」**（串台根因）：pi 的连接期会续工作区最近那份转录（`openLeadingConversation`），换工作区也会按 `openRecentSessionOnProjectSwitch`（缺省 `true`）恢复项目最近会话——这两条都是**给人的**（重连/切项目别丢历史）。`scheduler:` / `canvas:` / `plugin:` / `device-task-` 这些无头持有者以前被当成普通页面，于是「无头执行」= `attach` + `setCwd(task.cwd)` + `prompt` 会写进**该项目里用户最近那条对话**（还会被 `conv.meta.title = 任务名` 改名）。现在两处都按 `isUnattendedClientId()` 关掉续会话，只保留「首条空白对话」契约（`activeConv()` 永远不为空）；`chatFromScheduler` 另加一道 fail-closed：活动对话的 cwd 与任务 cwd 不一致就拒绝执行。回归：`tests/unit/scheduler-headless-no-crosstalk.test.ts`（三条：连接期 / 切 cwd / 越界闸）。
 
 **一次执行的收尾只有一条路**：`createSchedulerRunScope()` 把中止信号、硬超时定时器、父 scope 登记装进同一个 `Scope`，`fire()` 只写 `run.dispose("settled")`；`SchedulerStore.stop()` 释放根 scope，连带中止所有在飞的执行。新增一种收尾原因（比如用户取消）只需要多一个 reason，不需要再改三处 `try/finally`。
