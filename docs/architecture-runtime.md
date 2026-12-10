@@ -152,6 +152,8 @@
 - 只有运行时 id 可认、且多个客户端里都有同名 id 时，**拒绝猜测**（如实失败 → 转后台执行），绝不挑第一条算「大概就是它」；
 - 失败转后台**不改任务绑定**（#959 不变式），补录持久地址只来自「真的投回原对话」的回执。
 
+**无头持有者不「续最近一份会话」**（串台根因）：pi 的连接期会续工作区最近那份转录（`openLeadingConversation`），换工作区也会按 `openRecentSessionOnProjectSwitch`（缺省 `true`）恢复项目最近会话——这两条都是**给人的**（重连/切项目别丢历史）。`scheduler:` / `canvas:` / `plugin:` / `device-task-` 这些无头持有者以前被当成普通页面，于是「无头执行」= `attach` + `setCwd(task.cwd)` + `prompt` 会写进**该项目里用户最近那条对话**（还会被 `conv.meta.title = 任务名` 改名）。现在两处都按 `isUnattendedClientId()` 关掉续会话，只保留「首条空白对话」契约（`activeConv()` 永远不为空）；`chatFromScheduler` 另加一道 fail-closed：活动对话的 cwd 与任务 cwd 不一致就拒绝执行。回归：`tests/unit/scheduler-headless-no-crosstalk.test.ts`（三条：连接期 / 切 cwd / 越界闸）。
+
 **一次执行的收尾只有一条路**：`createSchedulerRunScope()` 把中止信号、硬超时定时器、父 scope 登记装进同一个 `Scope`，`fire()` 只写 `run.dispose("settled")`；`SchedulerStore.stop()` 释放根 scope，连带中止所有在飞的执行。新增一种收尾原因（比如用户取消）只需要多一个 reason，不需要再改三处 `try/finally`。
 
 回归：`tests/unit/scheduler-tasks.test.ts`（槽位推进 / 退避）、`tests/unit/scheduler-executor.test.ts`（路由不变量）、`tests/unit/wake-conversation.test.ts`（id 歧义与转录所有权）、`tests/unit/scheduler-persistence.test.ts`、`tests/unit/scheduler-wake-delivery.test.ts`。

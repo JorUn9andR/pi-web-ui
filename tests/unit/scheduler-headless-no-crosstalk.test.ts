@@ -1,0 +1,136 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createFakeSettingsStore } from "../helpers/fake-settings-store.js";
+
+/**
+ * 无头执行**绝不**续最近一份会话（串台根因）。
+ *
+ * 症状：定时任务的报告跑进了同项目里用户最近那条对话（甚至把它改名）。
+ * 根因不在投递策略，而在 pi 的「连接期续最近一份转录」：`attach("scheduler:<taskId>")`
+ * 被当成普通页面连接处理，`openLeadingConversation()` 把该项目最近一份转录开成活动对话，
+ * `setCwd(task.cwd)` 又会按 `openRecentSessionOnProjectSwitch`（缺省 true）恢复项目最近会话；
+ * 随后 `chatFromScheduler` 取 `activeConv()` 直接 prompt —— 于是写进了别人的对话。
+ *
+ * 边界：「续最近一份」是给人的（重连别丢历史），无头持有者（scheduler/canvas/plugin/device-task）
+ * 一律不续；它们只拿空白对话，要哪条会话由调用方显式指定。
+ */
+
+const openTurnSession = vi.fn();
+
+vi.mock("../../packages/keel/src/adapters/sdk/index.js", () => ({
+	openTurnSession: (...args: unknown[]) => openTurnSession(...args),
+}));
+
+const { CoreEngine } = await import("../../packages/keel/src/app/core-engine.js");
+type Engine = InstanceType<typeof CoreEngine>;
+
+let root: string;
+let engines: Engine[] = [];
+
+/** 一份能通过 `readCwdFromSessionHeader` 的最小转录（只需要首行带 cwd）。 */
+function plantTranscript(dir: string, name: string, cwd: string): string {
+	mkdirSync(dir, { recursive: true });
+	const file = join(dir, name);
+	writeFileSync(
+		file,
+		`${JSON.stringify({ type: "session", version: 4, id: name, timestamp: new Date().toISOString(), cwd })}\n`,
+		"utf8",
+	);
+	return file;
+}
+
+beforeEach(() => {
+	root = mkdtempSync(join(tmpdir(), "pi-sched-crosstalk-"));
+	openTurnSession.mockReset();
+	openTurnSession.mockImplementation(async (openedPath?: string) => {
+		const sessionFile = typeof openedPath === "string" ? openedPath : join(root, "run.jsonl");
+		const session = {
+			isStreaming: false,
+			sessionFile,
+			messages: [] as unknown[],
+			model: { provider: "anthropic", id: "claude" },
+			sendUserMessage: vi.fn(async () => {}),
+			subscribe: () => () => {},
+			dispose: () => {},
+		};
+		return { session, sessionId: "s1", dispose: () => {} };
+	});
+});
+
+afterEach(async () => {
+	for (const engine of engines.splice(0)) await engine.disposeAll();
+	rmSync(root, { recursive: true, force: true });
+	vi.restoreAllMocks();
+});
+
+function createEngine(): Engine {
+	const engine = new CoreEngine(root, {
+		version: "test",
+		attach: true,
+		agentDir: join(root, "agent"),
+		stateStore: createFakeSettingsStore(),
+	} as any);
+	engines.push(engine);
+	return engine;
+}
+
+function schedulerRuntime(engine: Engine, taskId: string) {
+	return (
+		engine as unknown as {
+			runtimes: Map<
+				string,
+				{ registry: { list: () => { id: string; meta: { cwd?: string; sessionFile?: string } }[] } }
+			>;
+		}
+	).runtimes.get(`scheduler:${taskId}`)!;
+}
+
+describe("定时任务无头执行不串台", () => {
+	it("连接期不续「最近一份转录」：报告不会写进同项目里别人的对话", async () => {
+		// 真实布局：连接期扫的是 SDK 的项目会话目录（`SessionManager.create(cwd).getSessionDir()`），
+		// 不是项目目录本身。种在项目根下等于没种——测不到 `openLeadingConversation` 那条路。
+		const { sessionDirOfBase } = await import("../../packages/keel/src/adapters/sdk/session-persist.js");
+		const victim = plantTranscript(sessionDirOfBase(root), "victim.jsonl", root);
+		const engine = createEngine();
+
+		const res = await engine.chatFromScheduler({ id: "job-1", name: "AI 日报", cwd: root, prompt: "汇报日报" });
+		expect(res.ok).toBe(true);
+
+		const convs = schedulerRuntime(engine, "job-1").registry.list();
+		expect(convs.some((c) => c.meta.sessionFile === victim)).toBe(false);
+		// 报告落在自己新开的那条里，而不是别人的转录上。
+		expect(convs.some((c) => c.id === res.conversationId)).toBe(true);
+	});
+
+	it("切到任务 cwd 时不恢复该项目最近会话：仍然用自己的对话", async () => {
+		const other = join(root, "other-project");
+		mkdirSync(other, { recursive: true });
+		const victim = plantTranscript(other, "other-victim.jsonl", other);
+		const engine = createEngine();
+
+		const res = await engine.chatFromScheduler({ id: "job-2", name: "巡检", cwd: other, prompt: "检查构建" });
+		expect(res.ok).toBe(true);
+
+		const convs = schedulerRuntime(engine, "job-2").registry.list();
+		expect(convs.some((c) => c.meta.sessionFile === victim)).toBe(false);
+	});
+
+	it("万一活动对话落在别的项目：fail-closed，不在那条对话里跑", async () => {
+		const { chatFromScheduler } = await import("../../packages/keel/src/app/engine-coordination.js");
+		const prompt = vi.fn(async () => {});
+		const foreign = { id: "c-9", meta: { cwd: join(root, "elsewhere"), sessionFile: join(root, "elsewhere.jsonl") } };
+		const res = await chatFromScheduler(
+			{
+				isQuiesced: () => false,
+				attach: async () => ({ cwd: root, prompt, setCwd: vi.fn(async () => {}) }) as any,
+				runtimes: new Map([["scheduler:job-3", { registry: { activeConv: () => foreign } }]]) as any,
+			},
+			{ id: "job-3", name: "越界", cwd: root, prompt: "汇报" },
+		);
+		expect(res.ok).toBe(false);
+		expect(res.error).toContain("不在目标项目");
+		expect(prompt).not.toHaveBeenCalled();
+	});
+});

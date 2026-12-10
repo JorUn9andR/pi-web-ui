@@ -10,6 +10,7 @@ import type { WorkspaceHostPort } from "../contracts/workspace.js";
 import type { Conversation, ConversationKind, ConversationRegistry } from "../kernel/conversation/index.js";
 import { isDraftEphemeral } from "../kernel/conversation/index.js";
 import { createSessionEditor, type EditSessionHost } from "../adapters/sdk/session-edits.js";
+import { isUnattendedClientId } from "../client-id-utils.js";
 import { createBranchFile } from "../adapters/sdk/session-opener.js";
 import {
 	pushConversations as pushConversationsFrame,
@@ -385,7 +386,11 @@ export function createSessionSurface(options: SessionSurfaceOptions): SessionSur
 			markPrompted,
 			makeRoom: makeRoomFor,
 			// 老 `setCwd` 的 `openRecent`（设置项缺省 true）。
-			openRecentSession: () => store.getSettingsSnapshot(options.clientId).openRecentSessionOnProjectSwitch === true,
+			// 无头持有者（定时任务/画布/插件/设备任务）不恢复：切到项目就落一条空白对话，
+			// 否则它会把输出写进该项目里用户最近那条对话（串台的第二个入口）。
+			openRecentSession: () =>
+				!isUnattendedClientId(options.clientId) &&
+				store.getSettingsSnapshot(options.clientId).openRecentSessionOnProjectSwitch === true,
 			// 会话目录布局只在装配层拼（与 `app/engine-elsewhere.ts` 同一口径）。
 			mostRecentSession: (cwd) => findMostRecentSessionFileFast(resolveWorkspaceSessionDir(store.dataDir, cwd), cwd),
 			...(options.findSessionOwner ? { sessionOwner: options.findSessionOwner } : {}),

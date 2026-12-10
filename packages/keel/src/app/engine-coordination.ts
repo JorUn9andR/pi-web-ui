@@ -262,6 +262,14 @@ export async function chatFromScheduler(
 			}
 		}
 		const conv = deps.runtimes.get(clientId)?.registry.activeConv();
+		// 最后一道闸（防串台）：无头执行只允许落在**目标项目**的对话里。真出现「活动对话是别人的」
+		// （续最近一份 / 恢复最近会话之类的回归），这里 fail-closed，绝不把报告写进那个对话。
+		if (conv?.meta.cwd && normalizePathKey(conv.meta.cwd) !== normalizePathKey(cwd)) {
+			return {
+				ok: false,
+				error: `执行对话不在目标项目（${conv.meta.cwd} ≠ ${cwd}），已拒绝在别的对话里执行`,
+			};
+		}
 		const conversationId = conv?.id ?? "";
 		const taskTitle = (task.name || "").trim() || (text.length > 30 ? text.slice(0, 30) : text);
 		if (conversationId && taskTitle && conv) {

@@ -10,6 +10,7 @@ import type { ClientRuntime } from "./client-runtime.js";
 import { permissionFrame } from "./extra-handlers.js";
 import type { HostFaces } from "./host-faces.js";
 import type { SessionRegistry } from "./session-registry.js";
+import { isUnattendedClientId } from "../client-id-utils.js";
 
 /**
  * 一条连接建好之后要做的**三件事**（老实现 `AgentService.attach()` 尾部那一段的对应物）：
@@ -90,10 +91,13 @@ function applyQuiesceGate(session: DispatchSession, gate: QuiesceGate): void {
  * 没有它就没有活动会话：快照 `conversationId` 恒空，`set_model` / `get_tool_info` / `set_goal`
  * 这些「先要一条会话」的能力第一步就落空，客户端也会把输入框判成不可发。语义照老实现三条：
  *
- * - **空白**：对话不带 `sessionFile` ⇒ `SessionRegistry.ensure()` 走 `SessionManager.create()`
- *   （新建一份转录），不做 `continueRecent`（不续工作区里最近那份别人的会话）。与老实现一样，
- *   SDK 在开会话时就把「将来要写的那个路径」定下来，但文件要等第一条 user/assistant 消息才落盘
- *   ——所以空对话既不在历史列表、也不产生任何磁盘文件。
+ * - **续最近一份转录**（`runtime.leadingSessionFile()`）：这是**给人的**连接语义（重连后历史别丢）。
+ *   **无头持有者（`scheduler:` / `canvas:` / `plugin:` / `device-task-`）一律不续**：它们没有「上次的
+ *   页面」，续了就会把报告/节点输出写进用户最近那条对话里（串台，且还会把那条对话改名）。
+ *   它们只拿一条空白对话；要哪条会话由调用方显式指定（`openBackgroundConversation` / `newChat`）。
+ * - **空白**：不带 `sessionFile` ⇒ `SessionRegistry.ensure()` 走 `SessionManager.create()`
+ *   （新建一份转录）。SDK 在开会话时就把「将来要写的那个路径」定下来，但文件要等第一条
+ *   user/assistant 消息才落盘——所以空对话既不在历史列表、也不产生任何磁盘文件。
  * - **cwd = 引擎 cwd**：`ClientRuntime.createConversation()` 缺省就取运行时的工作区根。
  * - **不进「运行的对话」**：入选由 `domains/history/frame.ts` 的 `inRunningList()` 裁定
  *   （当前对话 + 有内容 / 在跑 / 钉住才算），空白对话天然不入列，这里不用额外标记。
@@ -110,7 +114,8 @@ async function openLeadingConversation(runtime: ClientRuntime, sessions: Session
 	if (runtime.registry.activeConv() || runtime.isDisposed()) return;
 	// 老 `ClientSession.create` 用 `SessionManager.continueRecent`：续工作区里最近那份转录，
 	// 而不是永远从空白开始（否则重连后历史全丢、左栏也没有「当前对话」）。
-	const recent = await runtime.leadingSessionFile();
+	// 无头持有者除外：续最近一份 = 把输出写进别人的对话（定时任务/画布/插件串台的根）。
+	const recent = isUnattendedClientId(runtime.options.clientId) ? undefined : await runtime.leadingSessionFile();
 	// 这份转录可能已经在本页开着（钉住的会话 / 恢复的运行列表 / 重连后的第二条连接）：
 	// 直接复用并激活，不能再建一条顶着它的新对话（`registry.add` 也会 fail-closed，#1040）。
 	const opened = recent ? runtime.registry.bySessionFile(recent) : undefined;
