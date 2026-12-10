@@ -4,6 +4,8 @@ import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { armDelay, isValidTimeZone, nextCronFire, parseCronSpec } from "./plugin-schedule.js";
 import { MATERIAL_LIMITS } from "./material.js";
+import { createSchedulerRunScope } from "./scheduler-run-scope.js";
+import { Scope } from "../packages/keel/src/scope.js";
 
 export type SchedulerKind = "cron" | "interval";
 export type SchedulerCatchUp = "skip" | "once";
@@ -136,6 +138,8 @@ export const SCHEDULER_HISTORY_MAX = 20;
 export const DEFAULT_MAX_CONCURRENT_RUNS = 3;
 export const DEFAULT_MAX_RUN_MS = 15 * 60_000;
 const TICK_MS = 10_000;
+/** 并发上限打满时重看「到期但起不来」任务的间隔：避免 setTimeout(0) 空转。 */
+const CAP_RETRY_MS = 1_000;
 
 export const SCHEDULER_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -343,6 +347,45 @@ export function computeNextFire(
 	} catch {
 		return null;
 	}
+}
+
+/**
+ * 固定间隔任务的「下一个槽位」：锁在**计划时刻**上，不锁在这次跑完的时刻。
+ *
+ * 旧实现在一次跑完之后用 `computeNextFire(task, Date.now())`（跑完时间 + 间隔），每跑一次就把
+ * 周期往后推一个执行时长：60 分钟的巡检跑 5 分钟 → 实际周期 65 分钟，一天偏出两小时。
+ * 槽位推进保持 `slot + k*interval`，并且直接跳过已经错过的槽位（不补跑、不爆发）。
+ */
+export function nextIntervalSlot(slotMs: number, intervalMs: number, nowMs: number): number {
+	const iv = Math.max(1, Math.floor(Number(intervalMs)));
+	const base = Number.isFinite(slotMs) ? Math.floor(slotMs) : Math.floor(Number(nowMs));
+	const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : base;
+	const steps = base > now ? 1 : Math.floor((now - base) / iv) + 1;
+	return base + steps * iv;
+}
+
+/**
+ * 从**上一次的计划时刻**推进到下一个槽位（cron 与 interval 共用这一条口径）。
+ * `now` 只用来跳过错过的槽位：一次长跑不会把之后的节奏永久拖慢。
+ */
+export function nextSlotFrom(
+	task: Pick<SchedulerTask, "kind" | "spec" | "timezone">,
+	slotMs: number,
+	nowMs: number,
+): number | null {
+	const slot = Number.isFinite(slotMs) ? Math.floor(slotMs) : Math.floor(Number(nowMs));
+	const now = Number.isFinite(nowMs) ? Math.floor(nowMs) : slot;
+	if (task.kind === "interval") {
+		const iv = Math.floor(Number(task.spec));
+		if (!Number.isFinite(iv) || iv <= 0) return null;
+		return nextIntervalSlot(slot, iv, now);
+	}
+	return computeNextFire(task, Math.max(slot, now));
+}
+
+/** 排期形状：改了就重置相位，没改就继续锁在槽位上。 */
+function scheduleKey(task: Pick<SchedulerTask, "kind" | "spec" | "timezone">): string {
+	return `${task.kind}\u0000${task.spec}\u0000${task.timezone ?? ""}`;
 }
 
 export function describeIntervalMs(ms: number): string {
@@ -710,6 +753,10 @@ export class SchedulerStore {
 	private running = new Set<string>();
 	private timer: ReturnType<typeof setTimeout> | null = null;
 	private started = false;
+	/** 调度器根 scope：`stop()` 连带中止所有在飞的执行（每个执行是它的子 scope）。 */
+	private root: Scope | null = null;
+	/** 并发上限打满时的重试时刻：防止「到期但起不来」被 setTimeout(0) 反复空转。 */
+	private capRetryAt = 0;
 
 	/** 变更与落盘的串行链（见 commit）。 */
 	private chain: Promise<unknown> = Promise.resolve();
@@ -753,18 +800,22 @@ export class SchedulerStore {
 		this.load();
 		if (this.started) return;
 		this.started = true;
+		this.root = new Scope(undefined, "scheduler");
 		this.reconcileInterruptedRuns();
 		const now = Date.now();
 		for (const task of this.tasks.values()) {
 			if (!task.enabled) continue;
-			const lastAt = task.history?.[0]?.at ?? task.updatedAt;
-			const next = computeNextFire(task, Math.max(lastAt, task.updatedAt));
+			const lastRun = task.history?.[0];
+			// 锁在**上一次的计划时刻**上：重启不该把节奏往后推（旧实现用「上次跑完时间 + 间隔」）。
+			const anchor = Math.max(0, lastRun?.scheduledFor ?? lastRun?.at ?? task.updatedAt);
+			const fromBase = Math.max(anchor, task.updatedAt);
+			const next = nextSlotFrom(task, fromBase, fromBase);
 			if (next === null) continue;
-			if (next <= now && task.catchUp === "once" && lastAt < now) {
+			if (next <= now && task.catchUp === "once" && fromBase < now) {
 				this.nextFire.set(task.id, now + 5000);
 				void this.fire(task.id, false).catch((err) => this.reportFailure(err));
 			} else if (next <= now) {
-				this.nextFire.set(task.id, computeNextFire(task, now) ?? now + TICK_MS);
+				this.nextFire.set(task.id, nextSlotFrom(task, fromBase, now) ?? now + TICK_MS);
 			} else {
 				this.nextFire.set(task.id, next);
 			}
@@ -777,6 +828,10 @@ export class SchedulerStore {
 			clearTimeout(this.timer);
 			this.timer = null;
 		}
+		this.capRetryAt = 0;
+		// 连带中止在飞的执行：停止不应该留下一个还在写历史的后台轮次。
+		this.root?.dispose("scheduler:stop");
+		this.root = null;
 		this.started = false;
 	}
 
@@ -798,7 +853,9 @@ export class SchedulerStore {
 			if (earliest === null || next < earliest) earliest = next;
 		}
 		if (earliest === null) return;
-		const delay = armDelay(earliest, now);
+		// 到期却没起来（并发上限）时不能 setTimeout(0) 空转：退到 1s 后再看，
+		// 而任何一次跑完都会重新排定时器，所以不会错过空出槽位的时刻。
+		const delay = Math.max(armDelay(earliest, now), this.capRetryAt - now, 1);
 		this.timer = setTimeout(() => {
 			void this.onTimerFired().catch((err) => this.reportFailure(err));
 		}, delay);
@@ -1163,7 +1220,7 @@ export class SchedulerStore {
 			}
 			if (this.running.has(task.id)) {
 				if (next <= now) {
-					const nextSlot = computeNextFire(task, now) ?? now + TICK_MS;
+					const nextSlot = nextSlotFrom(task, next, now) ?? now + TICK_MS;
 					this.nextFire.set(task.id, nextSlot);
 					this.changed();
 					this.notify(
@@ -1180,9 +1237,14 @@ export class SchedulerStore {
 		}
 		// 按到期时间升序触发，避免并发上限下排在前面的高频任务饿死更早到期的任务。
 		dueTasks.sort((a, b) => a.next - b.next);
-		for (const { task } of dueTasks) {
-			if (this.running.size >= this.maxConcurrentRuns) break;
-			void this.fire(task.id, false, now).catch((err) => this.reportFailure(err));
+		for (const { task, next } of dueTasks) {
+			if (this.running.size >= this.maxConcurrentRuns) {
+				// 起不来的任务仍然是「到期」状态；给它一个退避时刻，不要在每个 tick 里空转重试。
+				this.capRetryAt = now + CAP_RETRY_MS;
+				break;
+			}
+			// 传计划槽位而不是 tick 时刻：周期记账与下一次推进都以槽位为准（否则每晚几秒，累积成漂移）。
+			void this.fire(task.id, false, next).catch((err) => this.reportFailure(err));
 		}
 	}
 
@@ -1204,13 +1266,15 @@ export class SchedulerStore {
 			scheduledFor: triggerAt !== undefined ? Math.max(0, triggerAt) : startedAt,
 		};
 		const scheduleBase = triggerAt !== undefined ? Math.max(triggerAt, startedAt) : startedAt;
+		// 这一轮开始时的排期形状：跑的过程里被改成另一个 cron / 间隔，就不能再拿旧槽位当锚点。
+		const scheduleKeyAtStart = scheduleKey(task);
 		// 运行位与下次触发时间必须在第一个 await 之前落到内存：落盘是异步的，否则同一个 tick 里的
 		// 第二次触发会穿过重入检查，面板也会在那几毫秒里显示成「没在跑」。落盘失败时逐个回滚，
 		// 保持「写失败 = 没开始」这条旧语义。
 		const prevNextFire = this.nextFire.get(id);
 		this.running.add(id);
 		if (!task.oneShot && !manual) {
-			this.nextFire.set(id, computeNextFire(task, scheduleBase) ?? scheduleBase + TICK_MS);
+			this.nextFire.set(id, nextSlotFrom(task, occurrence.scheduledFor, scheduleBase) ?? scheduleBase + TICK_MS);
 		}
 		try {
 			await this.commit((tasks) =>
@@ -1238,31 +1302,23 @@ export class SchedulerStore {
 		}
 		this.changed();
 		let result: SchedulerExecutorResult;
-		let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-		const ac = new AbortController();
+		// 一次执行的收尾（中止信号 / 硬超时 / 父 scope 登记）只有一条路：`dispose(reason)`。
+		const run = createSchedulerRunScope({
+			taskId: id,
+			maxRunMs: this.maxRunMs,
+			timeoutMessage: `执行超时（超过 ${Math.max(1, Math.round(this.maxRunMs / 1000))} 秒）`,
+			...(this.root ? { parent: this.root } : {}),
+		});
 		try {
 			if (!executor) {
 				result = { ok: false, error: "调度器执行器未接入（当前引擎不支持定时任务）" };
-			} else if (this.maxRunMs > 0) {
-				const execPromise = executor({ ...task }, { signal: ac.signal });
-				const timeoutPromise = new Promise<SchedulerExecutorResult>((resolve) => {
-					timeoutHandle = setTimeout(() => {
-						ac.abort();
-						resolve({
-							ok: false,
-							error: `执行超时（超过 ${Math.max(1, Math.round(this.maxRunMs / 1000))} 秒）`,
-						});
-					}, this.maxRunMs);
-					timeoutHandle.unref?.();
-				});
-				result = await Promise.race([execPromise, timeoutPromise]);
 			} else {
-				result = await executor({ ...task }, { signal: ac.signal });
+				result = await run.race(executor({ ...task }, { signal: run.signal }));
 			}
 		} catch (err) {
 			result = { ok: false, error: String(err instanceof Error ? err.message : err) };
 		} finally {
-			if (timeoutHandle) clearTimeout(timeoutHandle);
+			run.dispose("settled");
 		}
 		const durationMs = Date.now() - startedAt;
 		try {
@@ -1293,16 +1349,19 @@ export class SchedulerStore {
 				this.tasks.set(id, { ...cur, enabled: false });
 				this.nextFire.delete(id);
 			} else if (cur && cur.enabled && !manual) {
-				if (cur.kind === "interval") {
-					this.nextFire.set(id, computeNextFire(cur, Date.now()) ?? Date.now() + TICK_MS);
-				} else {
-					const currentNext = this.nextFire.get(id);
-					if (currentNext === undefined || currentNext <= Date.now()) {
-						this.nextFire.set(id, computeNextFire(cur, Date.now()) ?? Date.now() + TICK_MS);
-					}
+				const now = Date.now();
+				const currentNext = this.nextFire.get(id);
+				if (scheduleKey(cur) !== scheduleKeyAtStart) {
+					// 排期被改过：旧槽位不再属于新规则，从“现在”重新起算一个完整周期。
+					this.nextFire.set(id, computeNextFire(cur, now) ?? now + TICK_MS);
+				} else if (currentNext === undefined || currentNext <= now) {
+					// 只从「这一轮的计划槽位」推进：跑得久就跳过错过的槽位，但周期不会被执行时长拖慢；
+					// 已经排到未来的下次触发（例如运行中顺延）不覆盖。
+					this.nextFire.set(id, nextSlotFrom(cur, occurrence.scheduledFor, now) ?? now + TICK_MS);
 				}
 			}
 			this.running.delete(id);
+			if (this.running.size < this.maxConcurrentRuns) this.capRetryAt = 0;
 			this.scheduleNextTimer();
 			this.changed();
 		}

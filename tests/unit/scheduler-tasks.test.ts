@@ -7,6 +7,8 @@ import {
 	SchedulerStore,
 	computeNextFire,
 	describeIntervalMs,
+	nextIntervalSlot,
+	nextSlotFrom,
 	normalizeSchedulerInput,
 	sameSessionFile,
 	schedulerDbFile,
@@ -28,6 +30,30 @@ const BASE = {
 	spec: "0 9 * * *",
 	prompt: "审计依赖并报告",
 };
+
+describe("槽位推进（周期不随执行时长漂移）", () => {
+	const interval = { kind: "interval" as const, spec: String(60 * 60_000) };
+
+	it("间隔任务从计划槽位推进一格，而不是从跑完时刻重新起算", () => {
+		const slot = 1_000_000;
+		// 跑完那一刻已经过了 5 分钟：下一格仍是 slot + 1h，不是 finish + 1h。
+		expect(nextIntervalSlot(slot, 60 * 60_000, slot + 5 * 60_000)).toBe(slot + 60 * 60_000);
+		expect(nextSlotFrom(interval, slot, slot + 5 * 60_000)).toBe(slot + 60 * 60_000);
+	});
+
+	it("超过一个周期时跳过错过的槽位（不补跑、不爆发）", () => {
+		const slot = 1_000_000;
+		expect(nextIntervalSlot(slot, 60 * 60_000, slot + 3 * 60 * 60_000 + 1)).toBe(slot + 4 * 60 * 60_000);
+		expect(nextIntervalSlot(slot, 60 * 60_000, slot + 4 * 60 * 60_000)).toBe(slot + 5 * 60 * 60_000);
+	});
+
+	it("cron 同样从槽位推进：长跑不拖慢节奏", () => {
+		const cron = { kind: "cron" as const, spec: "*/15 * * * *" };
+		const slot = Date.parse("2026-06-01T08:00:00.000Z");
+		expect(nextSlotFrom(cron, slot, slot + 2 * 60_000)).toBe(slot + 15 * 60_000);
+		expect(nextSlotFrom(cron, slot, slot + 20 * 60_000)).toBe(slot + 30 * 60_000);
+	});
+});
 
 describe("normalizeSchedulerInput", () => {
 	it("旧任务默认对话，画布允许空输入并剥离会话和模型覆盖", async () => {
@@ -436,7 +462,9 @@ describe("SchedulerStore", () => {
 			await vi.advanceTimersByTimeAsync(0);
 			await flushDisk(() => !s.list()[0]!.running);
 			expect(s.list()[0]!.running).toBe(false);
-			expect(s.list()[0]!.nextFire).toBe(next0 + 700000);
+			// 周期锁在槽位上（下一格 next0+10min），不是「跑完时刻 + 间隔」：
+			// 否则每次跑多久就往后拖多久，60 分钟的巡检跑 5 分钟会变成 65 分钟一格。
+			expect(s.list()[0]!.nextFire).toBe(next0 + 600000);
 
 			let secondRunStarted = false;
 			(s as any).opts.executor = async () => {
@@ -550,6 +578,43 @@ describe("SchedulerStore", () => {
 		releases.get("t2")!();
 		releases.get("t3")!();
 		await flushDisk(() => s.list().every((t) => !t.running));
+	});
+
+	it("并发上限打满时重试退避到 ≥1s，不把定时器压成 0ms 空转", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-06-01T08:00:00.000Z"));
+		const delays: number[] = [];
+		const originalSetTimeout = globalThis.setTimeout;
+		const spy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			fn: Parameters<typeof setTimeout>[0],
+			ms?: number,
+			...args: unknown[]
+		) => {
+			delays.push(Number(ms ?? 0));
+			return originalSetTimeout(fn, ms, ...args);
+		}) as unknown as typeof setTimeout);
+		try {
+			const s = new SchedulerStore(dir, {
+				maxConcurrentRuns: 1,
+				// 永不结束：第一轮就占满并发，剩下的任务只能等退避重看。
+				executor: () => new Promise(() => {}),
+			});
+			await s.upsert({ ...BASE, id: "cap-1", kind: "interval", spec: String(60_000) });
+			await s.upsert({ ...BASE, id: "cap-2", kind: "interval", spec: String(60_000) });
+			const due = Math.max(...s.list().map((t) => t.nextFire!));
+			vi.setSystemTime(due);
+			s.start();
+			try {
+				await vi.advanceTimersByTimeAsync(10);
+				// 当前一轮触发的定时器间隔：不能是 0/1ms（那会在并发满的时间里反复空转 tick）。
+				expect(Math.max(...delays)).toBeGreaterThanOrEqual(1_000);
+			} finally {
+				s.stop();
+			}
+		} finally {
+			spy.mockRestore();
+			vi.useRealTimers();
+		}
 	});
 
 	it("单次执行硬超时：卡死任务触发 AbortSignal、记失败并释放 running", async () => {

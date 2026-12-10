@@ -169,6 +169,8 @@ export interface CoordinationHost {
 	parallelReminderEnabled(clientId: string): boolean;
 	/** 另一个引擎里同项目的并行运行者（由组合根装上的钩子提供，没装就没有）。 */
 	externalParallelPeers?(cwd: string, convId: string, clientId: string): ExternalParallelPeer[] | undefined;
+	/** 这个转录文件是不是本引擎写下的（定时任务按转录恢复前的身份边界）。 */
+	ownsSessionFile?(sessionFile: string): boolean;
 }
 
 /** 另一个引擎报上来的并行者：`checkParallelWork` 只认这三样（`clientId` / `convId` 不在本引擎账上）。 */
@@ -184,6 +186,7 @@ export function buildCoordination(host: CoordinationHost) {
 		clearOffline: (clientId: string) => host.clearOffline(clientId),
 		cleanupRuntime: (clientId: string, runtime: ClientRuntime) => host.cleanupRuntime(clientId, runtime),
 		notifyExternalRunning: () => host.notifyExternalRunning(),
+		...(host.ownsSessionFile ? { ownsSessionFile: (file: string) => host.ownsSessionFile!(file) } : {}),
 	};
 }
 
@@ -330,6 +333,11 @@ export async function wakeConversation(
 		attach: (clientId: string, send: FrameSender) => Promise<DispatchSession>;
 		runtimes: Map<string, ClientRuntime>;
 		sockets: ReadonlyMap<string, Set<FrameSender>>;
+		/**
+		 * 这个转录文件是不是本引擎写的（缺省 = 不判断，老装配/单测不受影响）。
+		 * 有了它，「按转录恢复」就不会把别的引擎的会话当自己的开起来（#959 之后剩下的串台口）。
+		 */
+		ownsSessionFile?: (sessionFile: string) => boolean;
 	},
 	conversationId: string,
 	text: string,
@@ -353,6 +361,10 @@ export async function wakeConversation(
 		};
 	};
 	const sessionFile = String(opts.sessionFile ?? "").trim();
+	if (sessionFile && deps.ownsSessionFile && !deps.ownsSessionFile(sessionFile)) {
+		// 身份边界：不属于本引擎的转录，本引擎既不能投也不能按它恢复（否则会把别人的会话开起来）。
+		return { ok: false, error: `转录文件不属于本引擎，拒绝在其上恢复对话：${sessionFile}` };
+	}
 	// 1. 活持有者：先按转录，再按对话 id（老任务只存了运行时 id）。
 	const owner = sessionFile ? findElsewhereSessionOwner(deps.runtimes, deps.sockets, sessionFile, "") : null;
 	if (owner) {
@@ -361,10 +373,20 @@ export async function wakeConversation(
 		if (runtime && conv) return settle(runtime, conv, false);
 	}
 	if (!sessionFile) {
+		// 运行时 id 只在单个 runtime 内唯一（`c-1` / `c-2` 这种短 id 每个客户端都会从头数）：
+		// 不唯一时宁可如实失败（上层转无头执行），也不能挑第一条算「大概就是它」。
+		const matches: Array<{ runtime: ClientRuntime; conv: Conversation }> = [];
 		for (const runtime of deps.runtimes.values()) {
 			const conv = runtime.registry.get(conversationId);
-			if (conv) return settle(runtime, conv, false);
+			if (conv) matches.push({ runtime, conv });
 		}
+		if (matches.length > 1) {
+			return {
+				ok: false,
+				error: `对话 id「${conversationId}」在本引擎的 ${matches.length} 个客户端里都存在，没有转录文件无法确定是哪一条（防串台）；请在定时任务面板重新绑定原对话`,
+			};
+		}
+		if (matches.length === 1) return settle(matches[0].runtime, matches[0].conv, false);
 		return { ok: false, error: "原对话已不在运行中，也没有记录转录文件" };
 	}
 	// 2. 没有持有者：按转录恢复。

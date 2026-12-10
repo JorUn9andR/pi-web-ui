@@ -224,15 +224,31 @@ export abstract class EngineSeatService implements EngineService {
 	 * 等整轮的 `noteConversation` 留给子代理完成通知）。
 	 * 只认本引擎**当前持有**的对话：不在内存里就返回 `undefined` 让上层如实转无头执行——
 	 * 通用引擎没有按转录重建驱动通道的能力，不能假装能唤醒（#1112）。
+	 *
+	 * 身份边界：通用引擎的持久地址就是 `conv.id`（快照里 `sessionFile === conv.id`），
+	 * 所以传了 `sessionFile` 就必须跟它一致；同一 id 在多个席位里都出现时拒绝（不猜）。
 	 */
 	async wakeConversation(
 		conversationId: string,
 		text: string,
+		opts?: { sessionFile?: string; cwd?: string; taskId?: string },
 	): Promise<{ ok: boolean; conversationId?: string; error?: string } | undefined> {
 		if (!text.trim()) return { ok: false, error: "触发指令为空" };
 		if (this.quiesced) return { ok: false, error: "服务器正忙（quiesced），请稍后重试" };
-		for (const session of this.sessions.values()) {
-			if (!session.heldConversations().some((c) => c.id === conversationId)) continue;
+		const persistent = String(opts?.sessionFile ?? "").trim();
+		if (persistent && persistent !== conversationId) {
+			return { ok: false, error: `转录地址与对话 id 不一致，拒绝投递（防串台）：${persistent}` };
+		}
+		const holders = [...this.sessions.values()].filter((session) =>
+			session.heldConversations().some((c) => c.id === conversationId),
+		);
+		if (holders.length > 1) {
+			return {
+				ok: false,
+				error: `对话 id「${conversationId}」在本引擎的 ${holders.length} 个席位里都存在，无法确定是哪一条（防串台）`,
+			};
+		}
+		for (const session of holders) {
 			try {
 				// 只等「受理」：调度执行器不能挂在整轮上（`noteConversation` 与 pi 一样等整轮）。
 				await session.wakeConversation(conversationId, text);

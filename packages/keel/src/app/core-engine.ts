@@ -81,6 +81,7 @@ import {
 	resolveGlobalQuestion,
 } from "./engine-takeover.js";
 import { isOrphanAdoptionExcludedClientId, isUnattendedClientId } from "../client-id-utils.js";
+import { isInsideSessionsDir } from "../session-search.js";
 import {
 	broadcastGlobalInteractions,
 	relayUnattendedInteractionFrame,
@@ -555,6 +556,8 @@ export class CoreEngine implements EngineService {
 			notifyExternalRunning: (clientId) => this.notifyExternalRunning(clientId),
 			parallelReminderEnabled: (clientId) => this.stateStore.getSettings(clientId)?.parallelReminderEnabled !== false,
 			externalParallelPeers: (cwd, convId, clientId) => this.options.externalParallelPeers?.(cwd, convId, clientId),
+			// 会话边界：pi 只认自己 sessions 根下的转录（与 `switch_session` 同一个判据）。
+			ownsSessionFile: (file) => isInsideSessionsDir(this.options.agentDir ?? this.cwd, file),
 		};
 	}
 	chatFromScheduler = (task: Parameters<typeof chatFromScheduler>[1]) =>

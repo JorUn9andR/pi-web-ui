@@ -185,7 +185,7 @@ import { makeCanvasTool } from "./canvas/canvas-agent-tool.js";
 import { buildCompactionInstructions, makeCompactContextTool } from "./compact-context-tool.js";
 import { discoverDiskSkills } from "./skill-discovery.js";
 import { SchedulerStore } from "./scheduler-tasks.js";
-import { deliverScheduledRun, type SchedulerWakeReceipt } from "./scheduler-delivery.js";
+import { createSchedulerExecutor, type SchedulerWakeEngine } from "./scheduler-executor.js";
 import { BackgroundExecutorRegistry } from "./background-executors.js";
 import { HeadlessBrowserFallback } from "./headless-browser.js";
 import { initHttpProxy } from "./http-proxy.js";
@@ -250,7 +250,7 @@ import {
 import { handlePluginMessage } from "./dispatch-plugin-handlers.js";
 import { materializeNativeCliReferences } from "./native-cli-references.js";
 import { CanvasOrchestrator } from "./canvas/canvas-orchestrator.js";
-import { executeScheduledCanvas, validateScheduledCanvas } from "./canvas/canvas-scheduled-task.js";
+import { validateScheduledCanvas } from "./canvas/canvas-scheduled-task.js";
 import { setCanvasBroadcaster, setCanvasRuntime } from "./canvas/canvas-agent-tool.js";
 import { handleCanvasMessage } from "./canvas/canvas-dispatch.js";
 import { registerCanvasHookRoutes, isCanvasHookRequest } from "./canvas/canvas-hooks.js";
@@ -2095,20 +2095,6 @@ function allParallelProjectPeers(
 }
 
 /**
- * 定时任务的路由：这条对话现在归哪个引擎的席位（没人开着 = `undefined`）。
- * 走 `engineHolders()` 这一份清单，不另建引擎表（否则引擎路由会漂）。
- */
-function conversationHolder(conversationId: string): EngineHolder | undefined {
-	const id = String(conversationId ?? "").trim();
-	if (!id) return undefined;
-	for (const holder of engineHolders()) {
-		const svc = holder.service as unknown as SchedulerWakeEngine;
-		if (svc.getConversation?.(id)) return holder;
-	}
-	return undefined;
-}
-
-/**
  * 技能目录（单源：磁盘发现 `server/skill-discovery.ts`）减去该客户端设置里禁用的那些。
  * 只有 `skill` 工具用它；SDK 自己注入的 `<available_skills>` 走 resourceLoader，两处互不覆盖。
  */
@@ -3050,127 +3036,22 @@ const canvasTriggerRunnerInstance = new CanvasTriggerRunner(DATA_DIR, canvasOrch
 canvasTriggerRunner = canvasTriggerRunnerInstance;
 const canvasTriggerPoller = new CanvasTriggerPoller(canvasTriggerStore, canvasTriggerRunnerInstance);
 
-/**
- * 定时任务需要的引擎能力（只有这两个，而且是可选的）：有持有者就投，没持有者就后台跑。
- * 旧代码在这里完全按方法是否存在现场分支，于是四层回落长在了引导文件里、没有测试能覆盖。
- * 策略现在在 `scheduler-delivery.ts`，这里只负责接线。
- */
-interface SchedulerWakeEngine {
-	/** 目标对话的当前 cwd（材料跨 cwd 时先暂存到执行侧；缺失则退回 task.cwd） */
-	getConversation?: (id: string) => { cwd?: string } | undefined;
-	wakeConversation?: (
-		id: string,
-		text: string,
-		opts?: { sessionFile?: string; cwd?: string; taskId?: string },
-	) => Promise<SchedulerWakeReceipt | undefined>;
-	chatFromScheduler?: (t: {
-		id: string;
-		name?: string;
-		cwd: string;
-		prompt: string;
-		model?: string;
-		thinkingLevel?: string;
-		botId?: string;
-	}) => Promise<{ ok: boolean; conversationId?: string; sessionFile?: string; error?: string }>;
-}
-
 const clientTerminals = new ClientTerminalRegistry(CWD);
 const headlessBrowser = new HeadlessBrowserFallback();
 const scheduler = new SchedulerStore(DATA_DIR, {
 	validateTask: (task) => validateScheduledCanvas(DATA_DIR, task),
-	executor: async (task) => {
-		if (task.target === "canvas") {
-			return executeScheduledCanvas(DATA_DIR, canvasOrchestrator, task);
-		}
-		const svc = ensureEngine("pi") as unknown as SchedulerWakeEngine;
-		if (typeof svc.chatFromScheduler !== "function" && typeof svc.wakeConversation !== "function") {
-			return { ok: false, error: "当前引擎不支持定时任务（仅标准 pi 引擎）" };
-		}
-		/** 报告回投：先找「这条对话现在归谁」（通用引擎也能唤醒自己开着的那条，#1112）；
-		 *  没人持有才回退到 pi——只有它能按转录恢复一条已关闭的对话。 */
-		const holder = conversationHolder(String(task.conversationId ?? ""));
-		const holderSvc = (holder?.service ?? null) as unknown as SchedulerWakeEngine | null;
-		const result = await deliverScheduledRun(task, {
-			// R7：执行侧真实 cwd（会话可能被切到别的工作区/工作树）
-			runCwd: (t) => {
-				const id = String(t.conversationId ?? "").trim();
-				if (!id) return undefined;
-				const cwd = holderSvc?.getConversation?.(id)?.cwd ?? svc.getConversation?.(id)?.cwd;
-				return String(cwd ?? "").trim() || undefined;
-			},
-			wake: async (o) => {
-				const opts = {
-					...(o.sessionFile ? { sessionFile: o.sessionFile } : {}),
-					cwd: o.cwd,
-					taskId: o.taskId,
-				};
-				if (holderSvc?.wakeConversation) {
-					const receipt = await holderSvc.wakeConversation(o.conversationId, o.text, opts);
-					if (receipt) return receipt;
-				}
-				// 通用引擎的对话关掉后没有转录可恢复：别让 pi 去认领一条不属于它的对话，直接说实话。
-				if (!holder && !String(o.sessionFile ?? "").trim()) {
-					return { ok: false, error: "原对话已关闭，且没有可恢复的转录地址" };
-				}
-				if ((!holder || holder.engine === "pi") && svc.wakeConversation) {
-					const receipt = await svc.wakeConversation(o.conversationId, o.text, opts);
-					if (receipt) return receipt;
-				}
-				return { ok: false, error: "原对话已不在运行中（通用引擎不能按转录恢复）" };
-			},
-			headless: (t) =>
-				svc.chatFromScheduler
-					? svc.chatFromScheduler({
-							id: t.id,
-							name: t.name,
-							cwd: t.cwd,
-							prompt: t.prompt,
-							model: t.model,
-							thinkingLevel: t.thinkingLevel,
-							...(t.botId ? { botId: t.botId } : {}),
-						})
-					: Promise.resolve({ ok: false, error: "当前引擎不支持后台执行定时任务" }),
-			notice: (level, text, textEn) => pushNoticeToAll(level, text, textEn),
-		});
-		// 老任务只存了运行时 id：补录持久地址必须是「成功投递」的显式产物（issue #959）。
-		// 不能用任意结果里的 sessionFile 反推：唤醒失败转无头执行时它也带着一个 sessionFile，
-		// 那会把绑定永久改到无头会话上。
-		const backfill = result.backfill;
-		if (!String(task.sessionFile ?? "").trim() && backfill?.sessionFile) {
-			try {
-				scheduler.rebind(task.id, {
-					sessionFile: backfill.sessionFile,
-					conversationId: backfill.conversationId ?? "",
-				});
-			} catch {}
-		}
-		try {
-			const taskLabel = String(task.name ?? "").trim() || task.id;
-			const targetConvId = result.conversationId || task.conversationId || undefined;
-			const targetSessionFile = result.sessionFile || task.sessionFile || undefined;
-			notificationService.push({
-				title: result.ok ? `定时任务已完成：${taskLabel}` : `定时任务执行失败：${taskLabel}`,
-				body: result.error ? result.error : task.prompt.slice(0, 160),
-				level: result.ok ? "success" : "error",
-				sourceKind: task.botId ? "bot" : "scheduler",
-				sourceId: task.botId || task.id,
-				sourceName: task.botId ? `Bot · ${task.botId}` : "定时任务",
-				target:
-					targetConvId || targetSessionFile
-						? {
-								kind: "conversation",
-								taskId: task.id,
-								...(targetConvId ? { conversationId: targetConvId } : {}),
-								...(targetSessionFile ? { sessionFile: targetSessionFile } : {}),
-								...(task.cwd ? { cwd: task.cwd } : {}),
-							}
-						: task.botId
-							? { kind: "bot", botId: task.botId }
-							: { kind: "view", view: "scheduler" },
-			});
-		} catch {}
-		return result;
-	},
+	// 接线（路由 / 回执 / 通知）单源在 `scheduler-executor.ts`：引导文件里不再内联一份四层回落。
+	executor: createSchedulerExecutor({
+		dataDir: DATA_DIR,
+		canvas: canvasOrchestrator,
+		store: () => scheduler,
+		engines: () => engineHolders(),
+		ensurePi: () => ensureEngine("pi") as unknown as SchedulerWakeEngine,
+		notice: (level, text, textEn) => pushNoticeToAll(level, text, textEn ?? text),
+		publish: (notification) => {
+			notificationService.push(notification);
+		},
+	}),
 	onChange: () => pushSchedulerTasks(),
 	notify: (level, text, textEn) => pushNoticeToAll(level, text, textEn ?? text),
 	onTaskRemoved: (taskId) => {

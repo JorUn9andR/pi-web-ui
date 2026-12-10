@@ -130,8 +130,10 @@ server/
 ├── lsp-tool.ts             # 导出给 AI 的原生 LSP 语言服务器工具
 ├── plan-manager.ts         # 结构化任务计划看板与步骤状态机（Plan Mode / Step State Machine）
 ├── schedule-agent-tool.ts  # 把内置调度器暴露给 Agent（issue #193）
-├── scheduler-tasks.ts      # 内置定时任务调度（issue #184）：任务 CRUD + cron/间隔触发 + 无头执行
+├── scheduler-tasks.ts      # 内置定时任务调度（issue #184）：任务 CRUD + cron/间隔触发 + 槽位推进 + SQLite 持久化 + 单次执行 scope
 ├── scheduler-delivery.ts   # 定时任务报告投递策略（#959）：按转录寻址、投不进就退后台且绑定不改（一个地址、一道门、回执如实）
+├── scheduler-executor.ts   # 定时任务执行器（组合根）：持有者路由 → 投递策略 → 回执补录 → 通知中心（引导文件不再内联四层回落）
+├── scheduler-run-scope.ts  # 单次执行的收尾 scope（Cordis `Scope`）：中止信号 / 硬超时 / 父 scope 登记只有 `dispose()` 一个出口
 ├── tool-info.ts            # 工具定义说明（工具卡右键 → 显示工具详细信息）：按名现取 SDK / DSH 运行时的工具定义 → `tool_info`（定义是大对象，不进快照；DSH 拿不到时回 `unsupported`）
 ├── tool-prompt-overrides.ts # 逐工具文案覆盖（设置→工具区「编辑文案」）：归一化 + 给会话 _toolRegistry 打 description/snippet/guidelines 补丁（出厂定义永不动，可复原）
 ├── load-tools-tool.ts      # 工具延迟加载入口（load_tools）：目录（名字 + 一行摘要）在系统提示词里，模型按需把参数 schema 拉进本对话

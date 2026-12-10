@@ -46,6 +46,33 @@ describe("定时任务唤醒原对话（#1046）", () => {
 		expect(getConversationInfo(new Map([["a", fakeRuntime(conv)]]), "c-2")).toEqual({ cwd: "/p" });
 		expect(getConversationInfo(new Map(), "c-2")).toBeUndefined();
 	});
+
+	it("只有运行时 id、且多个客户端里都有同名 id：拒绝猜测（防串台），不做任何投递", async () => {
+		const noteA = vi.fn(async () => {});
+		const noteB = vi.fn(async () => {});
+		const runtimes = new Map([
+			["client-a", fakeRuntime({ id: "c-2", meta: { cwd: "/a" } }, noteA)],
+			["client-b", fakeRuntime({ id: "c-2", meta: { cwd: "/b" } }, noteB)],
+		]);
+		const receipt = await wakeConversation({ ...base, runtimes }, "c-2", "hi", {});
+		expect(receipt.ok).toBe(false);
+		expect(receipt.error).toContain("防串台");
+		expect(noteA).not.toHaveBeenCalled();
+		expect(noteB).not.toHaveBeenCalled();
+	});
+
+	it("转录文件不属于本引擎时拒绝按它恢复（不把别人的会话开起来）", async () => {
+		const attach = vi.fn(async () => ({}) as any);
+		const receipt = await wakeConversation(
+			{ ...base, runtimes: new Map(), attach, ownsSessionFile: () => false },
+			"c-2",
+			"hi",
+			{ sessionFile: "/elsewhere/events.jsonl" },
+		);
+		expect(receipt.ok).toBe(false);
+		expect(receipt.error).toContain("不属于本引擎");
+		expect(attach).not.toHaveBeenCalled();
+	});
 });
 
 describe("回合计时（#1054）", () => {

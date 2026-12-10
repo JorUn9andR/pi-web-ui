@@ -110,13 +110,33 @@ describe("通用引擎的定时任务唤醒（#1112）", () => {
 	});
 
 	it("接线守卫：调度执行器按「谁持有这条对话」路由，桥接按「对话开着才投」声明", () => {
-		const indexPath = join(__dirname, "../..", "server/index.ts");
-		const index = readFileSync(indexPath, "utf8");
-		expect(index).toContain('conversationHolder(String(task.conversationId ?? ""))');
-		expect(index).toContain("holderSvc.wakeConversation");
+		// 路由/回执/通知的接线单源在 `server/scheduler-executor.ts`（引导文件里不再内联一份四层回落）。
+		const executorPath = join(__dirname, "../..", "server/scheduler-executor.ts");
+		const executor = readFileSync(executorPath, "utf8");
+		expect(executor).toContain("deps.engines()");
+		expect(executor).toContain("holderSvc.wakeConversation");
+		expect(executor).toContain('holder.engine === "pi"');
+		// 引导文件只做接线：不许再长回一份独立的路由。
+		const index = readFileSync(join(__dirname, "../..", "server/index.ts"), "utf8");
+		expect(index).toContain("createSchedulerExecutor({");
+		expect(index).not.toContain("holderSvc.wakeConversation");
 		const bridge = readFileSync(join(__dirname, "../..", "server/tool-bridge-host.ts"), "utf8");
 		expect(bridge).toContain("resumable: false");
 		expect(bridge).toContain("executionSource: () => ({");
 		expect(bridge).not.toContain('delivery: "panel"');
+	});
+
+	it("持久地址与对话 id 不一致时拒绝投递（防串台）", async () => {
+		const { service, prompts } = makeService();
+		const session = (await service.attach("u1", () => {})) as UniversalSession;
+		const convId = session.heldConversations()[0]!.id;
+
+		const receipt = await service.wakeConversation(convId, "[定时任务 t5] 该汇报了", {
+			sessionFile: "uconv-someone-else",
+		});
+		expect(receipt?.ok).toBe(false);
+		expect(receipt?.error).toContain("防串台");
+		expect(prompts).toHaveLength(0);
+		await service.disposeAll();
 	});
 });
