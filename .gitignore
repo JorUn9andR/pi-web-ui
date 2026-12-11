@@ -57,6 +57,8 @@ tests/scratch/
 
 __pycache__/
 *.py[cod]
+# 插件自带的 Python 虚拟环境（`uv venv` / `python -m venv` 的产物，不进仓库）
+.venv/
 .zcodeignore
 *.bak
 
