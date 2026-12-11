@@ -1,7 +1,7 @@
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { bgJobRow } from "../../bg-job-row.js";
-import type { BackgroundPort } from "../../contracts/background.js";
+import type { BackgroundToolPort } from "../../contracts/background.js";
 import { BG_TASK_TOOL_NAME } from "../../tool-names.js";
 
 const parameters = Type.Object({
@@ -12,7 +12,14 @@ const parameters = Type.Object({
 	input: Type.Optional(Type.String()),
 });
 
-export function makeBgTaskTool(options: { background: () => BackgroundPort | undefined }): ToolDefinition {
+export function makeBgTaskTool(options: {
+	background: () => BackgroundToolPort | undefined;
+	/**
+	 * 增量读的游标归属（对话 id）。同一份 `bg-tasks` 日志可能被两个对话同时轮询，
+	 * 共用一条游标就会互相偷输出（A 读过的，B 再也看不到）。
+	 */
+	conversation?: () => string | undefined;
+}): ToolDefinition {
 	return defineTool<typeof parameters, Record<string, unknown>>({
 		name: BG_TASK_TOOL_NAME,
 		label: "Background Tasks",
@@ -58,7 +65,8 @@ export function makeBgTaskTool(options: { background: () => BackgroundPort | und
 						? Math.max(1, Math.min(200, Math.floor(input.tailLines)))
 						: 40;
 				const incremental = input.incremental === true;
-				const res = bg.getJobStatus?.(jobId, tailLines, { incremental });
+				const consumer = options.conversation?.() || undefined;
+				const res = bg.getJobStatus?.(jobId, tailLines, { incremental, ...(consumer ? { consumer } : {}) });
 				if (!res || !res.ok || !res.job) {
 					return {
 						content: [{ type: "text", text: res?.error ?? `Job "${jobId}" not found` }],

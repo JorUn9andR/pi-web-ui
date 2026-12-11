@@ -1,5 +1,6 @@
 import {
 	createBashToolDefinition,
+	createLocalBashOperations,
 	createEditToolDefinition,
 	createFindToolDefinition,
 	createGrepToolDefinition,
@@ -15,6 +16,9 @@ import type { ApprovalRule } from "../../approval-rules.js";
 import type { ServerLang } from "../../i18n.js";
 import type { RemoteSdkOperationsFactory } from "../../contracts/remote-ops.js";
 import type { BackgroundPort, BashAbortRegistry } from "../../contracts/background.js";
+import { bgJobRow } from "../../bg-job-row.js";
+import { resolveBackgroundTimeoutSec, withDefaultBashTimeout } from "./bash-timeout.js";
+import { resolveShellPath } from "./bash-shell.js";
 
 const BASH_TOOL_PARAMETERS = Type.Object({
 	command: Type.String(),
@@ -108,10 +112,11 @@ export function createGuardedBuiltinTools(
 ): ToolDefinition[] {
 	// 远程工作区要用 SSH/SFTP 的文件与命令操作（宿主注入）；非远程或没注入就走本地实现（老树同口径）。
 	const remoteOps = options.remoteOpsOf?.(options.cwd);
-	const baseBash = createBashToolDefinition(
-		options.cwd,
-		remoteOps?.bash ? { operations: remoteOps.bash as never } : undefined,
-	);
+	// shellPath 必须从 `settings.json` 透传（issue #866）：不传时 SDK 只按 `%ProgramFiles%\Git`
+	// 与 PATH 探测，Windows 上 Git 装在别处的用户每次 bash 都 "No bash shell found"。
+	const baseBash = createBashToolDefinition(options.cwd, {
+		operations: (remoteOps?.bash ?? createLocalBashOperations({ shellPath: resolveShellPath(options.cwd) })) as never,
+	});
 	const bash: ToolDefinition = {
 		...(baseBash as ToolDefinition),
 		parameters: BASH_TOOL_PARAMETERS,
@@ -125,10 +130,8 @@ export function createGuardedBuiltinTools(
 			};
 			const bg = options.background?.();
 			const command = String(raw.command ?? "").trim();
-			const timeoutSec =
-				typeof raw.timeout === "number" && Number.isFinite(raw.timeout) && raw.timeout > 0
-					? Math.floor(raw.timeout)
-					: 0;
+			// 后台任务 / 前台校准都走宿主单源（`bash-timeout.ts`）：后台「0 = 不限」、前台「缺省 120s」。
+			const timeoutSec = resolveBackgroundTimeoutSec(raw.timeout);
 			const notificationTimeoutSec =
 				typeof raw.notificationTimeoutSec === "number" &&
 				Number.isFinite(raw.notificationTimeoutSec) &&
@@ -156,7 +159,15 @@ export function createGuardedBuiltinTools(
 				].join("\n");
 				return {
 					content: [{ type: "text", text }],
-					details: { background: true, jobId: job.id, pid: job.pid, logPath: job.logPath },
+					details: {
+						background: true,
+						jobId: job.id,
+						pid: job.pid,
+						logPath: job.logPath,
+						// 与 `bg_task` / `bg_servers` 同一种 job 行：面板「本对话的后台任务」只认这个形状。
+						// 少了它，任务运行期间对话内列表与计数看不见它（只能等终态通知才出现）。
+						job: bgJobRow(job),
+					},
 				} as never;
 			}
 
@@ -197,11 +208,22 @@ export function createGuardedBuiltinTools(
 				].join("\n");
 				return {
 					content: [{ type: "text", text }],
-					details: { background: true, promoted: true, jobId: res.job.id, pid: res.job.pid, logPath: res.job.logPath },
+					details: {
+						background: true,
+						promoted: true,
+						jobId: res.job.id,
+						pid: res.job.pid,
+						logPath: res.job.logPath,
+						// 转后台那一刻起它就是正式任务：把 job 行一起交给转录，面板立刻有这一条。
+						job: bgJobRow(res.job),
+					},
 				} as never;
 			}
 
-			return await baseBash.execute(toolCallId, params as never, signal, onUpdate, ctx);
+			// 默认硬超时在**唯一执行出口**补上：SDK 的 bash 是「无默认超时」，且 `timeout: 0` 会直接抛
+			// `Invalid timeout`（`server/tool-prompts.ts` 却告诉模型「default 120s」）。
+			// 不补这一层就是「文档写 120s、实际无限等，靠 20 分钟看门狗收尸」。
+			return await baseBash.execute(toolCallId, withDefaultBashTimeout(raw) as never, signal, onUpdate, ctx);
 		},
 	};
 	const write = withClaimGuidance(

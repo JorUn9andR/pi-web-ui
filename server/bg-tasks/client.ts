@@ -11,7 +11,16 @@ import type { BgTaskSnapshot, BgTaskSpec } from "./types.js";
 import type { BgTaskRegistry } from "./registry.js";
 import type { BackgroundJobsPort, JobRegistrySpec, JobSnapshotCompat } from "./port.js";
 
+/**
+ * 终态原因：**先读注册表写下的事实**（`BgTaskSnapshot.reason`），老记录才回落到推断。
+ *
+ * 以前这里是唯一来源、且靠 `error.startsWith("timeout after")` 反推 —— 于是
+ * `spawn-error` 永远不会出现（起不来的任务被报成 "exited with code null"、info 级别）。
+ * 反解文案是错的层级：措辞一改（或本地化）判据就静默失效。
+ */
 function reasonOf(task: BgTaskSnapshot): JobSnapshotCompat["reason"] {
+	if (task.reason) return task.reason;
+	// 兼容早期 metadata（没有 reason 字段）：只认状态，不猜文案。
 	if (task.status === "completed") return "exit";
 	if (task.status === "killed") return "killed";
 	if (task.error?.startsWith("timeout after")) return "timeout";
@@ -33,6 +42,9 @@ export function toJobSnapshot(task: BgTaskSnapshot): JobSnapshotCompat {
 		logPath: task.outputPath,
 		state: task.status === "running" ? "running" : "exited",
 		exitCode: task.exitCode ?? null,
+		// 重启要复原同一条 spec：硬超时与进度提醒跟着快照走，别在 restart 时丢掉。
+		...(task.timeoutSec ? { timeoutSec: task.timeoutSec } : {}),
+		...(task.notificationTimeoutSec ? { notificationTimeoutSec: task.notificationTimeoutSec } : {}),
 		...(task.status === "running" ? {} : { reason: reasonOf(task) }),
 	};
 }
@@ -46,24 +58,35 @@ export function toJobSpec(spec: JobRegistrySpec, clientId?: string): BgTaskSpec 
 		...(spec.idleTimeoutSec ? { idleTimeoutSec: spec.idleTimeoutSec } : {}),
 		...(spec.notificationTimeoutSec ? { progressNotifySec: spec.notificationTimeoutSec } : {}),
 		...(spec.origin ? { origin: spec.origin } : {}),
+		...(spec.foreground ? { foreground: true } : {}),
 		...(clientId ? { clientId } : {}),
 	};
 }
 
 export class ClientJobs implements BackgroundJobsPort {
 	private readonly resolveClientId: () => string | undefined;
+	private readonly canonicalize: (id: string) => string;
 
+	/**
+	 * `clientId` 可以是函数（过户后要跟着活的那一个走）；`canonicalize` 把**身份归一**，
+	 * 用于孤儿运行时过户：老 id 起的任务与新 id 是同一份会话，不能因为换了个 id 就“看不见 / 停不了”。
+	 * 映射本身的单源在宿主（`BackgroundTaskService.rebindClient` → `resolveClientId`），这里只问。
+	 */
 	constructor(
 		private readonly registry: BgTaskRegistry,
 		clientId?: string | (() => string | undefined),
+		canonicalize: (id: string) => string = (id) => id,
 	) {
 		this.resolveClientId = typeof clientId === "function" ? clientId : () => clientId;
+		this.canonicalize = canonicalize;
 	}
 
-	/** 这个客户端能不能看见这条任务（没有 clientId 视图 = 全看得见）。 */
+	/** 这个客户端能不能看见这条任务（没有 clientId 视图 = 全看得见；两边都先归一再比）。 */
 	private visible(task: BgTaskSnapshot): boolean {
 		const id = this.resolveClientId();
-		return id === undefined || task.clientId === id;
+		if (id === undefined) return true;
+		if (!task.clientId) return false;
+		return this.canonicalize(task.clientId) === this.canonicalize(id);
 	}
 
 	private mine(): BgTaskSnapshot[] {
@@ -101,7 +124,7 @@ export class ClientJobs implements BackgroundJobsPort {
 		return this.owned(id) ? this.registry.tail(id, lines) : "";
 	}
 
-	readNew(id: string, opts: { advance?: boolean } = {}): string {
+	readNew(id: string, opts: { advance?: boolean; consumer?: string } = {}): string {
 		return this.owned(id) ? this.registry.readNew(id, opts) : "";
 	}
 
@@ -125,6 +148,35 @@ export class ClientJobs implements BackgroundJobsPort {
 			...(result.snapshot ? { snapshot: toJobSnapshot(result.snapshot) } : {}),
 			tail: result.tail,
 		};
+	}
+
+	/**
+	 * 前台等待 → 超时才转后台的**唯一实现**（`runJobWithWait` 的语义就这么两条）：
+	 *
+	 * · 等待窗口内跑完：结果已经随这次调用返回，直接 `forget`（记录 + 日志一起删）——
+	 *   它从没属于过「后台任务」，留在面板上就是一条没人认领的「已完成」；
+	 * · 窗口到了还在跑：`promote` 成真后台任务（此刻进面板，退出时照旧通知）；
+	 * · 调用方中止（ESC / 上层 abort）：进程正在被收，同样不留行。
+	 *
+	 * 曾经的坑（issue 级现场）：每个 `bash(waitMs=...)` 都把命令登记成任务并永久保留终态，
+	 * 于是面板里攒出上百条「已完成 · exit=0」——用户从没起过后台任务。
+	 */
+	async runJobWithWait(
+		spec: JobRegistrySpec,
+		waitMs: number,
+		signal?: AbortSignal,
+	): Promise<{ completed: boolean; job: JobSnapshotCompat; output: string }> {
+		const wait = Number.isFinite(waitMs) && waitMs > 0 ? Math.floor(waitMs) : 0;
+		if (wait === 0) return { completed: false, job: this.start({ ...spec, foreground: false }), output: "" };
+		const job = this.start({ ...spec, foreground: true });
+		const res = await this.registry.awaitCompletionOrTimeout(job.id, wait, signal);
+		const snapshot = res.snapshot ? toJobSnapshot(res.snapshot) : job;
+		if (res.completed) {
+			this.forget(job.id);
+		} else if (!signal?.aborted) {
+			this.registry.promote(job.id);
+		}
+		return { completed: res.completed, job: snapshot, output: res.tail };
 	}
 
 	kill(id: string): boolean {

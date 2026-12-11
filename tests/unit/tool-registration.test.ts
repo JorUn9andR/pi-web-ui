@@ -62,8 +62,6 @@ const HARNESS = new Set([LOAD_TOOLS_TOOL_NAME]);
 const BOT_ONLY = new Set(GROUP_BOT_TOOL_CATALOG.map((t) => t.name));
 
 const FACTORY_TOOLS: Record<string, string[]> = {
-	makeAdaptiveBashTool: ["bash"],
-	makeKillableBashTool: ["bash"],
 	makeTerminalBashTool: ["bash"],
 	makePersistentTerminalTools: [...TERMINAL_TOOL_NAMES],
 	makeReadDirTool: ["read"],
@@ -129,8 +127,6 @@ const MOUNT_POINTS = [
  */
 const NOT_MOUNTED: Record<string, string> = {
 	// SDK 内置工具（bash / read / edit）由 guarded 包装提供，这些是旧实现留下的旁支。
-	makeAdaptiveBashTool: "bash 走 SDK 内置 + guarded 包装",
-	makeKillableBashTool: "bash 走 SDK 内置 + guarded 包装",
 	makeTerminalBashTool: "bash 走 SDK 内置 + guarded 包装",
 	makeReadDirTool: "read 走 SDK 内置",
 	makeEditToolDefinition: "edit 走 SDK 内置",

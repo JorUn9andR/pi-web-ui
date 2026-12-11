@@ -14,6 +14,22 @@ const BG_BIND_WAIT_MS = 1500;
 
 export const BG_CLEANUP_FALLBACK_MIN = 30;
 
+/**
+ * 「自动清理」阈值的**唯一解析**：入参 > 设置项 `bgAutoCleanupMin` > 兜底 30 分钟。
+ *
+ * 以前这段式子（带两处「非有限 / 负 / 0 回兜底」）在 core 适配器与通用引擎席位各拄一遍，
+ * 改一处忘一处就是「一个引擎会自动清理、另一个不会」。
+ */
+export function resolveCleanupThresholdMs(
+	minutesOverride: number | undefined,
+	policyMinutes: number | undefined,
+): number {
+	const override = Number(minutesOverride);
+	const policy = Number(policyMinutes ?? 0);
+	const minutes = Number.isFinite(override) && override > 0 ? override : Number.isFinite(policy) ? policy : 0;
+	return (minutes > 0 ? minutes : BG_CLEANUP_FALLBACK_MIN) * 60_000;
+}
+
 export function staleLeftovers(
 	entries: ReadonlyArray<{ port: number; pid: number; since: number; keep?: boolean }>,
 	opts: { now: number; thresholdMs: number },

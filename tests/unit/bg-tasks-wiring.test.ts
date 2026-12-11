@@ -41,6 +41,7 @@ describe("后台任务模块接线", () => {
 			"port.ts",
 			"registry.ts",
 			"shell.ts",
+			"tool-face.ts",
 			"types.ts",
 		]);
 	});
@@ -144,15 +145,47 @@ describe("旧 JobRegistry 已退役（统一到 server/bg-tasks/）", () => {
 	});
 
 	it("bash({background:true}) 与面板都走新注册表（同一份真值）", () => {
-		const bashTool = readFileSync(join(ROOT, "server", "bash-tool.ts"), "utf8");
-		expect(bashTool).toContain('from "./bg-tasks/index.js"');
+		// 活的 bash 是内核的 guarded（旧的 `server/bash-tool.ts` 已删除）：它只认 `BackgroundPort`，
+		// 自己不起进程、也不认第二份注册表。
+		const guarded = readFileSync(join(ROOT, "packages/keel/src/adapters/tools/guarded.ts"), "utf8");
+		expect(guarded).toContain("bg.startJob(");
+		expect(guarded).toContain("bgJobRow(");
 		const service = readFileSync(join(ROOT, "server", "background-task-service.ts"), "utf8");
 		expect(service).toContain("backgroundTaskHost(");
 		expect(service).toContain("new ClientJobs(");
 		// 一个 dataDir 一份真值：服务里不许再按客户端 new 注册表。
 		expect(codeOf(service)).not.toMatch(/new BgTaskRegistry\(/);
 		const adapter = readFileSync(join(ROOT, "server", "core-background-adapter.ts"), "utf8");
-		expect(adapter).toContain("bgTasksDir(options.dataDir)");
+		// 适配器不许再自建注册表（第二份实例会对同一目录做重启对账，把对方跑着的任务判成 failed）：
+		// 任务面一律走宿主服务，面板一律走 `createBackgroundPanel`。
+		expect(codeOf(adapter)).not.toMatch(/new (BgTaskRegistry|CompatJobRegistry)\(/);
+		expect(adapter).toContain("createBackgroundPanel(");
+		// 工具面只有一个实现：适配器与 universal 桥都转交 `tool-face.ts`，谁都不许再手写一份
+		// （universal 桥以前是 `Boolean(promise)` 恒报成功 + 面板行冒充任务列表的假实现）。
+		expect(adapter).toContain("backgroundToolFace(");
+		expect(adapter).not.toContain("incremental === true");
+		const universal = readFileSync(join(ROOT, "server", "universal", "universal-session.ts"), "utf8");
+		expect(universal).toContain("backgroundToolFace(");
+		expect(universal).not.toContain("as unknown as import(");
+	});
+
+	it("面板装配只有一处（BgServerTracker 只在 background-panel.ts 里 new）", () => {
+		const offenders: string[] = [];
+		const walk = (dir: string): void => {
+			for (const entry of readdirSync(dir, { withFileTypes: true })) {
+				const path = join(dir, entry.name);
+				if (entry.isDirectory()) {
+					if (entry.name === "node_modules" || entry.name === "dist") continue;
+					walk(path);
+					continue;
+				}
+				if (!entry.name.endsWith(".ts") || entry.name === "background-panel.ts") continue;
+				const code = codeOf(readFileSync(path, "utf8"));
+				if (/new BgServerTracker\(/.test(code)) offenders.push(path.slice(ROOT.length));
+			}
+		};
+		walk(join(ROOT, "server"));
+		expect(offenders, "端口行装配应该只在 server/background-panel.ts 里做一次").toEqual([]);
 	});
 
 	it("任务目录不再出现 <dataDir>/jobs（旧落点只剩 bg-tasks）", () => {

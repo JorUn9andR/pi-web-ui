@@ -1,8 +1,18 @@
+/**
+ * bash 工具必须尊重 `settings.json` 的 `shellPath`（issue #866）。
+ *
+ * 回归：SDK 的 `createLocalBashOperations()` 不传 `shellPath` 时只去 `%ProgramFiles%\Git` 与 PATH 找 bash，
+ * Windows 上 Git 装在别处的用户因此每次 bash 都 "No bash shell found"。这段解析以前住在
+ * `server/bash-tool.ts`（旧封装，生产已不 import），所以**活的 guarded 路径其实一直没接上**。
+ *
+ * 这里直接打生产路径：`createGuardedBuiltinTools` → `bash`。
+ */
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { makeKillableBashTool } from "../../server/bash-tool.js";
+import { createGuardedBuiltinTools } from "../../packages/keel/src/adapters/tools/guarded.js";
+import { resolveShellPath } from "../../packages/keel/src/adapters/tools/bash-shell.js";
 
 const dirs: string[] = [];
 
@@ -24,27 +34,46 @@ afterAll(() => {
 	vi.unstubAllEnvs();
 });
 
+function bashTool(cwd: string) {
+	const tools = createGuardedBuiltinTools({
+		cwd,
+		getLang: () => "en",
+		askApproval: async () => ({ decision: "approve" }),
+	});
+	const bash = tools.find((tool) => tool.name === "bash");
+	if (!bash) throw new Error("没有 bash 工具");
+	return bash as unknown as {
+		execute: (
+			id: string,
+			params: unknown,
+			signal: undefined,
+			onUpdate: undefined,
+			ctx: unknown,
+		) => Promise<{ content?: Array<{ type: string; text?: string }> }>;
+	};
+}
+
 function runBash(cwd: string, command: string): Promise<{ content?: Array<{ type: string; text?: string }> }> {
-	const tool = makeKillableBashTool(cwd, new Set<AbortController>(), () => "en");
-	return tool.execute("shell-path", { command, timeout: 30 } as never, undefined, undefined, {
+	return bashTool(cwd).execute("shell-path", { command, timeout: 30 }, undefined, undefined, {
 		sessionManager: {
 			getSessionId: () => "bash-shell-path",
 			getSessionDir: () => cwd,
 			getSessionFile: () => join(cwd, "session.jsonl"),
 		},
 		cwd,
-	} as never) as Promise<{ content?: Array<{ type: string; text?: string }> }>;
+	});
 }
 
-describe("bash 工具尊重 settings.json 的 shellPath（issue #866）", () => {
-	// 回归：以前 makeKillableBashTool 直接 `createLocalBashOperations()`，SDK 拿不到 shellPath，
-	// 只会去 %ProgramFiles%\Git 和 PATH 找 bash。Windows 上 Git 装在别处的用户因此全盘失败。
-	// 这里用「配置了一个不存在的 shellPath」做探针：CLI 会明确报 Custom shell path not found，
-	// 若仍然偷偷用默认 shell 跑通，就说明配置被吞了。
+describe("settings.json 的 shellPath 透传（issue #866）", () => {
+	it("解析出的就是配置里的那一个（与 CLI 同源）", () => {
+		const configured = join(tempDir("bash-shell-cfg-"), "bash");
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDirWithShellPath(configured));
+		expect(resolveShellPath(tempDir("bash-shell-probe-"))).toBe(configured);
+	});
+
 	it("配置的 shellPath 缺失时按 CLI 语义报错，而不是静默回落到默认 shell", async () => {
 		const missing = join(tempDir("bash-shell-missing-"), "bash");
-		const agentDir = agentDirWithShellPath(missing);
-		vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+		vi.stubEnv("PI_CODING_AGENT_DIR", agentDirWithShellPath(missing));
 		const cwd = tempDir("bash-shell-cwd-");
 
 		await expect(runBash(cwd, "echo hi")).rejects.toThrow(/Custom shell path not found/);

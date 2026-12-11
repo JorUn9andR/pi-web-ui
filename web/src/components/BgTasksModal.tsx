@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FiChevronDown, FiChevronRight, FiLayers, FiRefreshCw, FiSquare, FiX } from "react-icons/fi";
+import { JOB_TASK_PREFIX } from "../../../packages/keel/src/protocol-background.js";
 import type { BgServer, UiPluginInfo } from "../types";
 import type { BgTaskEntry } from "../bg-task-entry";
 import { bgTaskStatusDotClass, bgTaskStatusKey } from "../bg-task-entry";
@@ -15,6 +16,11 @@ import { PluginPage } from "./PluginPage";
 
 interface BgTasksModalProps {
 	servers: BgServer[];
+	/**
+	 * 本连接的客户端 id：日志 / stdin 两条 HTTP 路由的隔离判据（服务端按 `ClientJobs` 视图过滤）。
+	 * 缺省 = 拿不到身份，实时日志不轮询（不发无主请求）。
+	 */
+	clientId?: string;
 	/** `pi-background-tasks` 在本对话里的任务（运行中 + 未清除的终态），由转录派生。 */
 	tasks?: BgTaskEntry[];
 	onClearFinished?: () => void;
@@ -44,6 +50,7 @@ function kindOf(s: BgServer): NonNullable<BgServer["kind"]> {
 
 export function BgTasksModal({
 	servers,
+	clientId,
 	tasks = [],
 	onClearFinished,
 	onClearTask,
@@ -62,7 +69,23 @@ export function BgTasksModal({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, []);
 
-	const jobs = useMemo(() => servers.filter((s) => kindOf(s) === "job"), [servers]);
+	/**
+	 * 同一个任务不能画两行：转录段（本对话证据）已经有一条时，`servers` 段不再重复它。
+	 * 两段的真值来源不同（注册表帧 vs 转录派生），状态可能瞬时不一致；以「本对话」那条为准，
+	 * 属于别的对话 / 没有转录证据的 job 行仍留在下面这段（跨对话也要能看见）。
+	 */
+	const taskIds = useMemo(() => new Set(tasks.map((task) => task.id)), [tasks]);
+	const visibleServers = useMemo(
+		() =>
+			servers.filter((server) => {
+				if (kindOf(server) !== "job" || !server.taskId) return true;
+				const id = server.taskId.startsWith(JOB_TASK_PREFIX)
+					? server.taskId.slice(JOB_TASK_PREFIX.length)
+					: server.taskId;
+				return !taskIds.has(id);
+			}),
+		[servers, taskIds],
+	);
 	/** job 行的状态词（终态行也会留在面板上：回看「刚才跑完的是什么」）。 */
 	const jobStatusOf = (s: BgServer): BgTaskStatus =>
 		kindOf(s) === "job" ? (normalizeBgTaskStatus(s.status) ?? "running") : "running";
@@ -130,21 +153,23 @@ export function BgTasksModal({
 	};
 
 	useEffect(() => {
-		if (!liveLogTarget) return;
+		// 没有客户端身份就不发请求：服务端这两条路由按 `clientId` 做隔离，无主请求只会拿到 400。
+		if (!liveLogTarget || !clientId) return;
 		let cancelled = false;
 		liveLogOffsetRef.current = null;
 		setLiveLogText("");
 		setLiveLogStatus("running");
 		setLiveLogError(null);
 
+		const endpoint = `/api/bg-tasks/${encodeURIComponent(liveLogTarget.id)}/log`;
 		const poll = async () => {
 			try {
 				const offset = liveLogOffsetRef.current;
-				const url =
-					offset === null
-						? `/api/bg-tasks/${encodeURIComponent(liveLogTarget.id)}/log`
-						: `/api/bg-tasks/${encodeURIComponent(liveLogTarget.id)}/log?offset=${offset}`;
-				const res = await requestJson<{ text: string; next: number; status: string }>(url);
+				const params = new URLSearchParams({ clientId });
+				if (offset !== null) params.set("offset", String(offset));
+				const res = await requestJson<{ text: string; next: number; pending?: number; status: string }>(
+					`${endpoint}?${params.toString()}`,
+				);
 				if (cancelled) return;
 				liveLogOffsetRef.current = res.next;
 				setLiveLogStatus(res.status);
@@ -154,7 +179,8 @@ export function BgTasksModal({
 						return combined.length > 100_000 ? combined.slice(-100_000) : combined;
 					});
 				}
-				if (res.status !== "running") {
+				// 终态但还有没读完的尾巴（一次最多回一窗）：继续拉到 pending=0，否则尾部输出会整段丢掉。
+				if (res.status !== "running" && !res.pending) {
 					clearInterval(timer);
 				}
 			} catch (err) {
@@ -171,7 +197,7 @@ export function BgTasksModal({
 			cancelled = true;
 			clearInterval(timer);
 		};
-	}, [liveLogTarget]);
+	}, [liveLogTarget, clientId]);
 
 	useEffect(() => {
 		const el = liveLogPreRef.current;
@@ -183,9 +209,10 @@ export function BgTasksModal({
 		const payload = `${stdinInput}\n`;
 		setStdinInput("");
 		try {
-			await requestJson(`/api/bg-tasks/${encodeURIComponent(liveLogTarget.id)}/input`, {
-				body: { input: payload },
-			});
+			await requestJson(
+				`/api/bg-tasks/${encodeURIComponent(liveLogTarget.id)}/input?${new URLSearchParams({ clientId: clientId ?? "" }).toString()}`,
+				{ body: { input: payload } },
+			);
 		} catch (err) {
 			setLiveLogError(err instanceof Error ? err.message : String(err));
 		}
@@ -281,7 +308,7 @@ export function BgTasksModal({
 			</div>
 
 			<div className="bg-task-body">
-				{servers.length === 0 && tasks.length === 0 ? (
+				{visibleServers.length === 0 && tasks.length === 0 ? (
 					<div className="bg-task-empty">
 						<FiLayers />
 						<span>{t("bgTasksEmpty")}</span>
@@ -396,9 +423,9 @@ export function BgTasksModal({
 					</div>
 				)}
 
-				{servers.length > 0 && (
+				{visibleServers.length > 0 && (
 					<div className="bg-task-running">
-						{servers.map((s) => {
+						{visibleServers.map((s) => {
 							const kind = kindOf(s);
 							const isPlugin = kind === "plugin";
 							const isJob = kind === "job";
@@ -549,7 +576,7 @@ export function BgTasksModal({
 				<button
 					type="button"
 					className="btn bg-task-btn ghost danger sm"
-					disabled={stoppingAll || (servers.length === 0 && tasks.length === 0)}
+					disabled={stoppingAll || (visibleServers.length === 0 && tasks.length === 0)}
 					title={t("bgTaskStopAll")}
 					onClick={stopAll}
 				>

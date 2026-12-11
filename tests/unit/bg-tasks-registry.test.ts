@@ -139,6 +139,103 @@ describe("BgTaskRegistry", () => {
 		}
 	});
 
+	it("进程自己退出、孙进程占住 stdout：按真实退出码收场，不永远 running", async (ctx) => {
+		// 生因：`close` 要等「进程退出 + 三根 pipe 全关」，`cmd &` 这类命令把 stdout 留给孙进程，
+		// `close` 可能永远不来 ⇒ 旧实现「pid 早没了、行还转着、终态通知永远不响」。本仓前台执行早就是
+		// 「exit 定真值 + 1s 输出收尾」（docs/architecture-terminal.md），这里对齐同一口径。
+		if (isWin) ctx.skip();
+		const dir = tmp();
+		const onTerminal = vi.fn();
+		const registry = new BgTaskRegistry({ dir: () => dir, onTerminal });
+		try {
+			const started = registry.start({ command: "sleep 30 & echo started", cwd: dir });
+			await waitFor(() => registry.get(started.id)?.status !== "running", 12_000);
+			const done = registry.get(started.id);
+			expect(done?.status).toBe("completed");
+			expect(done?.exitCode).toBe(0);
+			expect(done?.endTime).toBeTypeOf("number");
+			// 收尾行与「停止收集输出」的说明都落在日志里（不静默截断）。
+			const log = readFileSync(done!.outputPath, "utf8");
+			expect(log).toContain("stopped collecting output");
+			expect(log).toContain("completed exit=0");
+			expect(onTerminal).toHaveBeenCalledTimes(1);
+		} finally {
+			await registry.dispose();
+		}
+	});
+
+	it("signal 进来就已 abort：等待不抛 TDZ，任务按停止收场", async (ctx) => {
+		// 生因：`finishWait` 里 `clearTimeout(timer)` 读的是一个还没初始化的 const，
+		// 而 `signal.aborted` 为真时 `onAbort()` 会在 `setTimeout` 之前同步跑 ⇒ ReferenceError，
+		// 工具调用拿到的是一条「Cannot access 'timer'」而不是「已中止」。
+		const dir = tmp();
+		const registry = new BgTaskRegistry({ dir: () => dir });
+		try {
+			const started = registry.start({ command: CMD.slow, cwd: dir, foreground: true });
+			const ac = new AbortController();
+			ac.abort();
+			const result = await registry.awaitCompletionOrTimeout(started.id, 10_000, ac.signal);
+			expect(result.completed).toBe(false);
+			await waitFor(() => registry.get(started.id)?.status !== "running", 12_000);
+			expect(registry.get(started.id)?.status).toBe("killed");
+		} finally {
+			await registry.dispose();
+		}
+	});
+
+	it("waitMs 超过 2^31 不被夹成 1ms（等待窗口不能当场消失）", async () => {
+		// `setTimeout(>2^31-1)` 会被 Node 夹成 1ms：模型随手给个天文数字 waitMs，就会"秒超时转后台"。
+		const dir = tmp();
+		const registry = new BgTaskRegistry({ dir: () => dir });
+		try {
+			const started = registry.start({ command: CMD.slow, cwd: dir, foreground: true });
+			const waiting = registry.awaitCompletionOrTimeout(started.id, 2 ** 31 + 60_000);
+			const outcome = await Promise.race([
+				waiting.then(() => "settled"),
+				new Promise((r) => setTimeout(() => r("still-waiting"), 500)),
+			]);
+			expect(outcome).toBe("still-waiting");
+			registry.stop(started.id);
+			await waiting;
+		} finally {
+			await registry.dispose();
+		}
+	});
+
+	it("增量读按消费者分游标：两个读取方各读各的，不互相偷输出", async (ctx) => {
+		if (isWin) ctx.skip();
+		const dir = tmp();
+		const registry = new BgTaskRegistry({ dir: () => dir });
+		try {
+			// 先吐一段，然后挂住不退出（保证两次增量读之间没有新输出）。
+			const started = registry.start({ command: "echo first; sleep 5; echo second", cwd: dir });
+			await waitFor(() => registry.readNew(started.id, { advance: false, consumer: "probe" }).includes("first"));
+			const a = registry.readNew(started.id, { consumer: "conv-a" });
+			expect(a).toContain("first");
+			// 另一个消费者没读过：同一份输出仍然回给它（曾经共用一条游标 → B 永远看不到 A 读过的部分）。
+			expect(registry.readNew(started.id, { consumer: "conv-b" })).toContain("first");
+			// 同一个消费者再读：只回新输出（此时没有新输出）。
+			expect(registry.readNew(started.id, { consumer: "conv-a" })).toBe("");
+		} finally {
+			await registry.dispose();
+		}
+	});
+
+	it("awaitFirstOutput 只回抬头之后的内容（没有输出就真的是空）", async (ctx) => {
+		if (isWin) ctx.skip();
+		const dir = tmp();
+		const registry = new BgTaskRegistry({ dir: () => dir });
+		try {
+			// `timeout=...` + `$ command` 是注册表自己写的抬头，不该被当成「命令已经打印了什么」。
+			const quiet = registry.start({ command: "sleep 3", cwd: dir });
+			expect(await registry.awaitFirstOutput(quiet.id, 300)).toBe("");
+			const loud = registry.start({ command: "sleep 3; echo late", cwd: dir });
+			expect(await registry.awaitFirstOutput(loud.id, 300)).toBe("");
+		} finally {
+			await registry.dispose();
+		}
+	});
+
 	it("硬超时 → failed（不是用户停止）", async () => {
 		const dir = tmp();
 		const registry = new BgTaskRegistry({ dir: () => dir });
@@ -296,6 +393,19 @@ describe("CompatJobRegistry（旧 JobRegistry 形状）", () => {
 		}
 	});
 
+	it("起不来的任务是 spawn-error（不是「正常退出」）：reason 是事实字段，不靠 error 文案反推", async () => {
+		const dir = tmp();
+		const registry = new CompatJobRegistry({ logDir: () => dir });
+		try {
+			// cwd 不存在 → spawn 异步报 ENOENT（不是 shell 退出码 127）。
+			const job = registry.start({ command: CMD.ok, cwd: join(dir, "no-such-cwd") });
+			await waitFor(() => registry.get(job.id)?.state === "exited");
+			expect(registry.get(job.id)?.reason).toBe("spawn-error");
+		} finally {
+			await registry.dispose();
+		}
+	});
+
 	it("onExit 收到带 tail 的终态快照（旧面板通知语义）", async () => {
 		const dir = tmp();
 		const onExit = vi.fn();
@@ -371,6 +481,28 @@ describe("一 dataDir 一份真值，客户端只是过滤视图（ClientJobs）
 		}
 	});
 
+	it("视图按归一身份看得见过户前起的任务（孤儿运行时过户）", async () => {
+		// 生因：过户只改了「活着的 clientId」，任务身上的 `clientId` 还是老 id；
+		// 视图若只做字符串相等，过户前起的那批任务在面板上凭空消失、停止也当不存在。
+		const dir = tmp();
+		const registry = new BgTaskRegistry({ dir: () => dir });
+		const rebinds = new Map([["old-id", "new-id"]]);
+		const canonicalize = (id: string): string => rebinds.get(id) ?? id;
+		const view = new ClientJobs(registry, "new-id", canonicalize);
+		const other = new ClientJobs(registry, "other-id", canonicalize);
+		try {
+			const job = registry.start({ command: CMD.ok, cwd: dir, clientId: "old-id" });
+			await waitFor(() => view.get(job.id)?.state === "exited");
+			expect(view.listAll().map((j) => j.id)).toEqual([job.id]);
+			expect(view.get(job.id)?.id).toBe(job.id);
+			// 归一不会把隔离打开：别人的 id 依然看不见。
+			expect(other.listAll()).toEqual([]);
+			expect(other.get(job.id)).toBeUndefined();
+		} finally {
+			await registry.dispose();
+		}
+	});
+
 	it("视图 dispose 是空操作：客户端断线不能把别人的任务连根拔掉", async () => {
 		const dir = tmp();
 		const registry = new BgTaskRegistry({ dir: () => dir });
@@ -388,6 +520,22 @@ describe("一 dataDir 一份真值，客户端只是过滤视图（ClientJobs）
 });
 
 describe("宿主单例（backgroundTaskHost）", () => {
+	it("不同 dataDir 各一份（互不做对方的重启对账），同一 dir 才复用", () => {
+		const a = tmp();
+		const b = tmp();
+		resetBackgroundTaskHostForTests();
+		try {
+			const first = backgroundTaskHost(a);
+			expect(backgroundTaskHost(a)).toBe(first);
+			expect(currentBackgroundTaskHost(a)).toBe(first);
+			const other = backgroundTaskHost(b);
+			expect(other).not.toBe(first);
+			expect(currentBackgroundTaskHost(b)).toBe(other);
+		} finally {
+			resetBackgroundTaskHostForTests();
+		}
+	});
+
 	it("同一 dataDir 只建一份，后给的回调挂上而不覆盖未传的", () => {
 		const dir = tmp();
 		resetBackgroundTaskHostForTests();
@@ -395,7 +543,7 @@ describe("宿主单例（backgroundTaskHost）", () => {
 			const first = backgroundTaskHost(dir);
 			const second = backgroundTaskHost(dir, { onChange: () => {} });
 			expect(second).toBe(first);
-			expect(currentBackgroundTaskHost()).toBe(first);
+			expect(currentBackgroundTaskHost(dir)).toBe(first);
 			// 目录单源：<dataDir>/bg-tasks
 			expect(bgTasksDir(dir)).toBe(join(dir, "bg-tasks"));
 		} finally {

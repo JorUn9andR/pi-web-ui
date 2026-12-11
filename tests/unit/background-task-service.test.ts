@@ -182,6 +182,9 @@ describe("引擎无关的后台任务宿主服务", () => {
 			logPath: "/tmp/j1.log",
 			state: "running",
 			exitCode: null,
+			// 重启要复原同一条 spec：硬超时/进度提醒跟着快照走（以前重起就变「不限时」）。
+			timeoutSec: 12,
+			notificationTimeoutSec: 30,
 		};
 		expect(
 			handleHostBackgroundTaskMessage(
@@ -194,9 +197,18 @@ describe("引擎无关的后台任务宿主服务", () => {
 		await vi.waitFor(() => expect(h.killAndWait).toEqual(["j1"]));
 
 		handleHostBackgroundTaskMessage({ type: "restart_bg_job", taskId: "job:j1" }, "client-1", () => {}, service);
-		expect(h.killed).toEqual(["j1"]);
+		// 重启 = 先停稳（killAndWait）再起：旧进程没退就起新的，端口类服务会 EADDRINUSE。
+		await vi.waitFor(() => expect(h.starts).toHaveLength(1));
+		expect(h.killAndWait).toEqual(["j1", "j1"]);
 		expect(h.starts.at(-1)).toEqual(
-			expect.objectContaining({ command: "npm run dev", cwd: dir, label: "dev", origin: "conv-1" }),
+			expect.objectContaining({
+				command: "npm run dev",
+				cwd: dir,
+				label: "dev",
+				origin: "conv-1",
+				timeoutSec: 12,
+				notificationTimeoutSec: 30,
+			}),
 		);
 		expect(service.killAllJobs("client-1")).toEqual(["j1"]);
 		expect(h.killAll).toBe(1);

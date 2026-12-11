@@ -13,7 +13,8 @@
  * 红线遵守：
  *   · 子进程只走 `server/spawn-child.ts`（异步 spawn + 一个 `stop()` 收整棵树），禁同步子进程；
  *   · metadata 只走 `versioned-doc`（见 `./durable.ts`）；
- *   · 定时器一律 1s 轮询（`setInterval` + `unref`），不用远期 `setTimeout`（>6h 分片红线的正解）；
+ *   · **一个注册表一个 1s ticker**（`setInterval` + `unref`，有运行中的任务才开），超时 / 空闲看门狗 / 进度提醒 /
+ *     收尾看门狗全从这里过一遍 —— 不给每个任务各挂一条定时器，也不设远期 `setTimeout`（>6h 分片红线的正解）；
  *   · **终态只报告，不投递**：`onTerminal` 只是挂点，真正喂给会话要走 `conversation-delivery` + `session-turns`。
  */
 import type { ChildProcess } from "node:child_process";
@@ -26,23 +27,69 @@ import { spawnChild, type SpawnedChild } from "../spawn-child.js";
 import {
 	ensureTaskDir,
 	listTaskMetadata,
+	ORPHAN_OUTPUT_GRACE_MS,
 	outputSize,
 	readFromOffset,
 	readTailText,
 	removeTaskFiles,
+	sweepOrphanOutputs,
 	taskPaths,
 	writeTaskMetadata,
 } from "./durable.js";
 import { bootCommand } from "./shell.js";
-import { isTerminalStatus, type BgTaskRegistryOptions, type BgTaskSnapshot, type BgTaskSpec } from "./types.js";
+import {
+	isTerminalStatus,
+	type BgTaskReason,
+	type BgTaskRegistryOptions,
+	type BgTaskSnapshot,
+	type BgTaskSpec,
+} from "./types.js";
 
 const FIRST_OUTPUT_WAIT_MS = 600;
 const TAIL_DEFAULT = 40;
+/** 心跳节拍：超时 / 空闲看门狗 / 进度提醒 / 收尾看门狗共用这一次 tick。 */
+const TICK_MS = 1000;
+/**
+ * 进程退出后等 stdio 收尾的上限（与前台执行的「输出收尾 1 秒上限」同口径，见 docs/architecture-terminal.md）。
+ *
+ * `close` 要等**子进程退出 + 三根 pipe 全关**才来；命令自己后台化时（`cmd &`）孙进程继承了 stdout，
+ * 这条 pipe 可能永远不关 —— 拿 `close` 当唯一收场判据就会「进程早没了，任务永远 running」。
+ * 所以真值取 `exit`（退出码当场就有），`close` 只用来等输出落盘，超时就不再等。
+ */
+const EXIT_DRAIN_MS = 1000;
+/** `waitMs` 的 `setTimeout` 上限（2^31-1 ms）：超了 Node 会按 1ms 立刻触发，等待窗口当场消失。 */
+const MAX_TIMER_MS = 2_147_483_647;
+/** 没指定消费者时的增量读游标键（一个任务可以有多个读取方，各持各的游标）。 */
+const DEFAULT_READ_CONSUMER = "default";
 /** 终态任务默认保留条数：面板能回看，磁盘也不会被日志堆满。 */
 const DEFAULT_MAX_RETAINED = 200;
+/** 前台等待任务的终态残骸宽限（见 `pruneTerminal`）：够 `promote` 补发通知，又不至于攒成垃圾。 */
+const FOREGROUND_GARBAGE_MS = 5 * 60_000;
 
 /** 收场原因：`killed` 只来自用户停止，timeout / idle 算 failed（真值口径与插件一致）。 */
 type KillReason = "killed" | "timeout" | "idle";
+
+/** 进度提醒秒数归一（spec 里叫 `progressNotifySec`，快照 / 兼容面叫 `notificationTimeoutSec`）。 */
+function progressNotifySecOf(spec: BgTaskSpec): number {
+	return Math.max(0, Math.floor(spec.progressNotifySec ?? 0));
+}
+
+/**
+ * 终态原因的**唯一判定**：先看有没有人下令停（timeout / idle / killed），再看是不是起不来，
+ * 最后才是「进程自己退出」。
+ *
+ * 为什么要有它：`spawn-error` 以前永远产生不了 —— 下游 `reasonOf()` 靠
+ * `error.startsWith("timeout after")` 反推，起不来的任务于是被报成「正常退出」（info 级别、
+ * 卡片写 "exited with code null"）。reason 是事实，就该在产生它的地方写下来。
+ */
+function reasonFor(record: TaskRecord): BgTaskReason {
+	if (record.killReason === "timeout") return "timeout";
+	if (record.killReason === "idle") return "idle";
+	if (record.killReason === "killed") return "killed";
+	const error = record.snapshot.error;
+	if (error?.startsWith("spawn failed") || error?.startsWith("SPAWN_ERROR")) return "spawn-error";
+	return "exit";
+}
 
 interface TaskRecord {
 	snapshot: BgTaskSnapshot;
@@ -53,11 +100,19 @@ interface TaskRecord {
 	idleTimeoutSec: number;
 	progressNotifySec: number;
 	lastOutputAt: number;
-	timer: ReturnType<typeof setInterval> | null;
+	/** 进程真的退出过（`exit` 事件）：退出码 / 信号就是这一刻的真值，`close` 迟到不影响它。 */
+	exitedAt?: number;
+	exitCode?: number | null;
+	exitSignal?: string | null;
 	killReason?: KillReason;
+	/** metadata 写入链：同一个任务只允许一个写者按序落盘（并发写会互相覆盖成旧状态）。 */
+	writeChain?: Promise<void>;
 	/** 收场进行中（已写收场行、等日志流 flush）：挡住二次 `finalize`（close 与强制收场会撞车）。 */
 	closing?: boolean;
-	readCursor: number;
+	/** 写进日志的抬头字节数（`awaitFirstOutput` 只回抬头之后的内容）。 */
+	headerBytes: number;
+	/** 增量读游标：**按消费者分**（模型 A 读过的输出不能被模型 B 的游标吃掉）。 */
+	readCursors: Map<string, number>;
 	waiters: Array<(snap: BgTaskSnapshot) => void>;
 }
 
@@ -65,6 +120,8 @@ export class BgTaskRegistry {
 	private readonly tasks = new Map<string, TaskRecord>();
 	private seq = 0;
 	private disposed = false;
+	/** 全注册表共用一条 1s 心跳（有运行中的任务才开，见 `ensureTicker`）。 */
+	private ticker: ReturnType<typeof setInterval> | null = null;
 	private readonly opts: BgTaskRegistryOptions;
 	private readonly now: () => number;
 
@@ -87,7 +144,9 @@ export class BgTaskRegistry {
 	/** 运行中的任务数（旧 `JobRegistry.size` 语义）。 */
 	get size(): number {
 		let n = 0;
-		for (const record of this.tasks.values()) if (record.snapshot.status === "running") n++;
+		for (const record of this.tasks.values()) {
+			if (record.snapshot.status === "running" && !record.snapshot.foreground) n++;
+		}
 		return n;
 	}
 
@@ -112,18 +171,20 @@ export class BgTaskRegistry {
 				outputPath,
 				metadataPath,
 				startTime: startedAt,
+				...(spec.foreground ? { foreground: true } : {}),
 				...(spec.origin ? { origin: spec.origin } : {}),
 				...(spec.clientId ? { clientId: spec.clientId } : {}),
 				notified: false,
 				bytesWritten: 0,
 				timeoutSec,
+				...(progressNotifySecOf(spec) ? { notificationTimeoutSec: progressNotifySecOf(spec) } : {}),
 			},
 			timeoutSec,
 			idleTimeoutSec: Math.max(0, Math.floor(spec.idleTimeoutSec ?? 0)),
 			progressNotifySec: Math.max(0, Math.floor(spec.progressNotifySec ?? 0)),
 			lastOutputAt: startedAt,
-			timer: null,
-			readCursor: 0,
+			headerBytes: 0,
+			readCursors: new Map(),
 			waiters: [],
 		};
 		this.tasks.set(id, record);
@@ -136,9 +197,9 @@ export class BgTaskRegistry {
 			console.error(`[bg-task] output stream error (${id}): ${error.message}`);
 		});
 		record.stream = stream;
-		stream.write(
-			`[bg-task] ${new Date(startedAt).toISOString()} cwd=${spec.cwd} timeout=${timeoutSec}s\n$ ${command}\n`,
-		);
+		const header = `[bg-task] ${new Date(startedAt).toISOString()} cwd=${spec.cwd} timeout=${timeoutSec}s\n$ ${command}\n`;
+		stream.write(header);
+		record.headerBytes = Buffer.byteLength(header);
 
 		let spawned: SpawnedChild;
 		try {
@@ -152,7 +213,10 @@ export class BgTaskRegistry {
 				env: { PAGER: "cat", GIT_PAGER: "cat", CI: process.env.CI ?? "true" },
 			});
 		} catch (error) {
-			this.finalize(record, "failed", { error: `spawn failed: ${(error as Error).message}` });
+			this.finalize(record, "failed", {
+				error: `spawn failed: ${(error as Error).message}`,
+				reason: "spawn-error",
+			});
 			return this.copy(record);
 		}
 
@@ -171,19 +235,26 @@ export class BgTaskRegistry {
 		child.stderr?.on("data", onData);
 		child.once("error", (error) => {
 			this.writeOutput(record, `\n[bg-task] SPAWN_ERROR ${error.message}\n`);
-			this.finalize(record, "failed", { error: error.message });
+			this.finalize(record, "failed", { error: error.message, reason: "spawn-error" });
+		});
+		// 真值取 `exit`：进程结束这一刻退出码就有了，`close` 只是「输出流也关完了」的通知，可能永远不来。
+		child.once("exit", (code, signal) => {
+			record.exitedAt = this.now();
+			record.exitCode = code ?? null;
+			record.exitSignal = signal ?? null;
 		});
 		child.once("close", (code, signal) => {
-			this.finalize(record, this.statusForClose(record, code), {
-				exitCode: code ?? null,
-				signal: signal ?? null,
+			record.exitedAt ??= this.now();
+			record.exitCode ??= code ?? null;
+			record.exitSignal ??= signal ?? null;
+			this.finalize(record, this.statusForClose(record, record.exitCode ?? code), {
+				exitCode: record.exitCode ?? code ?? null,
+				signal: record.exitSignal ?? signal ?? null,
 			});
 		});
-		if (record.timeoutSec > 0 || record.idleTimeoutSec > 0 || record.progressNotifySec > 0) {
-			record.timer = setInterval(() => this.check(record), 1000);
-			record.timer.unref?.();
-		}
-		this.opts.onChange?.();
+		this.ensureTicker();
+		// 前台等待任务面板看不见（等超时 `promote()` 才入列），推帧只会白刷一次面板。
+		if (!spec.foreground) this.opts.onChange?.();
 		return this.copy(record);
 	}
 
@@ -208,27 +279,40 @@ export class BgTaskRegistry {
 		return record ? readTailText(record.snapshot.outputPath, lines) : "";
 	}
 
-	/** 增量读：默认推进游标，下一次只回新输出。 */
-	readNew(id: string, opts: { advance?: boolean } = {}): string {
+	/**
+	 * 增量读：默认推进游标，下一次只回新输出。
+	 * `consumer` 把游标隔开（对话 id / 面板 / 工具各读各的）：游标挂在任务上的话，两个读取方会互相偷输出。
+	 *
+	 * 一次只回一窗（`readFromOffset`）：没读完就明说还剩多少字节，游标留在窗口边界。
+	 * 静默截断比“多读一窗”坏得多 —— 模型会以为输出到此为止。
+	 */
+	readNew(id: string, opts: { advance?: boolean; consumer?: string } = {}): string {
 		const record = this.tasks.get(id);
 		if (!record) return "";
-		const { text, next } = readFromOffset(record.snapshot.outputPath, record.readCursor);
-		if (opts.advance !== false) record.readCursor = next;
-		return text.trimEnd();
+		const key = opts.consumer || DEFAULT_READ_CONSUMER;
+		const { text, next, pending } = readFromOffset(record.snapshot.outputPath, record.readCursors.get(key) ?? 0);
+		if (opts.advance !== false) record.readCursors.set(key, next);
+		const body = text.trimEnd();
+		if (pending <= 0) return body;
+		return `${body}${body ? "\n" : ""}[bg-task] ${pending} more bytes pending; call bg_task(action="status", incremental=true) again to continue`;
 	}
 
-	/** 起任务后等首屏输出：服务类命令通常几百毫秒内会打印 listening 行。 */
+	/**
+	 * 起任务后等首屏输出：服务类命令通常几百毫秒内会打印 listening 行。
+	 * **只读抬头之后的内容**：抬头（时间/cwd/命令行）是启动时我们自己写的，不该被当成「命令已经输出」。
+	 */
 	async awaitFirstOutput(id: string, ms = FIRST_OUTPUT_WAIT_MS): Promise<string> {
 		const record = this.tasks.get(id);
 		if (!record) return "";
+		const readBody = (): string => readFromOffset(record.snapshot.outputPath, record.headerBytes).text.trimEnd();
 		const deadline = Date.now() + Math.max(0, ms);
 		while (Date.now() < deadline) {
-			const text = readTailText(record.snapshot.outputPath, TAIL_DEFAULT);
+			const text = readBody();
 			if (text) return text;
 			if (isTerminalStatus(record.snapshot.status)) break;
 			await sleep(100);
 		}
-		return readTailText(record.snapshot.outputPath, TAIL_DEFAULT);
+		return readBody();
 	}
 
 	/** 等任务在 `waitMs` 内结束；超时仍在跑就返回当前快照与尾部输出（任务继续在后台跑）。 */
@@ -242,12 +326,16 @@ export class BgTaskRegistry {
 		if (isTerminalStatus(record.snapshot.status)) {
 			return { completed: true, snapshot: this.copy(record), tail: readTailText(record.snapshot.outputPath, 200) };
 		}
+		// 兜住超上限的等待值：`setTimeout(>2^31-1)` 会被 Node 夹成 1ms，「先前台等一会儿」当场变成「立刻转后台」。
+		const waitMsClamped = Math.min(Math.max(0, waitMs), MAX_TIMER_MS);
 		return await new Promise((resolvePromise) => {
 			let settled = false;
+			// 必须先声明再可能被同步调用：`signal` 进来就已是 aborted 时，`onAbort()` 会在 `setTimeout` 之前跑到这里。
+			let timer: ReturnType<typeof setTimeout> | undefined;
 			const finishWait = (completed: boolean, snap?: BgTaskSnapshot) => {
 				if (settled) return;
 				settled = true;
-				clearTimeout(timer);
+				if (timer !== undefined) clearTimeout(timer);
 				signal?.removeEventListener("abort", onAbort);
 				const idx = record.waiters.indexOf(onExit);
 				if (idx >= 0) record.waiters.splice(idx, 1);
@@ -268,7 +356,7 @@ export class BgTaskRegistry {
 				return;
 			}
 			signal?.addEventListener("abort", onAbort, { once: true });
-			const timer = setTimeout(() => finishWait(false), Math.max(0, waitMs));
+			timer = setTimeout(() => finishWait(false), waitMsClamped);
 			timer.unref?.();
 		});
 	}
@@ -326,9 +414,11 @@ export class BgTaskRegistry {
 	forget(id: string): boolean {
 		const record = this.tasks.get(id);
 		if (!record || !isTerminalStatus(record.snapshot.status)) return false;
+		const hidden = record.snapshot.foreground === true;
 		this.tasks.delete(id);
 		removeTaskFiles(this.opts.dir(), id);
-		this.opts.onChange?.();
+		// 前台等待任务从没进过面板：推帧只会白刷一次。
+		if (!hidden) this.opts.onChange?.();
 		return true;
 	}
 
@@ -401,13 +491,14 @@ export class BgTaskRegistry {
 	/** 服务器退出前收场：杀整棵进程树，别留孤儿。 */
 	async dispose(): Promise<void> {
 		this.disposed = true;
+		this.stopTicker();
 		const stops: Promise<unknown>[] = [];
 		for (const record of this.tasks.values()) {
-			if (record.timer) clearInterval(record.timer);
-			record.timer = null;
 			if ((record.snapshot.pid ?? 0) > 1 && record.stop) stops.push(record.stop().catch(() => false));
 		}
 		await Promise.allSettled(stops);
+		// 排队中的 metadata 写也要落完：关服不该留下「上一次运行」和磁盘不一致的尾巴。
+		await Promise.allSettled([...this.tasks.values()].map((record) => record.writeChain ?? Promise.resolve()));
 	}
 
 	// ── 内部 ────────────────────────────────────────────────────────────────
@@ -425,6 +516,11 @@ export class BgTaskRegistry {
 			return;
 		}
 		for (const task of tasks) {
+			// 前台等待任务落盘只可能是上一进程死在前台调用里：它从没属于过面板，直接丢。
+			if (task.foreground === true) {
+				removeTaskFiles(this.opts.dir(), task.id);
+				continue;
+			}
 			if (isTerminalStatus(task.status)) {
 				this.tasks.set(task.id, this.detachedRecord(task));
 				continue;
@@ -434,7 +530,8 @@ export class BgTaskRegistry {
 			const recovered: BgTaskSnapshot = {
 				...task,
 				status: "failed",
-				endTime: task.startTime,
+				// 真结束时间已不可知：不编一个 `endTime = startTime`（那会让面板显示「跑了 0s」），
+				// 时间维度的过期只看 `endTime ?? startTime`，缺字段不影响清理。
 				bytesWritten: outputSize(task.outputPath),
 				error: alive
 					? "server restarted: process is still alive but not owned by this server (not adopted)"
@@ -444,6 +541,12 @@ export class BgTaskRegistry {
 			this.tasks.set(recovered.id, record);
 			void this.persist(record);
 		}
+		// 无主输出（前台任务从不落 metadata）：崩在等待窗口里 / 中止后再也没人 promote，
+		// 那份 `<id>.output` 就成了永远没人认领的垃圾（`listTaskMetadata` 只认 `.json`）。
+		// 只删超过宽限期的：同目录可能还有另一份注册表正在写（测试并行 / 异常双实例）。
+		try {
+			sweepOrphanOutputs(this.opts.dir(), { staleBefore: this.now() - ORPHAN_OUTPUT_GRACE_MS });
+		} catch {}
 		this.pruneTerminal();
 	}
 
@@ -454,16 +557,58 @@ export class BgTaskRegistry {
 			idleTimeoutSec: 0,
 			progressNotifySec: 0,
 			lastOutputAt: snapshot.startTime,
-			timer: null,
-			readCursor: 0,
+			headerBytes: 0,
+			readCursors: new Map(),
 			waiters: [],
 		};
 	}
 
+	/** 有运行中的任务才起 ticker，一条都没有就自己停（不给每个任务各挂一条定时器）。 */
+	private ensureTicker(): void {
+		if (this.ticker || this.disposed) return;
+		this.ticker = setInterval(() => this.tick(), TICK_MS);
+		this.ticker.unref?.();
+	}
+
+	private stopTicker(): void {
+		if (!this.ticker) return;
+		clearInterval(this.ticker);
+		this.ticker = null;
+	}
+
+	private tick(): void {
+		let running = false;
+		// eslint-disable-next-line unicorn/no-useless-spread -- snapshot: check() 可能同步 finalize 掉自己
+		for (const record of [...this.tasks.values()]) {
+			if (record.snapshot.status !== "running") continue;
+			running = true;
+			this.check(record);
+		}
+		if (!running) this.stopTicker();
+	}
+
 	private check(record: TaskRecord): void {
 		const snapshot = record.snapshot;
-		if (snapshot.status !== "running" || record.killReason) return;
+		if (snapshot.status !== "running") return;
 		const now = this.now();
+		// 收尾看门狗（先于超时判定）：进程已经退出，但 `close` 迟迟不来（孙进程占着 stdout）。
+		// 真值早就在 `exit` 里拿到了，这里只等输出落盘一小会儿，超时就按真实退出码收场，不让任务永远挂着。
+		// 已下令停止的任务也走这里：`killReason` 只决定终态叫 killed / failed（见 `statusForClose`），
+		// 不改变「进程结束了就该收场」——否则`停止`又得等 `stop()` 里那套 4s+3s 兜底。
+		if (record.exitedAt !== undefined && now - record.exitedAt >= EXIT_DRAIN_MS) {
+			if (record.stream && !record.stream.writableEnded) {
+				this.writeOutput(
+					record,
+					`\n[bg-task] process exited; stopped collecting output after ${EXIT_DRAIN_MS}ms (a child process may still hold the pipe)\n`,
+				);
+			}
+			this.finalize(record, this.statusForClose(record, record.exitCode ?? null), {
+				exitCode: record.exitCode ?? null,
+				signal: record.exitSignal ?? null,
+			});
+			return;
+		}
+		if (record.killReason) return;
 		if (record.timeoutSec > 0 && now - snapshot.startTime >= record.timeoutSec * 1000) {
 			snapshot.error = `timeout after ${record.timeoutSec}s`;
 			record.killReason = "timeout";
@@ -479,6 +624,8 @@ export class BgTaskRegistry {
 		if (
 			record.progressNotifySec > 0 &&
 			!snapshot.notified &&
+			// 前台等待中的任务没有面板行可以刷，进度提醒只对真后台任务有意义。
+			!snapshot.foreground &&
 			now - snapshot.startTime >= record.progressNotifySec * 1000
 		) {
 			snapshot.notified = true;
@@ -498,15 +645,11 @@ export class BgTaskRegistry {
 	private finalize(
 		record: TaskRecord,
 		status: "completed" | "failed" | "killed",
-		extra: { exitCode?: number | null; signal?: string | null; error?: string } = {},
+		extra: { exitCode?: number | null; signal?: string | null; error?: string; reason?: BgTaskReason } = {},
 	): void {
 		const snapshot = record.snapshot;
 		if (isTerminalStatus(snapshot.status) || record.closing) return;
 		record.closing = true;
-		if (record.timer) {
-			clearInterval(record.timer);
-			record.timer = null;
-		}
 		// 收场行必须在把状态改成终态**之前**写进日志（`writeOutput` 会拒绝终态后的写入）。
 		this.writeOutput(
 			record,
@@ -521,6 +664,8 @@ export class BgTaskRegistry {
 			settled = true;
 			snapshot.status = status;
 			snapshot.endTime = this.now();
+			// 终态原因是**事实字段**：由 `killReason` 与动作本身决定，不留给下游去反解 `error` 文案。
+			snapshot.reason = extra.reason ?? reasonFor(record);
 			if (extra.exitCode !== undefined) snapshot.exitCode = extra.exitCode;
 			if (extra.signal !== undefined && extra.signal !== null) snapshot.signal = extra.signal;
 			if (extra.error) snapshot.error = extra.error;
@@ -538,6 +683,9 @@ export class BgTaskRegistry {
 					wake(this.copy(record));
 				} catch {}
 			}
+			// 前台等待任务面板看不见，也不报终态：结果已经/将要随那次工具调用返回，推帧与通知都是噪声。
+			// 真转后台的任务在 `promote()` 里清掉这个标记，此后推帧与终态通知照旧（含「等待期间就已退出」的补发）。
+			if (snapshot.foreground === true) return;
 			this.opts.onChange?.();
 			if (!hadWaiters) {
 				try {
@@ -552,6 +700,27 @@ export class BgTaskRegistry {
 		} else done();
 	}
 
+	/**
+	 * 把前台等待任务**转成真后台任务**（`runJobWithWait` 等超时了才叫这个）。
+	 *
+	 * 这是「什么时候才算后台任务」的**唯一判定点**：等待窗口内跑完的命令结果随工具调用返回，
+	 * 就不该在面板/磁盘留下一条「已完成」；只有真超过 `waitMs` 还在跑的，此刻才进面板、才报终态。
+	 * 与 `promote` 撞上「刚退出但还没等到调用方」的那一瞬也没关系：这里补发一次终态通知。
+	 */
+	promote(id: string): boolean {
+		const record = this.tasks.get(id);
+		if (!record || record.snapshot.foreground !== true) return false;
+		delete record.snapshot.foreground;
+		void this.persist(record);
+		this.opts.onChange?.();
+		if (isTerminalStatus(record.snapshot.status)) {
+			try {
+				this.opts.onTerminal?.(this.copy(record), readTailText(record.snapshot.outputPath, 20));
+			} catch {}
+		}
+		return true;
+	}
+
 	private writeOutput(record: TaskRecord, text: string): void {
 		const stream = record.stream;
 		if (!stream || stream.writableEnded || stream.destroyed) return;
@@ -563,7 +732,10 @@ export class BgTaskRegistry {
 	}
 
 	private sorted(): BgTaskSnapshot[] {
-		const all = [...this.tasks.values()].map((record) => this.copy(record));
+		// 前台等待中的任务（`runJobWithWait` 还没超时）不是后台任务：面板/徽标/列表都看不见它。
+		const all = [...this.tasks.values()]
+			.filter((record) => record.snapshot.foreground !== true)
+			.map((record) => this.copy(record));
 		all.sort((a, b) => {
 			const ar = a.status === "running" ? 0 : 1;
 			const br = b.status === "running" ? 0 : 1;
@@ -575,21 +747,51 @@ export class BgTaskRegistry {
 
 	/** 终态保留上限：超出就把最旧的连 metadata 带输出一起删（运行中的永远不动）。 */
 	private pruneTerminal(): void {
+		const now = this.now();
+		// 前台等待任务不该有留存：正常路径由调用方 `forget()` 当场删；这里只兜「调用方被中止/失联」的
+		// 残骸（给 `promote` 留一个宽限窗口，否则「超时后瞬间退出」会丢掉那条终态通知）。
+		// eslint-disable-next-line unicorn/no-useless-spread -- snapshot: 循环里会删自身
+		for (const record of [...this.tasks.values()]) {
+			const snap = record.snapshot;
+			if (snap.foreground !== true || !isTerminalStatus(snap.status)) continue;
+			if (now - (snap.endTime ?? snap.startTime) < FOREGROUND_GARBAGE_MS) continue;
+			this.tasks.delete(snap.id);
+			removeTaskFiles(this.opts.dir(), snap.id);
+		}
 		const max = Math.max(1, Math.floor(this.opts.maxRetained ?? DEFAULT_MAX_RETAINED));
 		const terminal = [...this.tasks.values()]
-			.filter((record) => isTerminalStatus(record.snapshot.status))
-			.sort((a, b) => b.snapshot.startTime - a.snapshot.startTime);
+			.filter((record) => isTerminalStatus(record.snapshot.status) && record.snapshot.foreground !== true)
+			// 按**结束时间**淘汰（不是开始时间）：长跑任务刚结束就被当成「最旧」删掉，用户正要回看它。
+			.sort((a, b) => (b.snapshot.endTime ?? b.snapshot.startTime) - (a.snapshot.endTime ?? a.snapshot.startTime));
 		for (const record of terminal.slice(max)) {
 			this.tasks.delete(record.snapshot.id);
 			removeTaskFiles(this.opts.dir(), record.snapshot.id);
 		}
 	}
 
-	private async persist(record: TaskRecord): Promise<void> {
-		try {
-			await writeTaskMetadata(this.copy(record));
-		} catch (error) {
-			console.error(`[bg-task] metadata write failed (${record.snapshot.id}): ${(error as Error).message}`);
-		}
+	/**
+	 * metadata 落盘：**一个任务一条写链**，按发起顺序写。
+	 *
+	 * 为什么不能直接 `void writeTaskMetadata(...)`：`writeJsonAtomic` 是「临时文件 + rename」，同一文件上的
+	 * 并发写完成顺序不保证 —— 起步时的 `running` 可能压在终态后面落盘，重启对账读回来的就是一条永远
+	 * running（或没有 pid）的假记录。串行化后最后一笔一定是最新快照，且排队中的写取的是**执行时**的状态
+	 * （自然合并掉中间帧，不会把旧状态盖回去）。
+	 */
+	private persist(record: TaskRecord): Promise<void> {
+		// 前台等待任务不落盘：它不进面板、不参与重启对账（重启即丢），写一份永远没人读的 metadata
+		// 只会给 `forget` / 清理制造「删了又被迟到的写造回来」的竞态。真转后台时 `promote()` 会补一次。
+		if (record.snapshot.foreground === true) return record.writeChain ?? Promise.resolve();
+		const next = (record.writeChain ?? Promise.resolve()).then(async () => {
+			try {
+				await writeTaskMetadata(this.copy(record));
+			} catch (error) {
+				console.error(`[bg-task] metadata write failed (${record.snapshot.id}): ${(error as Error).message}`);
+			}
+			// 迟到的写会把已被删掉的记录又造出来（`forget` / 前台残骸清理 / 超配额删除都发生在写进行中）：
+			// 记录已不在表里就把文件再收一遍，别让面板/磁盘上多出一条谁也看不见的「已完成」。
+			if (this.tasks.get(record.snapshot.id) !== record) removeTaskFiles(this.opts.dir(), record.snapshot.id);
+		});
+		record.writeChain = next;
+		return next;
 	}
 }

@@ -8,15 +8,40 @@
  * （`packages/keel/src/protocol.ts` 的 `BgJobStatus` / `JOB_TASK_PREFIX`）。
  * 这里只转出，面板行与聊天卡片由此不会再各写一份词表。
  */
+import type { BgJobReason } from "../../packages/keel/src/bg-job-row.js";
 import type { BgJobStatus } from "../../packages/keel/src/protocol.js";
 
 export type BgTaskStatus = BgJobStatus;
+/** 终态原因的词表单源在投影层（`bg-job-row.ts`）：注册表只负责把它当**事实**落盘。 */
+export type BgTaskReason = BgJobReason;
 
 export { JOB_TASK_PREFIX } from "../../packages/keel/src/protocol.js";
 
 /** running 之外都是终态；终态才写 `endTime`、才允许被清除。 */
 export function isTerminalStatus(status: BgTaskStatus): boolean {
 	return status !== "running";
+}
+
+/**
+ * 终态原因归一（落盘读回用）：认不出返回 `undefined`（老记录没有这个字段，交给状态推断）。
+ * 这张表与 `bg-job-row.ts` 的 `BgJobReason` 同词表，别再各写一份。
+ */
+export function normalizeReason(raw: unknown): BgTaskReason | undefined {
+	if (typeof raw !== "string") return undefined;
+	switch (raw.trim().toLowerCase()) {
+		case "exit":
+			return "exit";
+		case "timeout":
+			return "timeout";
+		case "idle":
+			return "idle";
+		case "killed":
+			return "killed";
+		case "spawn-error":
+			return "spawn-error";
+		default:
+			return undefined;
+	}
 }
 
 /** 认不出的状态返回 null（读旧 metadata / 坏数据时按「不是任务」处理，不瞎猜）。 */
@@ -51,6 +76,11 @@ export interface BgTaskSpec {
 	idleTimeoutSec?: number;
 	/** 运行满 N 秒仍没结束就提醒一次（不杀进程）。0 / 缺省 = 关闭。 */
 	progressNotifySec?: number;
+	/**
+	 * 前台等待任务（`runJobWithWait`）：命令还在前台等结果，此时它**不是**后台任务。
+	 * 不进面板、不报进度、终态即删；只有等超时真的转后台时才 `promote()` 成正式任务。
+	 */
+	foreground?: boolean;
 	/** 归属标记（对话 id）：面板上用来区分是谁起的。 */
 	origin?: string;
 	/**
@@ -80,10 +110,20 @@ export interface BgTaskSnapshot {
 	clientId?: string;
 	/** 失败原因（起不来 / 超时 / 空闲 / 重启失联 / 进程退出码非 0 的补充说明）。 */
 	error?: string;
+	/** 前台等待任务（见 `BgTaskSpec.foreground`）：面板看不见它，重启对账直接丢弃。 */
+	foreground?: boolean;
 	/** 运行中提醒是否已发过一次。 */
 	notified: boolean;
 	bytesWritten: number;
 	timeoutSec: number;
+	/** 运行满 N 秒的提醒（0/缺省 = 关闭）：给 `restartBgJob` 复原同一条 spec 用。 */
+	notificationTimeoutSec?: number;
+	/**
+	 * 终态原因（**事实字段**，不是从 `error` 文案反推出来的）。
+	 * `spawn-error` 与 `timeout` / `idle` / `killed` 的区别在通知级别与卡片文案上是可见的，
+	 * 靠 `error.startsWith("timeout after")` 猜会在任何一次措辞改动后静默失效。
+	 */
+	reason?: BgTaskReason;
 }
 
 export interface BgTaskRegistryOptions {

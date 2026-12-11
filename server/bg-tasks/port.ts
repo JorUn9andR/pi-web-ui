@@ -20,7 +20,8 @@ export interface BackgroundJobsPort {
 	listAll(): JobSnapshotCompat[];
 	get(id: string): JobSnapshotCompat | undefined;
 	tail(id: string, lines?: number): string;
-	readNew(id: string, opts?: { advance?: boolean }): string;
+	/** 增量读；`consumer` 把游标按读取方隔开（同一个任务可被对话 / 面板 / 工具各读各的）。 */
+	readNew(id: string, opts?: { advance?: boolean; consumer?: string }): string;
 	writeInput?(id: string, input: string): { ok: boolean; error?: string };
 	awaitFirstOutput(id: string, ms?: number): Promise<string>;
 	awaitCompletionOrTimeout(
@@ -28,6 +29,16 @@ export interface BackgroundJobsPort {
 		waitMs: number,
 		signal?: AbortSignal,
 	): Promise<{ completed: boolean; snapshot?: JobSnapshotCompat; tail: string }>;
+	/**
+	 * **先前台等 `waitMs`，超时才算后台任务**：等待窗口内跑完的命令结果随本次调用返回，
+	 * 不留记录、不进面板、不发通知；只有真的还在跑才 `promote` 成正式任务（进面板 + 终态通知）。
+	 * `waitMs` 缺省/非正 = 不等待（等价于直接起后台任务）。
+	 */
+	runJobWithWait(
+		spec: JobRegistrySpec,
+		waitMs: number,
+		signal?: AbortSignal,
+	): Promise<{ completed: boolean; job: JobSnapshotCompat; output: string }>;
 	kill(id: string): boolean;
 	/** 删掉一条终态记录（运行中的不删，返回 false）；面板上的「清除」走这里。 */
 	forget(id: string): boolean;
@@ -55,6 +66,10 @@ export interface JobSnapshotCompat {
 	state: "running" | "exited";
 	exitCode: number | null;
 	reason?: "exit" | "timeout" | "idle" | "killed" | "spawn-error";
+	/** 硬超时（秒，0/缺省 = 不限）：`restartBgJob` 靠它复原同一条 spec。 */
+	timeoutSec?: number;
+	/** 运行满 N 秒的提醒（0/缺省 = 关闭）：同上。 */
+	notificationTimeoutSec?: number;
 	tail?: string;
 }
 
@@ -66,6 +81,8 @@ export interface JobRegistrySpec {
 	idleTimeoutSec?: number;
 	notificationTimeoutSec?: number;
 	origin?: string;
+	/** 前台等待任务（`runJobWithWait` 内部置 true）：不进面板、不报通知，终态即删。 */
+	foreground?: boolean;
 }
 
 export { JOB_TASK_PREFIX };

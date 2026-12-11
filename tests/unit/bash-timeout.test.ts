@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it, vi } from "vitest";
+import { createGuardedBuiltinTools } from "../../packages/keel/src/adapters/tools/guarded.js";
 import {
 	DEFAULT_BASH_TIMEOUT_SEC,
 	MAX_BACKGROUND_TIMEOUT_SEC,
@@ -12,23 +13,9 @@ import {
 	resolveBashTimeoutSec,
 	withDefaultBashTimeout,
 } from "../../server/bash-timeout.js";
-import { makeKillableBashTool } from "../../server/bash-tool.js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const dirs: string[] = [];
-
-function fakeCtx() {
-	const dir = mkdtempSync(join(tmpdir(), "bash-timeout-"));
-	dirs.push(dir);
-	return {
-		sessionManager: {
-			getSessionId: () => "bash-timeout-test",
-			getSessionDir: () => dir,
-			getSessionFile: () => join(dir, "session.jsonl"),
-		},
-		cwd: process.cwd(),
-	};
-}
 
 afterAll(() => {
 	for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
@@ -85,31 +72,55 @@ describe("bash 默认超时归一（server/bash-timeout.ts）", () => {
 	});
 });
 
-describe("bash 工具真的用到默认超时", () => {
+describe("bash 工具真的用到默认超时（生产路径 = guarded）", () => {
+	/** 生产 bash 的唯一实现：内核的 guarded 工具（`adapters/tools/guarded.ts`）。 */
+	function guardedBash(cwd: string) {
+		const tools = createGuardedBuiltinTools({
+			cwd,
+			getLang: () => "en",
+			askApproval: async () => ({ decision: "approve" }),
+		});
+		const bash = tools.find((tool) => tool.name === "bash");
+		if (!bash) throw new Error("没有 bash 工具");
+		return bash as unknown as {
+			execute: (id: string, params: unknown, s: undefined, u: undefined, ctx: unknown) => Promise<unknown>;
+		};
+	}
+
 	it("模型漏传 timeout 时 1s 默认值生效，而不是等到命令自己结束", async () => {
 		vi.stubEnv("KEEL_BASH_TIMEOUT_SEC", "1");
-		const tool = makeKillableBashTool(process.cwd(), new Set<AbortController>());
+		const cwd = mkdtempSync(join(tmpdir(), "bash-timeout-"));
+		dirs.push(cwd);
 		const startedAt = Date.now();
-		let failure = "";
+		let outcome = "";
 		try {
-			await (tool.execute as never as (...args: unknown[]) => Promise<unknown>)(
+			const res = await guardedBash(cwd).execute(
 				"t1",
-				{ command: `node -e "setTimeout(() => {}, 5000)"` },
+				{ command: `node -e "setTimeout(() => {}, 8000)"` },
 				undefined,
-				() => {},
-				fakeCtx(),
+				undefined,
+				{
+					sessionManager: {
+						getSessionId: () => "t",
+						getSessionDir: () => cwd,
+						getSessionFile: () => join(cwd, "s.jsonl"),
+					},
+					cwd,
+				},
 			);
+			outcome = JSON.stringify(res);
 		} catch (error) {
-			failure = String(error);
+			outcome = String(error);
 		}
 		const elapsed = Date.now() - startedAt;
 		vi.unstubAllEnvs();
+		// 不补默认值时：SDK 的 bash 是「无默认超时」，这条命令会一直挂在工具卡片上。
 		expect(elapsed).toBeLessThan(4_500);
-		expect(failure).toMatch(/timed out/i);
+		expect(outcome).toMatch(/timed out/i);
 	}, 20_000);
 
-	it("三条执行路径（本地 bash / 终端 bash / powershell）都过同一处归一", () => {
-		for (const file of ["server/bash-tool.ts", "server/terminals.ts"]) {
+	it("两条执行路径都过同一处归一（guarded bash / 持久终端）", () => {
+		for (const file of ["packages/keel/src/adapters/tools/guarded.ts", "server/terminals.ts"]) {
 			expect(readFileSync(join(root, file), "utf8"), file).toContain("withDefaultBashTimeout(");
 		}
 	});

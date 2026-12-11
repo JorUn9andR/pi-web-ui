@@ -14,6 +14,7 @@
  * host.ts     宿主单例 + <dataDir>/bg-tasks 目录单源
  * port.ts     调用面（旧 JobRegistry 形状）+ JOB_TASK_PREFIX 转出
  * client.ts   ClientJobs：共享注册表上的按客户端视图
+ * tool-face.ts bg_task 工具面：前缀剥离 + list/status/input/kill 的唯一翻译（两个引擎共用）
  * ```
  *
  * 装配口径：**一个 dataDir 一份 `BgTaskRegistry`**。客户端隔离靠 `clientId` 过滤，
@@ -39,6 +40,8 @@ export {
 	resetBackgroundTaskHostForTests,
 } from "./host.js";
 export { ClientJobs, toJobSnapshot } from "./client.js";
+export { backgroundToolFace, cleanJobId } from "./tool-face.js";
+export type { BackgroundToolFace, JobKillResult, JobStatusResult } from "./tool-face.js";
 export type { BackgroundJobsPort, JobRegistrySpec, JobSnapshotCompat } from "./port.js";
 
 import { join } from "node:path";
@@ -91,7 +94,7 @@ export class CompatJobRegistry implements BackgroundJobsPort {
 	tail(id: string, lines?: number): string {
 		return this.view.tail(id, lines);
 	}
-	readNew(id: string, opts: { advance?: boolean } = {}): string {
+	readNew(id: string, opts: { advance?: boolean; consumer?: string } = {}): string {
 		return this.view.readNew(id, opts);
 	}
 	writeInput(id: string, input: string): { ok: boolean; error?: string } {
@@ -106,6 +109,13 @@ export class CompatJobRegistry implements BackgroundJobsPort {
 		signal?: AbortSignal,
 	): Promise<{ completed: boolean; snapshot?: JobSnapshotCompat; tail: string }> {
 		return await this.view.awaitCompletionOrTimeout(id, waitMs, signal);
+	}
+	async runJobWithWait(
+		spec: JobRegistrySpec,
+		waitMs: number,
+		signal?: AbortSignal,
+	): Promise<{ completed: boolean; job: JobSnapshotCompat; output: string }> {
+		return await this.view.runJobWithWait(spec, waitMs, signal);
 	}
 	kill(id: string): boolean {
 		return this.view.kill(id);

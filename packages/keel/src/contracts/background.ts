@@ -50,7 +50,36 @@ export interface BackgroundJobWaitResult {
 	output: string;
 }
 
-export interface BackgroundPort {
+/**
+ * `bg_task` 工具面：只碰「宿主的 job」的四个成员。
+ *
+ * 为什么单独抽：外部引擎（universal）没有宿主的端口面板 / 脚本启动 / 重启编排 —— 它的 bash 是引擎自己的，
+ * 但 `bg_task` 仍必须能列出 / 读 / 写 / 停宿主的 job。以前这里被硬当成 `BackgroundPort` 传
+ * （`as unknown as BackgroundPort`），于是「假装实现了全部成员」：`killJob` 用
+ * `Boolean(promise)` 恒报成功、`listJobs` 用面板行（含端口行）冒充任务列表。
+ *
+ * 实现单源：`server/bg-tasks/tool-face.ts`（前缀剥离 + 四个方法的唯一翻译）。
+ */
+export interface BackgroundToolPort {
+	/** 列出运行中的后台任务。 */
+	listJobs?(): BackgroundJobInfo[];
+
+	/** 查询单个后台任务状态与日志尾部（或自上次读取以来的增量输出）。 */
+	getJobStatus?(
+		id: string,
+		tailLines?: number,
+		/** `consumer` 是增量读的游标归属（不传 = 共用默认游标）：两个对话轮询同一个任务时各读各的。 */
+		opts?: { incremental?: boolean; consumer?: string },
+	): { ok: boolean; job?: BackgroundJobInfo; tail?: string; incremental?: boolean; error?: string };
+
+	/** 向运行中的后台任务写入标准输入。 */
+	sendJobInput?(id: string, input: string): { ok: boolean; error?: string };
+
+	/** 终止后台任务并等待退出。 */
+	killJob?(id: string): Promise<{ ok: boolean; timedOut?: boolean }>;
+}
+
+export interface BackgroundPort extends BackgroundToolPort {
 	/**
 	 * 插件常驻任务变了：只重投影一帧 `bg_servers`（**不**重扫端口）。老实现 `refreshBgTasks()` = `bg.push()`。
 	 * 与 `listBgServers()` 的区别是真实的：后者要扫监听端口（`snapshotListeningPorts` = 子进程），
@@ -112,26 +141,15 @@ export interface BackgroundPort {
 	/** 启动一个后台任务并等待首屏输出。 */
 	startJob?(spec: BackgroundJobStartSpec): Promise<BackgroundJobInfo>;
 
-	/** 先前台等待 `waitMs`，若未结束则无缝转为后台任务返回。 */
+	/**
+	 * 先前台等待 `waitMs`，若未结束则无缝转为后台任务返回。
+	 *
+	 * 窗口内跑完的那次**不算后台任务**：结果随本次调用返回，宿主不得在面板/磁盘留下一条「已完成」
+	 * （只有真超时转后台才入列并参与通知）。
+	 */
 	runJobWithWait?(
 		spec: BackgroundJobStartSpec & { waitMs: number; signal?: AbortSignal },
 	): Promise<BackgroundJobWaitResult>;
-
-	/** 列出运行中的后台任务。 */
-	listJobs?(): BackgroundJobInfo[];
-
-	/** 查询单个后台任务状态与日志尾部（或自上次读取以来的增量输出）。 */
-	getJobStatus?(
-		id: string,
-		tailLines?: number,
-		opts?: { incremental?: boolean },
-	): { ok: boolean; job?: BackgroundJobInfo; tail?: string; incremental?: boolean; error?: string };
-
-	/** 向运行中的后台任务写入标准输入。 */
-	sendJobInput?(id: string, input: string): { ok: boolean; error?: string };
-
-	/** 终止后台任务并等待退出。 */
-	killJob?(id: string): Promise<{ ok: boolean; timedOut?: boolean }>;
 }
 
 /**

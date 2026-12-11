@@ -18,10 +18,12 @@
 import { closeSync, existsSync, mkdirSync, openSync, readSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { openVersionedDoc } from "../../packages/keel/src/versioned-doc.js";
-import { normalizeStatus, type BgTaskSnapshot } from "./types.js";
+import { normalizeReason, normalizeStatus, type BgTaskSnapshot } from "./types.js";
 
 /** 读尾部时最多扫这么多字节：再大的日志也只回最后一段，别把上下文淹了。 */
 const READ_WINDOW = 256 * 1024;
+/** 无主 output 的宽限（见 `sweepOrphanOutputs`）：同目录可能还有另一份注册表正在写。 */
+export const ORPHAN_OUTPUT_GRACE_MS = 5_000;
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 export function taskPaths(dir: string, id: string): { metadataPath: string; outputPath: string } {
@@ -65,6 +67,8 @@ export function parseTaskMetadata(raw: Record<string, unknown>): BgTaskSnapshot 
 	const error = str(raw.error, 8192);
 	const timeoutSec = num(raw.timeoutSec);
 	const bytesWritten = num(raw.bytesWritten);
+	const notificationTimeoutSec = num(raw.notificationTimeoutSec);
+	const reason = normalizeReason(raw.reason);
 	return {
 		id,
 		name: str(raw.name, 512) ?? id,
@@ -81,9 +85,14 @@ export function parseTaskMetadata(raw: Record<string, unknown>): BgTaskSnapshot 
 		...(origin === undefined ? {} : { origin }),
 		...(clientId === undefined ? {} : { clientId }),
 		...(error === undefined ? {} : { error }),
+		...(raw.foreground === true ? { foreground: true } : {}),
 		notified: raw.notified === true,
 		bytesWritten: bytesWritten === undefined ? 0 : Math.max(0, Math.floor(bytesWritten)),
 		timeoutSec: timeoutSec === undefined ? 0 : Math.max(0, Math.floor(timeoutSec)),
+		...(notificationTimeoutSec === undefined
+			? {}
+			: { notificationTimeoutSec: Math.max(0, Math.floor(notificationTimeoutSec)) }),
+		...(reason === undefined ? {} : { reason }),
 	};
 }
 
@@ -105,9 +114,12 @@ function serializeTaskMetadata(task: BgTaskSnapshot): Record<string, unknown> {
 		...(task.origin === undefined ? {} : { origin: task.origin }),
 		...(task.clientId === undefined ? {} : { clientId: task.clientId }),
 		...(task.error === undefined ? {} : { error: task.error }),
+		...(task.foreground === true ? { foreground: true } : {}),
 		notified: task.notified,
 		bytesWritten: task.bytesWritten,
 		timeoutSec: task.timeoutSec,
+		...(task.notificationTimeoutSec === undefined ? {} : { notificationTimeoutSec: task.notificationTimeoutSec }),
+		...(task.reason === undefined ? {} : { reason: task.reason }),
 	};
 }
 
@@ -195,25 +207,94 @@ export function readTailText(path: string, lines: number): string {
 	}
 }
 
-/** 增量读：从 `offset` 到文件末尾（最多回 256KB），返回新文本与下一个游标。 */
-export function readFromOffset(path: string, offset: number): { text: string; next: number } {
-	if (!existsSync(path)) return { text: "", next: offset };
+/** 增量读：**从 `offset` 起最多回一窗**（默认 256KB），并报告未读字节数。
+ *
+ * 为什么不是「回最后一窗」：旧实现把窗口夹到文件尾（`start = max(offset, size - WINDOW)`）且 `next` 直接
+ * 设成 `size` —— 中间那段**静默丢失**。实测 300KB 日志从 0 读：只回 262144 字符、`next` 跳到 307225，
+ * 开头 45KB 永远读不到且没有任何截断标记（`bg_task(incremental)` 追长日志正好漏掉最早的报错行）。
+ *
+ * 游标必须**单调、连续**：一窗读完就停在那里（`pending > 0`），下一次接着读。
+ * 窗口边界还要对齐 UTF-8 字符起始（多字节字符被切成两半会在两边各出一个替换符）。
+ */
+export function readFromOffset(
+	path: string,
+	offset: number,
+	maxBytes: number = READ_WINDOW,
+): { text: string; next: number; pending: number } {
+	if (!existsSync(path)) return { text: "", next: offset, pending: 0 };
 	let size: number;
 	try {
 		size = statSync(path).size;
 	} catch {
-		return { text: "", next: offset };
+		return { text: "", next: offset, pending: 0 };
 	}
-	if (size <= offset) return { text: "", next: offset };
-	const start = Math.max(offset, size - READ_WINDOW);
+	// 文件被截短 / 换掉：游标回落到真实末尾，不假装「没有新输出」。
+	if (size <= offset) return { text: "", next: size, pending: 0 };
+	const start = Math.max(0, Math.floor(offset));
+	const window = Math.max(1, Math.min(READ_WINDOW, Math.floor(maxBytes) || READ_WINDOW));
+	// 多读 4 字节用来找字符边界（一个 UTF-8 序列最多 4 字节）。
+	const hardEnd = Math.min(size, start + window + 4);
 	const fd = openSync(path, "r");
 	try {
-		const buffer = Buffer.allocUnsafe(size - start);
-		readSync(fd, buffer, 0, size - start, start);
-		return { text: buffer.toString("utf8"), next: size };
+		const buffer = Buffer.allocUnsafe(hardEnd - start);
+		readSync(fd, buffer, 0, hardEnd - start, start);
+		let cut = Math.min(window, hardEnd - start);
+		// 若 cut 落在续字节（10xxxxxx）上就往前退到字符起始：那几个字节留给下一次读。
+		if (hardEnd < size) {
+			while (cut > 0 && (buffer[cut] & 0xc0) === 0x80) cut--;
+		}
+		const end = start + cut;
+		return { text: buffer.subarray(0, cut).toString("utf8"), next: end, pending: size - end };
 	} finally {
 		closeSync(fd);
 	}
+}
+
+/**
+ * 删掉**无主输出文件**（`<id>.output` 有、`<id>.json` 没有），返回被删的 id。
+ *
+ * 什么时候会有：前台等待任务（`runJobWithWait`）从不落 metadata（它不该进面板），一旦调用方被中止 /
+ * server 崩在等待窗口里，`<id>.output` 就留在盘上，而 `listTaskMetadata()` 只认 `.json` —— 于是它
+ * 永远没人认领（`pruneTerminal` 只清还在内存表里的记录，重启后就管不着了）。
+ *
+ * 只删 mtime 早于 `staleBefore` 的：同目录可能还有另一份注册表正在写（测试并行 / 异常双实例），
+ * 刚创建的文件不碰。调用点是 `BgTaskRegistry.reconcile()`（每个进程启动一次）。
+ */
+export function sweepOrphanOutputs(dir: string, opts: { staleBefore?: number } = {}): string[] {
+	const base = resolve(dir);
+	let names: string[];
+	try {
+		names = readdirSync(base);
+	} catch {
+		return [];
+	}
+	const withMetadata = new Set<string>();
+	const outputs: string[] = [];
+	for (const name of names) {
+		if (name.endsWith(".json")) {
+			withMetadata.add(name.slice(0, -".json".length));
+			continue;
+		}
+		if (!name.endsWith(".output")) continue;
+		const id = name.slice(0, -".output".length);
+		if (ID_RE.test(id)) outputs.push(id);
+	}
+	const staleBefore = opts.staleBefore ?? Date.now();
+	const removed: string[] = [];
+	for (const id of outputs) {
+		if (withMetadata.has(id)) continue;
+		const { outputPath } = taskPaths(base, id);
+		try {
+			if (statSync(outputPath).mtimeMs > staleBefore) continue;
+		} catch {
+			continue;
+		}
+		try {
+			rmSync(outputPath, { force: true });
+			removed.push(id);
+		} catch {}
+	}
+	return removed;
 }
 
 /** 输出文件当前字节数（重启对账时用；读不到按 0）。 */

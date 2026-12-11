@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BackgroundTaskService } from "../../server/background-task-service.js";
 import {
 	CompatJobRegistry as JobRegistry,
+	disposeBackgroundTaskHost,
 	type JobSnapshotCompat as JobSnapshot,
 } from "../../server/bg-tasks/index.js";
 import { createCoreBackground } from "../../server/core-background-adapter.js";
@@ -94,9 +96,11 @@ describe("JobRegistry notificationTimeoutSec & awaitCompletionOrTimeout", () => 
 describe("bg_task 与 bash waitMs/background 集成", () => {
 	it("bash background=true 启动后可用 bg_task list/status/kill 管理", async () => {
 		const dir = makeDir();
+		// 任务面归宿主服务（注册表单例按 dataDir 分开），适配器不再自建第二份注册表。
+		const tasks = new BackgroundTaskService({ dataDir: dir, getSession: () => undefined });
 		const bg = createCoreBackground({
 			clientId: "client-bg",
-			dataDir: dir,
+			tasks,
 			emit: () => {},
 			flushSnapshot: () => {},
 			isDisposed: () => false,
@@ -121,8 +125,15 @@ describe("bg_task 与 bash waitMs/background 集成", () => {
 				undefined,
 				undefined,
 				undefined as never,
-			)) as { details: { jobId: string } };
+			)) as { details: { jobId: string; job?: { id: string; taskId: string; status: string } } };
 			expect(started.details.jobId).toBeTruthy();
+			// 回执必须带 job 行：面板「本对话的后台任务」只从 `details.job` 派生，缺了它
+			// 任务在**运行期间**不进对话内列表（只能等终态通知才出现）。
+			expect(started.details.job).toMatchObject({
+				id: started.details.jobId,
+				taskId: `job:${started.details.jobId}`,
+				status: "running",
+			});
 
 			const listed = (await bgTask.execute(
 				"c2",
@@ -160,14 +171,16 @@ describe("bg_task 与 bash waitMs/background 集成", () => {
 			expect(killed.details.job?.taskId).toBe(`job:${started.details.jobId}`);
 		} finally {
 			bg.dispose();
+			await disposeBackgroundTaskHost();
 		}
 	});
 
 	it("bg_task 支持 incremental=true 增量读取与 send_input 写入 stdin", async () => {
 		const dir = makeDir();
+		const tasks = new BackgroundTaskService({ dataDir: dir, getSession: () => undefined });
 		const bg = createCoreBackground({
 			clientId: "client-stdin",
-			dataDir: dir,
+			tasks,
 			emit: () => {},
 			flushSnapshot: () => {},
 			isDisposed: () => false,
@@ -244,6 +257,7 @@ describe("bg_task 与 bash waitMs/background 集成", () => {
 			await bgTask.execute("c6", { action: "kill", jobId } as never, undefined, undefined, undefined as never);
 		} finally {
 			bg.dispose();
+			await disposeBackgroundTaskHost();
 		}
 	});
 });

@@ -44,7 +44,6 @@ const SKIP_SEGMENTS = [
 	"/plugins/legado-web/client/",
 	"/plugins/vscode-editor/client/",
 	"/plugins/db-client/client/",
-	"/plugins/mermaid/client/",
 	"/plugins/run-trace/client/",
 	"/plugins/wechat-ilink/client/",
 	"/plugins/page-picker/extension/",
@@ -186,7 +185,6 @@ function buildImportGraph(): { targets: string[]; imported: Set<string>; reexpor
  * 新建模块若挂不上生产依赖图，必须真正接线而不是塞进这张表。
  */
 const KNOWN_ORPHANS: Record<string, string> = {
-	"server/bash-tool.ts": "旧版 bash 工具封装，当前改走 SDK 内置 + guarded 包装",
 	"server/context-budget-runner.ts": "0.123 重写后尚未重新接入内核的上下文预算执行器",
 	"server/context-usage.ts": "旧版上下文用量统计实现，内核侧改由 adapters/sdk/session-stats 提供",
 	"server/core-state-adapter.ts": "迁移期适配层实现，当前仅由单测覆盖",

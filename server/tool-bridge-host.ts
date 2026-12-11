@@ -1,5 +1,5 @@
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import type { BackgroundPort } from "../packages/keel/src/contracts/background.js";
+import type { BackgroundToolPort } from "../packages/keel/src/contracts/background.js";
 import type { ServerLang } from "./i18n.js";
 import { createAskQuestionTool, type AskUserPort } from "../packages/keel/src/adapters/tools/ask-question.js";
 import { makeAgentBotTool } from "./device-center/bot-creation-tool.js";
@@ -33,12 +33,12 @@ export interface KeelHostToolsOptions {
 	conversationId?: string;
 	getLang: () => ServerLang;
 	pageCall: (req: PageCallRequest, signal: { aborted?: boolean }, conversationId?: string) => Promise<PageCallResult>;
-	background?: () => BackgroundPort | undefined;
+	background?: () => BackgroundToolPort | undefined;
 	askUser?: AskUserPort;
 	terminals?: TerminalManager;
 	terminalOptions?: PersistentTerminalToolsOptions;
 	/** 定时任务调度存储（宿主单源 `SchedulerStore`）；缺省 = 不注册 `schedule`。 */
-	schedule?: { store: () => SchedulerStore | undefined };
+	schedule?: { store: () => SchedulerStore | undefined; engine?: () => string | undefined };
 	/** 技能目录（宿主发现：`.pi/skills` 等）；缺省 = 不注册 `skill`。 */
 	skills?: () => SkillCatalogEntry[];
 	/** 并行认领表（全局单源，与标准引擎共用）；缺省 = 不注册 `claim_files`。 */
@@ -96,7 +96,10 @@ export function buildKeelHostTools(options: KeelHostToolsOptions): ToolDefinitio
 					}),
 				]
 			: []),
-		makeBgTaskTool({ background: options.background ?? (() => undefined) }),
+		makeBgTaskTool({
+			background: options.background ?? (() => undefined),
+			conversation: () => options.conversationId,
+		}),
 		...(options.claimFiles
 			? [
 					makeClaimFilesTool(
@@ -167,6 +170,8 @@ export function buildKeelHostTools(options: KeelHostToolsOptions): ToolDefinitio
 								conversationId: options.conversationId ?? "",
 								sessionFile: "",
 							}),
+							// 任务记住创建它的引擎：桥接进来的 claude / dsh / codex 不该在无头时悄悄换成 pi。
+							engine: () => options.schedule?.engine?.(),
 							delivery: "conversation",
 							resumable: false,
 						},
