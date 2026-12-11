@@ -63,7 +63,6 @@ jobs:
           git diff --exit-code -- \
             plugins/db-client/client/entry.mjs \
             plugins/vscode-editor/client/entry.mjs \
-            plugins/mermaid/client/vendor \
             plugins/run-trace/client/vendor
 
       - name: Build browser extension

@@ -3565,7 +3565,7 @@ function buildPluginScaffold(id, template, useSdk, withTest = false) {
 			: template === "agent-tool"
 				? `在 index.mjs 里追加 host.registerAgentTool（name 全局唯一，建议 ${id.replace(/[^A-Za-z0-9_]/g, "_")}_<动作> 前缀）。`
 				: template === "renderer"
-					? "把 renderers 回调换成真正的渲染（如 mermaid 插件那样懒加载引擎），manifest.renderers 追加语言。"
+					? "把 renderers 回调换成真正的渲染（按需懒加载自带的引擎 bundle），manifest.renderers 追加语言。"
 					: "在 index.mjs 里接 host API（log/onMessage/broadcast/notify），视图改 client/entry.mjs。";
 	const readme =
 		`# ${id}\n` +

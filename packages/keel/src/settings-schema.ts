@@ -400,7 +400,6 @@ export const DEFAULT_DARK_MINIMAL_SETTINGS: ClientSettings = Object.freeze({
 		"imessage",
 		"live-preview",
 		"matrix",
-		"mermaid",
 		"pm2-manager",
 		"run-trace",
 		"session-migrate",

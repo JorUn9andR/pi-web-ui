@@ -91,7 +91,7 @@ const STEPS = [
 		title: "生成物已提交（git diff --exit-code，等价 CI 那步）",
 		cmd:
 			"git diff --exit-code -- plugins/db-client/client/entry.mjs plugins/vscode-editor/client/entry.mjs " +
-			"plugins/mermaid/client/vendor plugins/run-trace/client/vendor",
+			"plugins/run-trace/client/vendor",
 		timeout: 300,
 		tier: ["pr", "full"],
 	},
