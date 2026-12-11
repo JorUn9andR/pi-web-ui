@@ -314,8 +314,6 @@
 		"bgTaskStopping": "Stopping…",
 		"bgTaskStopAll": "Encerrar tudo",
 		"bgTaskRefresh": "Atualizar",
-		"bgTaskKeep": "Manter (a limpeza automática não remove)",
-		"bgTaskKeepOn": "Mantido (a limpeza automática não remove) — clique para desafixar",
 		"bgTaskCleanup": "Limpeza automática de sobras",
 		"bgTaskCleanupOff": "Desativada",
 		"bgTaskCleanupMinutes": "ocioso por {n} min",

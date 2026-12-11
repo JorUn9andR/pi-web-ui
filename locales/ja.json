@@ -314,8 +314,6 @@
 		"bgTaskStopping": "Stopping…",
 		"bgTaskStopAll": "すべて終了します",
 		"bgTaskRefresh": "更新",
-		"bgTaskKeep": "Keep (never auto-cleaned)",
-		"bgTaskKeepOn": "Kept (never auto-cleaned) — click to unpin",
 		"bgTaskCleanup": "Auto-clean leftovers",
 		"bgTaskCleanupOff": "Off",
 		"bgTaskCleanupMinutes": "idle {n} min",

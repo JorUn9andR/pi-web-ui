@@ -314,8 +314,6 @@
 		"bgTaskStopping": "正在停止…",
 		"bgTaskStopAll": "全部關閉",
 		"bgTaskRefresh": "重新整理",
-		"bgTaskKeep": "保留（自動清理不碰）",
-		"bgTaskKeepOn": "已保留（自動清理不碰）—— 點一下取消",
 		"bgTaskCleanup": "自動清理遺留",
 		"bgTaskCleanupOff": "關",
 		"bgTaskCleanupMinutes": "閒置 {n} 分鐘",

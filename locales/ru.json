@@ -314,8 +314,6 @@
 		"bgTaskStopping": "Stopping…",
 		"bgTaskStopAll": "Остановить все",
 		"bgTaskRefresh": "Обновить",
-		"bgTaskKeep": "Оставить (никогда не очищать)",
-		"bgTaskKeepOn": "Закреплено (не очищается) — нажмите, чтобы открепить",
 		"bgTaskCleanup": "Автоочистка остатков",
 		"bgTaskCleanupOff": "Выкл.",
 		"bgTaskCleanupMinutes": "простой {n} мин",

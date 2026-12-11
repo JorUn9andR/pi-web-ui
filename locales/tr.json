@@ -314,8 +314,6 @@
 		"bgTaskStopping": "Stopping…",
 		"bgTaskStopAll": "Tümünü kapat",
 		"bgTaskRefresh": "Yenile",
-		"bgTaskKeep": "Sabıtle (otomatik temizlik dokunmaz)",
-		"bgTaskKeepOn": "Sabitlendi (otomatik temizlik dokunmaz) — kaldırmak için tıklayın",
 		"bgTaskCleanup": "Kalıntıları otomatik temizle",
 		"bgTaskCleanupOff": "Kapalı",
 		"bgTaskCleanupMinutes": "{n} dakika boşta",
