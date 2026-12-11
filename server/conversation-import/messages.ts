@@ -1,4 +1,5 @@
 import type { UiContentBlock, UiMessage } from "../protocol.js";
+import { cleanTranscriptUserText } from "../../packages/keel/src/injected-prompt.js";
 import { stripAnsi } from "./jsonl.js";
 
 /** 单条工具结果文本上限：导入是「读历史」，没必要把整份 grep 输出塞进会话。 */
@@ -105,47 +106,16 @@ function decodeFileUri(value: unknown): string {
 }
 
 /**
- * 外部引擎的 transcript 里混着大量「不是人说的话」：Codex 的 AGENTS.md/环境注入、
- * DSH 的 system-reminder、以及 keel 自己的 Inline Markers 前导横幅。
- * 导入要的是人话，所以统一在这里筛掉——每个适配器只管映射，不各写一套过滤。
+ * 导入要的是人话：Codex 的 AGENTS.md/环境注入、DSH 的 system-reminder、以及 keel 自己的
+ * Inline Markers 前导横幅都要筛掉。识别口径只住在转录层单源（`injected-prompt.ts`），
+ * 每个适配器只管映射，不各写一套过滤。
  */
-const INJECTED_USER_PREFIXES = [
-	"# AGENTS.md instructions",
-	"<user_instructions>",
-	"<environment_context>",
-	"<INSTRUCTIONS>",
-	"<skills_instructions>",
-	"<system-reminder>",
-	"<world_state>",
-	"<multi_agent_",
-];
-
-export function isInjectedUserText(text: string): boolean {
-	const head = text.trimStart();
-	return INJECTED_USER_PREFIXES.some((prefix) => head.startsWith(prefix));
-}
-
-const RULE_LINE = /^\s*[─-]{4,}\s*$/;
-
-/** 去掉 keel 客户端注入的「Inline Markers」前导横幅（它出现在每条用户消息的最前面）。 */
-export function stripPromptPreamble(text: string): string {
-	const normalized = text.replace(/\r\n/g, "\n");
-	const lines = normalized.split("\n");
-	const first = lines[0] ?? "";
-	if (!/^\s*[─-]{3,}.*Inline Markers/i.test(first)) return text;
-	for (let index = 1; index < lines.length; index++) {
-		if (RULE_LINE.test(lines[index]))
-			return lines
-				.slice(index + 1)
-				.join("\n")
-				.trim();
-	}
-	return text;
-}
+export {
+	isInjectedPromptText as isInjectedUserText,
+	stripInjectedPromptPreamble as stripPromptPreamble,
+} from "../../packages/keel/src/injected-prompt.js";
 
 /** 导入用的用户正文规整：去前导横幅、去注入消息、去首尾空白。 */
 export function cleanImportedUserText(text: string): string {
-	const cleaned = stripPromptPreamble(stripAnsi(text)).trim();
-	if (!cleaned || isInjectedUserText(cleaned)) return "";
-	return cleaned;
+	return cleanTranscriptUserText(stripAnsi(text)).trim();
 }

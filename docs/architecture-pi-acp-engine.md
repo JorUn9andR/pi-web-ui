@@ -75,6 +75,24 @@ Web UI ──ws──> UniversalAgentService(engine: "pi-acp")
 **模型与档位的落点**：ACP 连接是**每轮一份**（`sendPrompt` 收尾就 `stop`），所以 `setModel()` / `setThinkingLevel()`
 只记意图，真正发 RPC 在下一轮的 `configureSession()` 里（与 `opencode-acp-driver.ts` 同一口径）。
 
+## 首轮那两个「与回答无关的东西」
+
+`pi-acp` 会把两样不属于回答的东西混进第一轮。两样都在宿主侧收口，别去界面上贴补丁：
+
+- **启动横幅**（`pi vX / ## Context / ## Skills`）：适配器在 `session/new` 之后、`session/prompt` 之前把它当
+  `agent_message_chunk` 推过来（那是给 Zed 的欢迎语）。ACP 的 agent 文本只能是本报文引起的**回答**，所以
+  `AcpAgentDriver` 在「本 run 还没发过 `session/prompt`」时把这类块交给 `onPreludeText()`（默认丢弃），
+  不进 transcript —— 落了就变成「第一条回复前面挂一堆 Context / Skills」。走 `session/load` 的回合没有横幅。
+- **会话名**：适配器拿 `session/prompt` 文本的前 80 字符当会话标题（`promptToSessionTitle`），而 turn-prefix
+  引擎（本引擎没有系统提示词通道，标注见 `PiAcpDriver.capabilities.systemPromptChannel`）的用户消息被宿主挂满了
+  不是人话的块：开头的 `────────── Inline Markers ──────────` 横幅、`formatPromptWithSkills` 的 `[Skill: x]`
+  注入块、末尾的 `[Parallel runs] / [Parallel claims]` 简报 —— 标题于是变成横幅本身。口径统一在
+  `packages/keel/src/injected-prompt.ts`★（`cleanTranscriptUserText` / `cleanTranscriptSessionName`）：
+  转录投影（`session-list-scan.ts`、`session-parser.ts`）出标题 / 首条消息 / 检索文本前先过它，三种注入形态各有一个
+  `strip*`（生成方分别是 `server/marker-service.ts#buildGuidance`、`universal-attachments.ts#formatPromptWithSkills`、
+  `claim-files-tool.ts#claimBriefingText`，改文案时识别口径一起动，`tests/unit/injected-prompt.test.ts` 把两边绑在一起）。
+  另外只有标点的占位标题不算重命名（`markers/builtins/rename.ts`，挡掉模型回填的 `[[conv:rename:...]]`）。
+
 ## 新增/维护这个引擎要碰的注册面
 
 | 位置                                                                              | 作用                                                                                             |
@@ -90,6 +108,10 @@ Web UI ──ws──> UniversalAgentService(engine: "pi-acp")
 
 - `tests/unit/pi-acp-driver.test.ts`：形态声明（`mcpTransport: "none"`、无 fork/历史编辑、档位集合）、
   `session/new` 不带 `mcpServers`、`PI_CODING_AGENT_DIR` 透传、模型/档位在下一轮 `configureSession` 落到
-  `session/set_model` / `session/set_mode`、`pi --list-models` 解析、探测不谎报。
+  `session/set_model` / `session/set_mode`、开题前的横幅不进 transcript、`pi --list-models` 解析、探测不谎报。
+- `tests/unit/injected-prompt.test.ts`：三种注入形态（横幅 / skill 块 / 并行简报）的生成方 ↔ 识别方绑定
+  （`MarkerService.buildGuidance` 真的能被剥掉）、注入上下文块不算用户内容、引用一段不被误切、
+  导入侧 / 对话包 / 转录侧三条清洗口径不许分叉。
+- `tests/unit/session-list-scan.test.ts`：横幅截断出来的会话名要丢掉、首条消息只留人话、增量续扫与整份扫描同口径。
 - `tests/unit/engine-cli.test.ts`：从 npm 装的引擎清单（`pi-acp` 在其中）。
 - `tests/unit/env-registry.test.ts`：`PI_ACP_PI_COMMAND` 已登记（见 [`env-vars.md`](env-vars.md)）。

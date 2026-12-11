@@ -489,6 +489,15 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 	protected onCustomUpdate(_update: Record<string, any>, _ctx: AcpUpdateContext): void {}
 
 	/**
+	 * Optional hook for engine text that arrives **before** this run's first `session/prompt`.
+	 *
+	 * ACP 里「agent 说的话」只能是本报文引起的回答，开题前就到的 `agent_message_chunk` 是适配器
+	 * 自带的启动信息（`pi-acp` 的 `pi vX / ## Context / ## Skills` 横幅就是这样发的，那是给 Zed 的
+	 * 欢迎语）。它不进 transcript（否则会粘在第一条回复前面），需要展示就覆写这里自己接。
+	 */
+	protected onPreludeText(_text: string): void {}
+
+	/**
 	 * Optional hook for non-standard server->client JSON-RPC requests (e.g. `fs/*`, `terminal/*`).
 	 * Return `{ handled: true, result }` if handled, or `{ handled: false }` to reject as unsupported.
 	 */
@@ -705,6 +714,8 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		let settled = false;
 		let replaying = false;
 		let promptInFlight = false;
+		/** 本 run 发出过 `session/prompt` 没有：在此之前到达的 agent 文本都是引擎的启动信息。 */
+		let promptIssued = false;
 		let usage: AgentTurnUsage | undefined;
 		let contextWindow: number | undefined;
 		/** `usage_update.used`: 最近一次 API 调用的 prompt+output，即真实上下文占用。 */
@@ -1064,8 +1075,19 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 				}
 
 				if (kind === "agent_message_chunk" && typeof update.content?.text === "string") {
+					// 本 run 还没发过 `session/prompt`：这段文本只能是引擎自己的启动信息（`pi-acp` 会把
+					// `pi vX / ## Context / ## Skills` 横幅当 agent_message_chunk 发出来，那是给 Zed 的欢迎语）。
+					// 它不是回答，不落进 transcript —— 否则它会粘在第一条回复前面。
+					if (!promptIssued) {
+						this.onPreludeText(update.content.text);
+						return;
+					}
 					sink.onTextDelta(update.content.text);
 				} else if (kind === "agent_thought_chunk" && typeof update.content?.text === "string") {
+					if (!promptIssued) {
+						this.onPreludeText(update.content.text);
+						return;
+					}
 					sink.onThinkingDelta(update.content.text);
 				} else if (kind === "tool_call" || kind === "tool_call_update") {
 					tools.handle(outerSessionId, kind, update, sink, true);
@@ -1184,6 +1206,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			slot.beginPrompt();
 			while (nextPromptContent && !run.cancelled && !settled) {
 				promptInFlight = true;
+				promptIssued = true;
 				let promptResult: AcpPromptResult;
 				try {
 					promptResult =

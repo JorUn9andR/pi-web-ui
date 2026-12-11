@@ -269,3 +269,56 @@ describe("增量扫描", () => {
 		expect(await scanSessionListInfo(join(tmpdir(), "no-such-session-file.jsonl"), 0)).toBeNull();
 	});
 });
+
+describe("注入横幅不是会话标题（pi / pi-acp）", () => {
+	const header = JSON.stringify({
+		type: "session",
+		id: "01a26373-d753-76c9-8b61-cb73d9446483",
+		cwd: "/p/pi-web-ui",
+		timestamp: "2026-12-11T04:54:25.876Z",
+	});
+	// 宿主注入给 turn-prefix 引擎（pi-acp）的首条用户消息：横幅 + 用户正文 + 并行提示。
+	const preamble = [
+		"────────── Inline Markers ──────────",
+		"Use inline markers in reply text for status actions (never call tools for them).",
+		"",
+		"- Rename conversation: [[conv:rename:<title>]] (call once early when user intent is clear).",
+		"──────────",
+	].join("\n");
+	const userMessage = `${preamble}\n\n你好`;
+	// pi 把首条消息前 80 字符压成会话名（换行变空格）—— 那正是横幅本身。
+	const pollutedName = userMessage.replace(/\s+/g, " ").trim().slice(0, 80);
+	const transcript = (...names: string[]) =>
+		[
+			header,
+			...names.map((name) => JSON.stringify({ type: "session_info", name })),
+			JSON.stringify({ type: "message", message: { role: "user", content: userMessage, timestamp: 1 } }),
+		].join("\n") + "\n";
+
+	it("会话名是横幅截断 → 丢掉这个名字，首条消息只留用户真写的那句", async () => {
+		const info = (await scanSessionListInfo(tmpFile(transcript(pollutedName)), 1234))!.info!;
+		expect(pollutedName).not.toContain("你好");
+		expect(info.name).toBeUndefined();
+		expect(info.firstMessage).toBe("你好");
+	});
+
+	it("用户后来真改过名 → 名字照旧，只清洗首条消息", async () => {
+		const info = (await scanSessionListInfo(tmpFile(transcript("排障：pi acp 起手横幅")), 1234))!.info!;
+		expect(info.name).toBe("排障：pi acp 起手横幅");
+		expect(info.firstMessage).toBe("你好");
+	});
+
+	it("增量续扫与整份扫描同口径（持久化索引里读回来的名字也要过同一道清洗）", async () => {
+		const file = tmpFile(`${header}\n`);
+		const first = await scanSessionListInfo(file, 0);
+		appendFileSync(
+			file,
+			`${JSON.stringify({ type: "session_info", name: pollutedName })}\n` +
+				`${JSON.stringify({ type: "message", message: { role: "user", content: userMessage } })}\n`,
+		);
+		const inc = await scanSessionListInfo(file, 0, first!.state);
+		expect(comparable(inc)).toEqual(comparable(await scanSessionListInfo(file, 0)));
+		expect(inc!.info!.name).toBeUndefined();
+		expect(inc!.info!.firstMessage).toBe("你好");
+	});
+});

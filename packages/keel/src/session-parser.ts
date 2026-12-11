@@ -5,6 +5,7 @@ import * as fsPromises from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import type { ProjectSummary } from "./protocol.js";
+import { cleanTranscriptSessionName, cleanTranscriptUserText } from "./injected-prompt.js";
 import { normalizePathKey } from "./projects-schema.js";
 import { MAX_SEARCH_TEXT_CHARS, readCwdFromSessionHeader, piSessionsRoot } from "./session-search.js";
 
@@ -210,6 +211,8 @@ export async function parseSessionInfoFast(
 								}
 							}
 						}
+						// 用户消息里的注入横幅（turn-prefix 引擎）不是人说的话：标题与检索文本都不能带它。
+						if (text && msg.role === "user") text = cleanTranscriptUserText(text);
 						if (text) {
 							if (!firstMessage && msg.role === "user") firstMessage = text;
 							if (allMessages && collectedChars < MAX_SEARCH_TEXT_CHARS) {
@@ -235,7 +238,7 @@ export async function parseSessionInfoFast(
 			path: filePath,
 			id,
 			cwd,
-			name,
+			name: cleanTranscriptSessionName(name),
 			parentSessionPath,
 			created: new Date(headerTime || fileMtime),
 			modified: new Date(modified),

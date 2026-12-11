@@ -74,7 +74,7 @@ function makeChild(respond: (message: any) => unknown) {
 	return child;
 }
 
-function setup(options: { agentDir?: string } = {}) {
+function setup(options: { agentDir?: string; onBeforePrompt?: (child: ReturnType<typeof makeChild>) => void } = {}) {
 	const children: Array<ReturnType<typeof makeChild>> = [];
 	const driver = new PiAcpDriver(process.cwd(), {
 		acpExecutablePath: "/opt/pi-acp/index.js",
@@ -92,6 +92,11 @@ function setup(options: { agentDir?: string } = {}) {
 			}
 			if (message.method === "session/new") return { sessionId: "pi-acp-1" };
 			if (message.method === "session/load") return { sessionId: "pi-acp-1" };
+			// 会话已经开好、prompt 还没发：`pi-acp` 就是在这个窗口把启动横幅推过来的。
+			if (message.method === "session/set_mode") {
+				options.onBeforePrompt?.(child);
+				return {};
+			}
 			if (message.method === "session/prompt") {
 				child.emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
 				return { stopReason: "end_turn" };
@@ -165,6 +170,33 @@ describe("PiAcpDriver · 独立 ACP 引擎（id: pi-acp）", () => {
 		expect(driver.getSupportedThinkingLevels()).not.toContain("off");
 		const after = await turn();
 		expect(after.child.messages.find((m) => m.method === "session/set_mode")?.params?.modeId).toBe("medium");
+	});
+
+	it("开题前的 agent_message_chunk（pi-acp 的启动横幅）不进 transcript，开题后的回答正常流出", async () => {
+		// pi-acp 在 `session/new` 之后把 `pi vX / ## Context / ## Skills` 当 agent_message_chunk 推给客户端（给 Zed 的欢迎语），
+		// keel 把它当回答就会粘在第一条回复前面。
+		const prelude = [
+			"pi v1.8.0",
+			"---",
+			"",
+			"## Context",
+			"- /Volumes/P/project/pi-web-ui/AGENTS.md",
+			"",
+			"## Skills",
+			"- /Users/c/.agents/skills/find-skills/SKILL.md",
+		].join("\n");
+		const { turn } = setup({
+			onBeforePrompt: (child) => {
+				child.emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: prelude } });
+				child.emitUpdate({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "boot" } });
+			},
+		});
+		const { sink } = await turn();
+
+		expect(sink.onTextDelta).not.toHaveBeenCalledWith(prelude);
+		expect(sink.onThinkingDelta).not.toHaveBeenCalled();
+		// 开题后的输出照旧（工具卡 / 回复不受影响）。
+		expect(sink.onTextDelta).toHaveBeenCalledWith("done");
 	});
 });
 

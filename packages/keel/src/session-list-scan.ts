@@ -3,6 +3,7 @@ import { setImmediate } from "node:timers/promises";
 import type { SessionInfo } from "@earendil-works/pi-coding-agent";
 import type { NativeCliConfig } from "./protocol.js";
 import { NATIVE_CLI_ENTRY, parseNativeCliMetadata } from "./native-cli-meta.js";
+import { cleanTranscriptSessionName, cleanTranscriptUserText } from "./injected-prompt.js";
 
 export interface SessionListInfo extends SessionInfo {
 	nativeCli?: NativeCliConfig;
@@ -142,17 +143,20 @@ async function readSig(fh: fsPromises.FileHandle, position: number, length: numb
 function toInfo(filePath: string, fileMtime: number, f: Fields): SessionListInfo | null {
 	if (!f.id) return null;
 	const modified = f.lastActivityTime > 0 ? f.lastActivityTime : f.headerTime > 0 ? f.headerTime : fileMtime;
+	// 引擎会把「首条用户消息的头部」当会话名，而 turn-prefix 引擎的首条消息以宿主注入横幅开头：
+	// 那种名字不是标题、横幅也不是用户说的话，投影时一律按注入内容处理（扫描状态仍留原文，可重算）。
+	const firstMessage = cleanTranscriptUserText(f.firstMessage);
 	return {
 		path: filePath,
 		id: f.id,
 		cwd: f.cwd,
-		name: f.name,
+		name: cleanTranscriptSessionName(f.name),
 		...(f.nativeCli ? { nativeCli: f.nativeCli } : {}),
 		parentSessionPath: f.parentSessionPath,
 		created: new Date(f.headerTime || fileMtime),
 		modified: new Date(modified),
 		messageCount: f.messageCount,
-		firstMessage: f.firstMessage || (f.nativeCli ? "" : "(no messages)"),
+		firstMessage: firstMessage || (f.nativeCli ? "" : "(no messages)"),
 		allMessagesText: "",
 	};
 }

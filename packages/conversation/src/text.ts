@@ -30,7 +30,11 @@ const RULE_LINE = /^\s*[─-]{4,}\s*$/;
 
 /** 去掉客户端注入在每条用户消息前面的横幅（第一行是 `── Inline Markers ──` 那类）。 */
 export function stripPromptPreamble(text: string): string {
-	const lines = text.replace(/\r\n/g, "\n").split("\n");
+	// 生成方给的是一段带前导空行的块，先搭掉空行再认首行（与宿主侧 `injected-prompt.ts` 同口径）。
+	const lines = text
+		.replace(/\r\n/g, "\n")
+		.replace(/^\s*\n+/, "")
+		.split("\n");
 	if (!/^\s*[─-]{3,}.*Inline Markers/i.test(lines[0] ?? "")) return text;
 	for (let index = 1; index < lines.length; index += 1) {
 		if (RULE_LINE.test(lines[index]))
