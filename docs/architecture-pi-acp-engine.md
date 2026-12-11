@@ -48,6 +48,9 @@ ACP 连接是**每轮一份**，所以「这一次生既归谁」是这一层唯
   `SESSION_LOAD_TIMEOUT_MS`（120s）单源，两个入口不许各写一个值。
 - **关闭只有 `stop()` 一个出口**：`AcpConnection.close()` 只拒 pending、清缓冲，不发 kill。
   探测/探针类调用（`dsh` 的 `listModels`）用 `close()` 就会每列一次模型漏一个常驻进程。
+- **`session/update` 只有一份路由**：实时回合与历史重放都走 `routeSessionUpdate()`，差别只由
+  `AcpUpdateRouting` 表达（是否重放、根工具帧建不建卡、开题前文本落哪）。新增帧种类只改一处；
+  别在 `replaySession` 里再写一个「够用就好」的 switch——上一版就是这么分叉出「压缩/用量/计划板只有实时有」的。
 
 ## 与内置 `pi` 引擎的区别（别再混为一谈）
 
@@ -94,6 +97,11 @@ ACP 连接是**每轮一份**，所以「这一次生既归谁」是这一层唯
 **模型与档位的落点**：ACP 连接是**每轮一份**（`sendPrompt` 收尾就 `stop`），所以 `setModel()` / `setThinkingLevel()`
 只记意图，真正发 RPC 在下一轮的 `configureSession()` 里（与 `opencode-acp-driver.ts` 同一口径）。
 
+**客户端能力只有一个组装点**：`AcpAgentDriver.getClientCapabilities()` 按 `capabilities` 里的声明组出
+`initialize.clientCapabilities`（目前是「声明了 `supportsSubagents` 就声明 `subagents: {}`」）。子类只加自己的
+扩展位（claude 的 `session.compaction`）。同一件事别再在 `getInitializeOptions()` 里手写一遍：漏一处不会报错，
+适配器只会退回 legacy 形态（子代理没有子会话行、审批/问卷通道缺席），现象与原因隔着一整个子进程。
+
 ## 首轮那两个「与回答无关的东西」
 
 `pi-acp` 会把两样不属于回答的东西混进第一轮。两样都在宿主侧收口，别去界面上贴补丁：
@@ -138,3 +146,5 @@ ACP 连接是**每轮一份**，所以「这一次生既归谁」是这一层唯
 - `tests/unit/engine-cli.test.ts`：从 npm 装的引擎清单（`pi-acp` 在其中）。
 - `tests/unit/env-registry.test.ts`：`PI_ACP_PI_COMMAND` 已登记（见 [`env-vars.md`](env-vars.md)）。
 - `tests/unit/dsh-acp-probe.test.ts`：`dsh` 的模型探针结束必须关掉子进程输入（`stop()` 是唯一收场出口）。
+- `tests/unit/acp-client-capabilities.test.ts`：每个 ACP 驱动的 `capabilities.supportsSubagents` 与
+  `initialize.clientCapabilities.subagents` 双向一致；默认 elicitation/plan 能力位不因组装而丢。

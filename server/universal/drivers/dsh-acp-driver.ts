@@ -17,8 +17,6 @@ import {
 	AcpAgentDriver,
 	AcpConnection,
 	AcpRpcError,
-	DEFAULT_CLIENT_CAPABILITIES,
-	type AcpInitializeOptions,
 	type AcpInitializeResult,
 	type AcpLaunchSpec,
 } from "../acp/index.js";
@@ -217,12 +215,6 @@ export class DshAcpDriver extends AcpAgentDriver {
 
 	protected override get acpLabel(): string {
 		return "DSH ACP";
-	}
-
-	protected override getInitializeOptions(): AcpInitializeOptions {
-		return {
-			clientCapabilities: { ...DEFAULT_CLIENT_CAPABILITIES, subagents: {} },
-		};
 	}
 
 	protected override getCurrentModel(): string {

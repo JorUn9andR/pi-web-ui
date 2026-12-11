@@ -17,7 +17,7 @@ import {
 } from "../driver-base.js";
 import { spawnChildPiped } from "../../spawn-child.js";
 import { collectEnabledMcpServers, withInternalMcpServer } from "../engine-mcp.js";
-import { AcpConnection, AcpRpcError } from "./connection.js";
+import { AcpConnection, AcpRpcError, DEFAULT_CLIENT_CAPABILITIES } from "./connection.js";
 import { AcpSessionSlot } from "./acp-session-slot.js";
 import {
 	acpCompactionSummaryText,
@@ -37,6 +37,7 @@ import {
 import type {
 	AcpAvailableCommand,
 	AcpCancelMode,
+	AcpClientCapabilities,
 	AcpContentBlock,
 	AcpInitializeOptions,
 	AcpInitializeResult,
@@ -195,6 +196,29 @@ interface AcpToolCallTarget {
 	onToolArgs?(callId: string, args: Record<string, unknown>): void;
 	onToolUpdate?(callId: string, outputDelta: string): void;
 	onToolEnd(callId: string, result: { output?: string; error?: string }): void;
+}
+
+/**
+ * One `session/update` stream's destination: who listens, which session is the root, and whether
+ * this frame belongs to a live turn or to a `session/load` replay. **The routing itself is one
+ * implementation** (`routeSessionUpdate`) — these flags are the only sanctioned differences.
+ */
+interface AcpUpdateRouting {
+	readonly sink: AgentEventSink;
+	/** Root session id; set before `session/new|load` resolves (replayed frames need it to find the root). */
+	rootSessionId(): string;
+	/** `session/load` replay in flight: the root transcript/tool cards are already in the host store. */
+	replaying(): boolean;
+	/** This run issued `session/prompt` yet; text before that is the engine's own startup banner. */
+	promptIssued(): boolean;
+	/** Tool-call lifecycle for this run (live turn or replay — replays rebuild children's streamed output too). */
+	readonly tools: AcpToolCallRouter;
+	/** Turn usage accumulated by `usage_update`, settled when `session/prompt` returns. */
+	readonly usage: {
+		contextWindow?: number;
+		contextUsed?: number;
+		cost?: { amount?: number; currency?: string };
+	};
 }
 
 /** Root-only readings of a tool call: a Task call may stand in for a native child, TodoWrite carries the plan. */
@@ -411,9 +435,23 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		return true;
 	}
 
-	/** Override to customize ACP `initialize` capabilities or client info. */
+	/**
+	 * 客户端能力的**唯一**组装点。
+	 *
+	 * 声明在 `capabilities` 里的事实自动进 `initialize`（目前是 ACP 原生子会话 RFD）。同一件事
+	 * 不许「在 capabilities 里声明一遍、在 getInitializeOptions 里再手写一遍」：漏一处不会报错，
+	 * 只会让适配器悄悄退回 legacy 形态（子代理没有子会话行、审批/问卷通道缺席），从现象很难倒推。
+	 */
+	protected getClientCapabilities(): AcpClientCapabilities {
+		return {
+			...DEFAULT_CLIENT_CAPABILITIES,
+			...(this.capabilities.supportsSubagents ? { subagents: {} } : {}),
+		};
+	}
+
+	/** Override to customize ACP `initialize` (extra client capabilities, client info, timeout). */
 	protected getInitializeOptions(): AcpInitializeOptions {
-		return {};
+		return { clientCapabilities: this.getClientCapabilities() };
 	}
 
 	/** Override to customize the model id reported in `onTurnComplete`. */
@@ -742,11 +780,13 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		/** 本 run 发出过 `session/prompt` 没有：在此之前到达的 agent 文本都是引擎的启动信息。 */
 		let promptIssued = false;
 		let usage: AgentTurnUsage | undefined;
-		let contextWindow: number | undefined;
-		/** `usage_update.used`: 最近一次 API 调用的 prompt+output，即真实上下文占用。 */
-		let contextUsed: number | undefined;
-		/** `usage_update.cost`: 引擎的会话累计成本读数（宿主取差分）。 */
-		let cost: { amount?: number; currency?: string } | undefined;
+		/**
+		 * `usage_update` 填、`session/prompt` 返回时结算的累积量：
+		 * `used` = 最近一次 API 调用的 prompt+output（真实上下文占用），`cost` = 会话累计成本读数（宿主取差分）。
+		 *
+		 * 路由（`routeSessionUpdate`）与结算共用这一份，别在两边各留一套变量。
+		 */
+		const usageAccumulator: AcpUpdateRouting["usage"] = {};
 		const bridgedTaskCalls = new Map<
 			string,
 			{
@@ -993,189 +1033,20 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			throw new AcpRpcError(`Unsupported ${this.acpLabel} request: ${request.method}`, -32601);
 		};
 
-		/**
-		 * ACP `subagent_update`: the first one announces a child session on `parentSessionId`;
-		 * later ones patch its labels/state. The host returns the sink that owns that child's
-		 * transcript; nested announcements recurse through the child sink.
-		 */
-		const handleSubagentUpdate = (update: Record<string, any>, parentSessionId: string) => {
-			const childSessionId = typeof update.sessionId === "string" ? update.sessionId : "";
-			if (!childSessionId) return;
-			const merged = mergeSubagentInfo(slot.subagentInfo.get(childSessionId), update, parentSessionId, replaying);
-			slot.subagentInfo.set(childSessionId, merged);
-			if (merged.capabilities?.cancel) run.slot.subagentCancel.add(childSessionId);
-			else run.slot.subagentCancel.delete(childSessionId);
-			let childSink = slot.subagentSinks.get(childSessionId);
-			if (!childSink) {
-				const parentSink = parentSessionId === run.slot.sessionId ? sink : slot.subagentSinks.get(parentSessionId);
-				childSink = parentSink?.onSubagentSpawned?.(merged);
-				if (!childSink) return;
-				slot.subagentSinks.set(childSessionId, childSink);
-			}
-			childSink.onState(merged);
-		};
-
 		const connection = new AcpConnection(
 			spawned.child,
 			spawned,
 			this.acpLabel,
 			({ method, params }) => {
 				if (run.cancelled || settled || method !== "session/update") return;
-				const update = params.update ?? {};
-				const kind = update.sessionUpdate;
-				const outerSessionId =
-					typeof params.sessionId === "string" && params.sessionId ? params.sessionId : run.slot.sessionId;
-				const isRootSession = outerSessionId === run.slot.sessionId;
-
-				if (kind === "subagent_update") {
-					handleSubagentUpdate(update, outerSessionId);
-					return;
-				}
-
-				// Traffic of a native child session goes to that child's transcript. The RFD
-				// forbids guessing a parent, so an unannounced child is dropped.
-				if (!isRootSession) {
-					const childSink = slot.subagentSinks.get(outerSessionId);
-					if (!childSink) return;
-					if (kind === "agent_message_chunk" && typeof update.content?.text === "string") {
-						childSink.onTextDelta(update.content.text);
-					} else if (kind === "agent_thought_chunk" && typeof update.content?.text === "string") {
-						childSink.onThinkingDelta(update.content.text);
-					} else if (kind === "tool_call" || kind === "tool_call_update") {
-						tools.handle(outerSessionId, kind, update, childSink, false);
-					} else if (kind === "session_message") {
-						childSink.onMessage?.(subagentMessageFromUpdate(update, replaying));
-					}
-					return;
-				}
-
-				const handlePlanSessionUpdate = (updateKind: unknown, payload: Record<string, any>): boolean => {
-					if (updateKind === "plan" && Array.isArray(payload.entries)) {
-						sink.onPlanUpdate?.(normalizeSolPlanToPlanSteps(payload.entries).steps);
-						return true;
-					}
-					if (updateKind === "plan_update" && payload.plan && typeof payload.plan === "object") {
-						const plan = payload.plan as Record<string, unknown>;
-						const planId = typeof plan.planId === "string" ? plan.planId : "";
-						// Subagent TodoWrite checklists carry `plan:<parentToolUseId>`; keep them off the root board.
-						if (planId.startsWith("plan:")) return true;
-						if (plan.type === "items" && Array.isArray(plan.entries)) {
-							sink.onPlanUpdate?.(normalizeSolPlanToPlanSteps(plan.entries).steps);
-						} else if (plan.type === "markdown" && typeof plan.content === "string") {
-							const trimmed = plan.content.trim();
-							if (trimmed) {
-								const extracted = extractPlanStepsFromMarkdown(trimmed);
-								if (extracted.length > 0) sink.onPlanUpdate?.(extracted);
-								sink.onPlanMarkdownUpdate?.(trimmed);
-							} else {
-								sink.onPlanMarkdownUpdate?.(null);
-							}
-						}
-						return true;
-					}
-					if (updateKind === "plan_removed") {
-						const planId = typeof payload.planId === "string" ? payload.planId : "";
-						if (planId.startsWith("plan:")) return true;
-						if (planId === "plan-mode") {
-							sink.onPlanMarkdownUpdate?.(null);
-						} else if (planId === "plan") {
-							sink.onPlanUpdate?.([]);
-						} else {
-							sink.onPlanUpdate?.([]);
-							sink.onPlanMarkdownUpdate?.(null);
-						}
-						return true;
-					}
-					return false;
-				};
-
-				if (replaying) {
-					// The root transcript is already in the host's own message store; only native
-					// child history is rebuilt from this replay (handled above by session id).
-					if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
-						this.updateNativeSlashCommands(update.availableCommands);
-					} else if (kind === "tool_call" || kind === "tool_call_update") {
-						// 根历史整段丢弃，但计划板仍要读这些帧里的工具名。
-						const id = String(update.toolCallId ?? "");
-						if (id) tools.observeName(outerSessionId, id, update);
-					} else if ((kind === "plan_update" || kind === "plan_removed") && handlePlanSessionUpdate(kind, update)) {
-						// Replay plan_update/plan_removed on session/load while ignoring legacy `plan` replays.
-					} else if (kind === "compaction_update" || kind === "compaction_summary_chunk") {
-						// 根对话的压缩卡已经随 keel 自己的消息存储落盘；重放再插一次会重复。
-					} else {
-						this.onCustomUpdate(update, { sessionId: outerSessionId, replaying, sink });
-					}
-					return;
-				}
-
-				if (kind === "agent_message_chunk" && typeof update.content?.text === "string") {
-					// 本 run 还没发过 `session/prompt`：这段文本只能是引擎自己的启动信息（`pi-acp` 会把
-					// `pi vX / ## Context / ## Skills` 横幅当 agent_message_chunk 发出来，那是给 Zed 的欢迎语）。
-					// 它不是回答，不落进 transcript —— 否则它会粘在第一条回复前面。
-					if (!promptIssued) {
-						this.onPreludeText(update.content.text);
-						return;
-					}
-					sink.onTextDelta(update.content.text);
-				} else if (kind === "agent_thought_chunk" && typeof update.content?.text === "string") {
-					if (!promptIssued) {
-						this.onPreludeText(update.content.text);
-						return;
-					}
-					sink.onThinkingDelta(update.content.text);
-				} else if (kind === "tool_call" || kind === "tool_call_update") {
-					tools.handle(outerSessionId, kind, update, sink, true);
-				} else if (kind === "usage_update") {
-					// ACP `UsageUpdate` = { used, size, cost? }：size 是模型的上下文窗口，
-					// used 是当前占用。窗口给底栏的分母，占用给分子（两者都只有引擎知道）。
-					if (
-						this.contextWindowTrusted &&
-						typeof update.size === "number" &&
-						Number.isFinite(update.size) &&
-						update.size > 0
-					) {
-						contextWindow = update.size;
-					}
-					if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
-						contextUsed = update.used;
-					}
-					if (update.cost && typeof update.cost === "object") cost = update.cost as typeof cost;
-					// 回合进行中就推一次：`session/prompt` 要等到回合结束才返回，
-					// 手动 `/compact` 之后的回落值不能拖到那时才上屏（issue #1082）。
-					if (contextUsed !== undefined) {
-						sink.onUsageUpdate?.(
-							contextWindow !== undefined
-								? { contextTokens: contextUsed, contextWindow }
-								: { contextTokens: contextUsed },
-						);
-					}
-				} else if (kind === "compaction_update") {
-					// ACP 的压缩生命周期（`session.compaction` 协商后才发）。宿主用它与
-					// `compaction_summary_chunk` 画横幅/落摘要卡；未知 kind 仍走 onCustomUpdate。
-					const compactionId = typeof update.compactionId === "string" ? update.compactionId : "";
-					if (compactionId) {
-						const summary = acpCompactionSummaryText(update.summary);
-						const error = typeof update.error === "string" && update.error.trim() ? update.error.trim() : "";
-						sink.onCompactionUpdate?.({
-							compactionId,
-							status: typeof update.status === "string" ? update.status : "in_progress",
-							...(summary ? { summary } : {}),
-							...(error ? { error } : {}),
-						});
-					}
-				} else if (kind === "compaction_summary_chunk") {
-					const compactionId = typeof update.compactionId === "string" ? update.compactionId : "";
-					const text = acpCompactionSummaryText([update.content]);
-					if (compactionId && text) sink.onCompactionSummaryChunk?.({ compactionId, text });
-				} else if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
-					this.updateNativeSlashCommands(update.availableCommands);
-				} else if (handlePlanSessionUpdate(kind, update)) {
-					// handled above
-				} else if (kind === "session_message") {
-					sink.onSubagentMessage?.(subagentMessageFromUpdate(update, false));
-				} else {
-					this.onCustomUpdate(update, { sessionId: outerSessionId, replaying, sink });
-				}
+				this.routeSessionUpdate(params, {
+					sink,
+					rootSessionId: () => run.slot.sessionId,
+					replaying: () => replaying,
+					promptIssued: () => promptIssued,
+					tools,
+					usage: usageAccumulator,
+				});
 			},
 			handleRequest,
 		);
@@ -1261,9 +1132,9 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 				usage = mergeAcpUsage(
 					usage,
 					parseAcpUsage(promptResult.usage, {
-						contextWindow,
-						contextUsed,
-						cost,
+						contextWindow: usageAccumulator.contextWindow,
+						contextUsed: usageAccumulator.contextUsed,
+						cost: usageAccumulator.cost,
 						inputIncludesCache: this.acpUsageInputIncludesCache,
 					}),
 				);
@@ -1389,6 +1260,203 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		return true;
 	}
 
+	/**
+	 * `session/update` 的**唯一**路由：实时回合与历史重放共用这一份实现。
+	 *
+	 * 从前它有第二份（`replaySession` 里各写一遍），于是每加一种帧都要改两处，而且已经分叉：
+	 * 压缩生命周期、`usage_update`、计划板只在实时路径存在。差别只由 `AcpUpdateRouting` 表达。
+	 */
+	private routeSessionUpdate(params: Record<string, any>, routing: AcpUpdateRouting): void {
+		const update = params.update ?? {};
+		const kind = update.sessionUpdate;
+		const rootSessionId = routing.rootSessionId();
+		const outerSessionId = typeof params.sessionId === "string" && params.sessionId ? params.sessionId : rootSessionId;
+		const replaying = routing.replaying();
+		const sink = routing.sink;
+
+		if (kind === "subagent_update") {
+			this.handleSubagentAnnouncement(update, outerSessionId, replaying, routing);
+			return;
+		}
+
+		// Traffic of a native child session goes to that child's transcript. The RFD forbids
+		// guessing a parent, so an unannounced child is dropped.
+		if (outerSessionId !== rootSessionId) {
+			const childSink = this.slot.subagentSinks.get(outerSessionId);
+			if (!childSink) return;
+			if (kind === "agent_message_chunk" && typeof update.content?.text === "string") {
+				childSink.onTextDelta(update.content.text);
+			} else if (kind === "agent_thought_chunk" && typeof update.content?.text === "string") {
+				childSink.onThinkingDelta(update.content.text);
+			} else if (kind === "tool_call" || kind === "tool_call_update") {
+				routing.tools.handle(outerSessionId, kind, update, childSink, false);
+			} else if (kind === "session_message") {
+				childSink.onMessage?.(subagentMessageFromUpdate(update, replaying));
+			}
+			return;
+		}
+
+		const handlePlanSessionUpdate = (updateKind: unknown, payload: Record<string, any>): boolean => {
+			if (updateKind === "plan" && Array.isArray(payload.entries)) {
+				sink.onPlanUpdate?.(normalizeSolPlanToPlanSteps(payload.entries).steps);
+				return true;
+			}
+			if (updateKind === "plan_update" && payload.plan && typeof payload.plan === "object") {
+				const plan = payload.plan as Record<string, unknown>;
+				const planId = typeof plan.planId === "string" ? plan.planId : "";
+				// Subagent TodoWrite checklists carry `plan:<parentToolUseId>`; keep them off the root board.
+				if (planId.startsWith("plan:")) return true;
+				if (plan.type === "items" && Array.isArray(plan.entries)) {
+					sink.onPlanUpdate?.(normalizeSolPlanToPlanSteps(plan.entries).steps);
+				} else if (plan.type === "markdown" && typeof plan.content === "string") {
+					const trimmed = plan.content.trim();
+					if (trimmed) {
+						const extracted = extractPlanStepsFromMarkdown(trimmed);
+						if (extracted.length > 0) sink.onPlanUpdate?.(extracted);
+						sink.onPlanMarkdownUpdate?.(trimmed);
+					} else {
+						sink.onPlanMarkdownUpdate?.(null);
+					}
+				}
+				return true;
+			}
+			if (updateKind === "plan_removed") {
+				const planId = typeof payload.planId === "string" ? payload.planId : "";
+				if (planId.startsWith("plan:")) return true;
+				if (planId === "plan-mode") {
+					sink.onPlanMarkdownUpdate?.(null);
+				} else if (planId === "plan") {
+					sink.onPlanUpdate?.([]);
+				} else {
+					sink.onPlanUpdate?.([]);
+					sink.onPlanMarkdownUpdate?.(null);
+				}
+				return true;
+			}
+			return false;
+		};
+
+		if (replaying) {
+			// 根转录已经在宿主自己的消息存储里，重放只还原「引擎侧事实」：命令表与计划板。
+			// 压缩卡同理（随 keel 的存储落盘），重放再插一次就是重复。
+			if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
+				this.updateNativeSlashCommands(update.availableCommands);
+			} else if (kind === "tool_call" || kind === "tool_call_update") {
+				// 根历史整段丢弃，但计划板仍要读这些帧里的工具名。
+				const id = String(update.toolCallId ?? "");
+				if (id) routing.tools.observeName(outerSessionId, id, update);
+			} else if ((kind === "plan_update" || kind === "plan_removed") && handlePlanSessionUpdate(kind, update)) {
+				// Replay plan_update/plan_removed on session/load while ignoring legacy `plan` replays.
+			} else if (kind === "session_message") {
+				// 重放出来的根会话消息宿主会丢掉（`replaying: true`），走同一条通道即可。
+				sink.onSubagentMessage?.(subagentMessageFromUpdate(update, true));
+			} else if (kind === "compaction_update" || kind === "compaction_summary_chunk") {
+				// 已在宿主存储里。
+			} else {
+				this.onCustomUpdate(update, { sessionId: outerSessionId, replaying, sink });
+			}
+			return;
+		}
+
+		if (kind === "agent_message_chunk" && typeof update.content?.text === "string") {
+			// 本 run 还没发过 `session/prompt`：这段文本只能是引擎自己的启动信息（`pi-acp` 会把
+			// `pi vX / ## Context / ## Skills` 横幅当 agent_message_chunk 发出来，那是给 Zed 的欢迎语）。
+			// 它不是回答，不落进 transcript —— 否则它会粘在第一条回复前面。
+			if (!routing.promptIssued()) {
+				this.onPreludeText(update.content.text);
+				return;
+			}
+			sink.onTextDelta(update.content.text);
+		} else if (kind === "agent_thought_chunk" && typeof update.content?.text === "string") {
+			if (!routing.promptIssued()) {
+				this.onPreludeText(update.content.text);
+				return;
+			}
+			sink.onThinkingDelta(update.content.text);
+		} else if (kind === "tool_call" || kind === "tool_call_update") {
+			routing.tools.handle(outerSessionId, kind, update, sink, true);
+		} else if (kind === "usage_update") {
+			// ACP `UsageUpdate` = { used, size, cost? }：size 是模型的上下文窗口，
+			// used 是当前占用。窗口给底栏的分母，占用给分子（两者都只有引擎知道）。
+			if (
+				this.contextWindowTrusted &&
+				typeof update.size === "number" &&
+				Number.isFinite(update.size) &&
+				update.size > 0
+			) {
+				routing.usage.contextWindow = update.size;
+			}
+			if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
+				routing.usage.contextUsed = update.used;
+			}
+			if (update.cost && typeof update.cost === "object") routing.usage.cost = update.cost as typeof routing.usage.cost;
+			// 回合进行中就推一次：`session/prompt` 要等到回合结束才返回，
+			// 手动 `/compact` 之后的回落值不能拖到那时才上屏（issue #1082）。
+			if (routing.usage.contextUsed !== undefined) {
+				sink.onUsageUpdate?.(
+					routing.usage.contextWindow !== undefined
+						? { contextTokens: routing.usage.contextUsed, contextWindow: routing.usage.contextWindow }
+						: { contextTokens: routing.usage.contextUsed },
+				);
+			}
+		} else if (kind === "compaction_update") {
+			// ACP 的压缩生命周期（`session.compaction` 协商后才发）。宿主用它与
+			// `compaction_summary_chunk` 画横幅/落摘要卡；未知 kind 仍走 onCustomUpdate。
+			const compactionId = typeof update.compactionId === "string" ? update.compactionId : "";
+			if (compactionId) {
+				const summary = acpCompactionSummaryText(update.summary);
+				const error = typeof update.error === "string" && update.error.trim() ? update.error.trim() : "";
+				sink.onCompactionUpdate?.({
+					compactionId,
+					status: typeof update.status === "string" ? update.status : "in_progress",
+					...(summary ? { summary } : {}),
+					...(error ? { error } : {}),
+				});
+			}
+		} else if (kind === "compaction_summary_chunk") {
+			const compactionId = typeof update.compactionId === "string" ? update.compactionId : "";
+			const text = acpCompactionSummaryText([update.content]);
+			if (compactionId && text) sink.onCompactionSummaryChunk?.({ compactionId, text });
+		} else if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
+			this.updateNativeSlashCommands(update.availableCommands);
+		} else if (handlePlanSessionUpdate(kind, update)) {
+			// handled above
+		} else if (kind === "session_message") {
+			sink.onSubagentMessage?.(subagentMessageFromUpdate(update, false));
+		} else {
+			this.onCustomUpdate(update, { sessionId: outerSessionId, replaying, sink });
+		}
+	}
+
+	/**
+	 * ACP `subagent_update`: the first one announces a child session on `parentSessionId`;
+	 * later ones patch its labels/state. The host returns the sink that owns that child's
+	 * transcript; nested announcements recurse through the child sink.
+	 */
+	private handleSubagentAnnouncement(
+		update: Record<string, any>,
+		parentSessionId: string,
+		replaying: boolean,
+		routing: AcpUpdateRouting,
+	): void {
+		const childSessionId = typeof update.sessionId === "string" ? update.sessionId : "";
+		if (!childSessionId) return;
+		const slot = this.slot;
+		const merged = mergeSubagentInfo(slot.subagentInfo.get(childSessionId), update, parentSessionId, replaying);
+		slot.subagentInfo.set(childSessionId, merged);
+		if (merged.capabilities?.cancel) slot.subagentCancel.add(childSessionId);
+		else slot.subagentCancel.delete(childSessionId);
+		let childSink = slot.subagentSinks.get(childSessionId);
+		if (!childSink) {
+			const parentSink =
+				parentSessionId === routing.rootSessionId() ? routing.sink : slot.subagentSinks.get(parentSessionId);
+			childSink = parentSink?.onSubagentSpawned?.(merged);
+			if (!childSink) return;
+			slot.subagentSinks.set(childSessionId, childSink);
+		}
+		childSink.onState(merged);
+	}
+
 	private stopRun(run: ActiveAcpRun): Promise<void> {
 		if (run.stopped) return run.stopped;
 		const slot = run.slot;
@@ -1469,55 +1537,20 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		const tools = new AcpToolCallRouter(this.name);
 		const slot = this.slot;
 
-		const handleSubagentUpdate = (update: Record<string, any>, parentSessionId: string) => {
-			const childSessionId = typeof update.sessionId === "string" ? update.sessionId : "";
-			if (!childSessionId) return;
-			const merged = mergeSubagentInfo(slot.subagentInfo.get(childSessionId), update, parentSessionId, true);
-			slot.subagentInfo.set(childSessionId, merged);
-			if (merged.capabilities?.cancel) run.slot.subagentCancel.add(childSessionId);
-			let childSink = slot.subagentSinks.get(childSessionId);
-			if (!childSink) {
-				const parentSink = parentSessionId === sessionId ? sink : slot.subagentSinks.get(parentSessionId);
-				childSink = parentSink?.onSubagentSpawned?.(merged);
-				if (!childSink) return;
-				slot.subagentSinks.set(childSessionId, childSink);
-			}
-			childSink.onState(merged);
-		};
-
 		const connection = new AcpConnection(
 			spawned.child,
 			spawned,
 			this.acpLabel,
 			({ method, params }) => {
 				if (settled || method !== "session/update") return;
-				const update = params.update ?? {};
-				const kind = update.sessionUpdate;
-				const outerSessionId = typeof params.sessionId === "string" && params.sessionId ? params.sessionId : sessionId;
-				if (kind === "subagent_update") {
-					handleSubagentUpdate(update, outerSessionId);
-					return;
-				}
-				if (outerSessionId !== sessionId) {
-					const childSink = slot.subagentSinks.get(outerSessionId);
-					if (!childSink) return;
-					if (kind === "agent_message_chunk" && typeof update.content?.text === "string") {
-						childSink.onTextDelta(update.content.text);
-					} else if (kind === "agent_thought_chunk" && typeof update.content?.text === "string") {
-						childSink.onThinkingDelta(update.content.text);
-					} else if (kind === "tool_call" || kind === "tool_call_update") {
-						tools.handle(outerSessionId, kind, update, childSink, false);
-					} else if (kind === "session_message") {
-						childSink.onMessage?.(subagentMessageFromUpdate(update, true));
-					}
-					return;
-				}
-				// Root history already lives in keel's store. Keep commands fresh, drop the rest.
-				if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
-					this.updateNativeSlashCommands(update.availableCommands);
-				} else if (kind === "session_message") {
-					sink.onSubagentMessage?.(subagentMessageFromUpdate(update, true));
-				}
+				this.routeSessionUpdate(params, {
+					sink,
+					rootSessionId: () => sessionId,
+					replaying: () => true,
+					promptIssued: () => false,
+					tools,
+					usage: {},
+				});
 			},
 			async (request) => {
 				// History replay must not prompt the user; permissions belong to a live turn.

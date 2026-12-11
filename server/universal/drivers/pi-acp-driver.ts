@@ -5,12 +5,10 @@ import { resolveEngineCliLaunch } from "../../engine-cli.js";
 import { CliModelDiscoveryStore, type DiscoveredCliModel } from "../cli-model-discovery.js";
 import {
 	AcpAgentDriver,
-	DEFAULT_CLIENT_CAPABILITIES,
 	ensureAcpAdapterLaunch,
 	hasAcpAdapterAvailable,
 	resolveAcpAdapterLaunch,
 	type AcpConnection,
-	type AcpInitializeOptions,
 	type AcpInitializeResult,
 	type AcpLaunchSpec,
 } from "../acp/index.js";
@@ -161,10 +159,6 @@ export class PiAcpDriver extends AcpAgentDriver {
 
 	protected override get acpLabel(): string {
 		return "Pi ACP";
-	}
-
-	protected override getInitializeOptions(): AcpInitializeOptions {
-		return { clientCapabilities: { ...DEFAULT_CLIENT_CAPABILITIES } };
 	}
 
 	/**

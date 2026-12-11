@@ -1226,6 +1226,39 @@ describe("AcpAgentDriver", () => {
 		expect(driver.customUpdates.some((entry) => entry.replaying)).toBe(true);
 	});
 
+	/**
+	 * 实时回合与历史重放共用**同一份** `session/update` 路由（`routeSessionUpdate`）。
+	 * 从前两条路径各写一遍：凡只加在实时那边的帧（计划板/压缩/用量）重放就看不见，
+	 * 这条守卫把「重放也要喂计划板、但根压缩卡不许重复」钉住。
+	 */
+	it("重放与实时共用同一条 session/update 路由：计划板照喂，根压缩卡不重复", async () => {
+		const onPlanUpdate = vi.fn();
+		const onCompactionUpdate = vi.fn();
+		const child = makeFakeChild((msg) => {
+			if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+			if (msg.method === "session/load") {
+				child.emitUpdate(
+					{
+						sessionUpdate: "plan_update",
+						plan: { planId: "plan", type: "items", entries: [{ content: "replayed step", status: "in_progress" }] },
+					},
+					"root-1",
+				);
+				child.emitUpdate({ sessionUpdate: "compaction_update", compactionId: "c1", status: "completed" }, "root-1");
+				return { sessionId: "root-1" };
+			}
+			return undefined;
+		});
+		spawnMock.mockReturnValueOnce(child);
+		const sink = makeSink({ onPlanUpdate, onCompactionUpdate });
+		const driver = new TestAcpDriver(process.cwd());
+
+		expect(await driver.replaySession("root-1", sink as unknown as AgentEventSink)).toBe(true);
+		expect(onPlanUpdate).toHaveBeenCalledWith([{ id: "1", content: "replayed step", status: "in_progress" }]);
+		// 根对话的压缩卡已经随 keel 自己的消息存储落盘，重放再插一次就是重复。
+		expect(onCompactionUpdate).not.toHaveBeenCalled();
+	});
+
 	it("replays only native child history through session/load, without sending a prompt", async () => {
 		const child = makeFakeChild((msg) => {
 			if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };

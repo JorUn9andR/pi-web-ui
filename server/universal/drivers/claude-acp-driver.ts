@@ -1,12 +1,11 @@
 import type { AgentCapabilities, DriverModelInfo } from "../driver-base.js";
 import {
 	AcpAgentDriver,
-	DEFAULT_CLIENT_CAPABILITIES,
 	ensureAcpAdapterLaunch,
 	hasAcpAdapterAvailable,
 	resolveAcpAdapterLaunch,
+	type AcpClientCapabilities,
 	type AcpConnection,
-	type AcpInitializeOptions,
 	type AcpInitializeResult,
 	type AcpLaunchSpec,
 } from "../acp/index.js";
@@ -84,20 +83,12 @@ export class ClaudeAcpDriver extends AcpAgentDriver {
 	}
 
 	/**
-	 * Opt in to ACP native subagent child sessions (the RFD form), plan operations
-	 * (`plan_update` / `plan_removed`, including approved `ExitPlanMode` markdown plans)
-	 * and the compaction lifecycle (`compaction_update` / `compaction_summary_chunk`).
-	 * Without `session.compaction` the adapter falls back to a synthetic
-	 * "Compact conversation" tool call that carries no summary.
+	 * 只加自己那份扩展位：原生子会话（RFD）由基类按 `capabilities.supportsSubagents` 自动声明。
+	 * 声明 `session.compaction` 才拿到压缩生命周期（`compaction_update` / `compaction_summary_chunk`）；
+	 * 不声明时适配器会退回一个不带摘要的合成「Compact conversation」工具调用。
 	 */
-	protected override getInitializeOptions(): AcpInitializeOptions {
-		return {
-			clientCapabilities: {
-				...DEFAULT_CLIENT_CAPABILITIES,
-				subagents: {},
-				session: { compaction: {} },
-			},
-		};
+	protected override getClientCapabilities(): AcpClientCapabilities {
+		return { ...super.getClientCapabilities(), session: { compaction: {} } };
 	}
 
 	protected override getCurrentModel(): string {
