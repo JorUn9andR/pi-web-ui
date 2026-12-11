@@ -181,24 +181,29 @@
 
 ## 终端接管 bash（terminal-backed bash）
 
-> **现状（0.133+，读下面几段前先看这条）**：bash 只有一条实现 —— 内核的
-> `packages/keel/src/adapters/tools/guarded.ts`（SDK `createBashToolDefinition` + 审批/插件守卫 +
-> `bashKills` 中止句柄 + 后台任务面）。`makeAdaptiveBashTool` / `makeKillableBashTool` /
-> `makeTerminalBashTool` 与 `server/bash-tool.ts` 已删除（它们在生产依赖图里 0 处 import，只被单测养着）；
-> 因此 `terminalBash` / `terminalBashIdleMs` / `terminalBashMaxForegroundMs` 三个设置目前**没有消费者**，
-> `persist` / `head` / `tail` 也只是仍在 schema 里的历史参数（不生效）。下面几段留作历史设计说明，
-> 要重新接终端接管请先建新的单源实现，别再复活那份死分流。
+> **接线现状（0.133+）**：bash 只有一条注册点 —— 内核 `packages/keel/src/adapters/tools/guarded.ts`。
+> 设置 `terminalBash` 开着时，内核通过 `contracts/terminal-bash.ts` 的宿主工厂
+> （`server/core-terminal-bash-adapter.ts` → `server/terminals.ts` 的 `makeTerminalBashTool`）拿一个
+> 替代实现；模型可见面（description / schema / guidelines，单源 `adapters/tools/bash-prompt.ts`）
+> 与守卫、`bashKills` 中止句柄仍由内核统一包。关着 = SDK 原生 bash。
+>
+> 这段分流原本在宿主 `agent-service`（随该文件删除而丢失），导致设置、preset 字段、11 份语言包
+> 与 UI 开关全在、**实现却没人调用**（`persist` 因此也变成一句空话）。现在接线由
+> `tests/unit/terminal-bash-wiring.test.ts` 钉住：设置关 → 返回 `undefined` 退回原生；设置开 →
+> 终端实现；宿主建工厂与内核取用两处都在。两个毫秒阈值每次调用现读，改了即时生效。
 
-bash 工具始终覆盖 SDK 内置 bash，并按设置开关 `terminalBash`（默认关）在两种实现间**动态分流**（agent-service 的 `makeAdaptiveBashTool`）：
+bash 工具始终覆盖 SDK 内置 bash，并按设置开关 `terminalBash`（默认关）在两种实现间**动态分流**：
 
-- **关（默认）**：`makeKillableBashTool` —— 用 SDK 原生 `createBashToolDefinition`（纯进程 spawn，**不开终端**），就是覆盖前的行为；`persist` 在此路径无效，`head`/`tail` 对返回行做后处理。
+- **关（默认）**：SDK 原生 `createBashToolDefinition`（纯进程 spawn，**不开终端**）—— 就是覆盖前的行为；`persist` 在此路径无效，`head`/`tail` 由内核出口统一截断。
 - **开**：`makeTerminalBashTool` —— 命令写进可见终端（全部脚本经 `$'...'` 转义成一个物理行的 eval，再在外层捕获 `$?` 并打印哨兵，避免交互程序把下一行哨兵读成输入），哨兵带每次调用随机的 12 位 hex nonce，只认本次注入的那一个（真实输出里的 `[pi-exit:42]` 不会被当成真退出码）；等哨兵行拿到**真实退出码**后返回完整输出（`stripAnsi` 清理；按注入位置删回显行与重绘行，不吞真实输出）。此路径下 `persist` 决定终端**生命周期**，`head`/`tail` 决定返回行数。
 
 原生 bash 包装层必须把 `execute` 的第 5 个参数（`ctx`）透传给 SDK 的 definition：SDK 用它在每条命令上注入 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL`，子 shell 继承这些值。不透传 `ctx` 时，SDK 仍会**清掉**继承来的会话变量，却写不进当前值（子 shell 里读到的是缺失或过期值）。这条只针对原生 bash；终端路径不走 SDK 的会话环境注入。另外，以 SDK 嵌入方式运行时，SDK 也不会自动设置 CLI 专用的 `AI_AGENT` / `PI_CODING_AGENT` 标记。
 
-> 注意：`persist`/`head`/`tail` 始终出现在 bash 工具的参数 schema 里（双实现共用一份），关时 `persist` 被忽略，`head`/`tail` 仍生效。
+> 注意：`persist`/`head`/`tail` 始终出现在 bash 工具的参数 schema 里（两条实现共用一份，单源 `adapters/tools/bash-prompt.ts`），关时 `persist` 被忽略，`head`/`tail` 仍生效（内核出口统一 `applyHeadTail`）。
 >
-> **提示词单源**：description / promptSnippet / promptGuidelines / 参数说明不在这几条路径里各写一份 —— 唯一事实源是 `server/tool-prompts.ts`，由 `makeKillableBashTool`（同时也是参数 schema 的宿主）、`makeTerminalBashTool`、`makeAdaptiveBashTool` 共同取用。`makeAdaptiveBashTool` 只覆盖 `execute`（分流）。历史上它额外覆盖 description，于是终端那份文案整段写死却永不发送 —— 一份会持续漂移的死副本（“prefer head/tail over piping” 曾只写在它里面）。
+> **提示词单源**：description / promptSnippet / promptGuidelines / 参数说明只有一份 ——
+> `packages/keel/src/adapters/tools/bash-prompt.ts`（宿主 `server/tool-prompts.ts` 转出）。
+> 两条实现与 `guarded` 的包装都用它；历史教训：分流层曾经各自覆盖 description，终端那份整段写死却永不发送。
 
 ### 设置开下的 `persist` 语义
 

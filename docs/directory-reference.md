@@ -87,7 +87,7 @@ server/
 ├── client-state.ts         # ClientStateStore：<dataDir>/client-state.json 持久化
 ├── uploads.ts              # 文件对话上传 + 保留期清理
 ├── bg-servers.ts           # 后台任务跟踪（bash 前后端口快照 diff + 存活刷新 + 闲置超阈值自动清理/📌钉住 + resolveCleanupThresholdMs 阈值单源）
-├── background-panel.ts     # ★ 后台任务面板装配单源：端口行（bg-servers）+ job 行（background-task-service）+ 插件行，两条引擎路径共用
+├── background-panel.ts     # ★ 后台任务面板装配单源：job 行（background-task-service）+ 插件行，两条引擎路径共用
 ├── bg-tasks/               # ★ 后台任务注册表（改造自 pi-background-tasks 的 shell 机件；目录单源 <dataDir>/bg-tasks）
 │   ├── types.ts            # 状态词表 / 启动规格 / 快照（与 web 侧 bg-task-* 同一套词）
 │   ├── shell.ts            # 启动目标解析：Windows 优先真 Git Bash，POSIX 用 bash/sh
@@ -96,7 +96,7 @@ server/
 │   ├── host.ts             # 宿主单例（按 dataDir 一份）+ bgTasksDir(dataDir) 目录单源
 │   ├── port.ts             # 调用面（旧 JobRegistry 形状）+ JOB_TASK_PREFIX 转出
 │   ├── client.ts           # ClientJobs：共享注册表上的按客户端视图（隔离靠 clientId，不靠实例边界）
-│   └── index.ts            # 对外入口 + CompatJobRegistry（旧 JobRegistry 形状的兼容壳）
+│   └── index.ts            # 对外入口（快照/规格/注册表/宿主单例/工具面的导出面）
 ├── settings-service.ts     # 设置面板状态机
 ├── preset-share.ts         # ★ 设置预设的导入/导出/分享/社区目录（交换格式 pi-web-ui-preset v1：白名单净化、SSRF 收口、gh issue 回落预填网页、index.json 目录 5 分钟缓存；编排走 PresetSharePort，见 docs/preset-sharing.md）
 ├── preset-fields.ts        # 预设可携带的字段清单 + 分组（零依赖，前后端共用；编译期守卫对齐 ClientSettings 全集）
