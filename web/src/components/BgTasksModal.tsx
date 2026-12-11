@@ -9,7 +9,6 @@ import { requestJson } from "../api-client";
 import { openFilePreview } from "../file-preview-bridge";
 import { useI18n, useT } from "../i18n";
 import { appSend } from "../app-globals";
-import { HostIcon } from "../host-icon";
 import { buildUiSlots, withPluginViewItems, type UiSlotEntry } from "../ui-slots";
 import { Modal } from "./Modal";
 import { PluginPage } from "./PluginPage";
@@ -43,9 +42,15 @@ function formatSince(since: number, t: ReturnType<typeof useT>): string {
 	return t("bgTaskDays", { n: Math.floor(hr / 24) });
 }
 
-/** 行类别：帧里没写 `kind` 的老行只能按 `taskId` 有无推断（端口行没有 taskId）。 */
-function kindOf(s: BgServer): NonNullable<BgServer["kind"]> {
-	return s.kind ?? (s.taskId ? "plugin" : "port");
+/** 行类别：帧里没写 `kind` 的老行按 `job` 之外一律当插件行（端口行已删除，不再有第三类）。 */
+/** 面板行只有两种来源：插件自报（plugin）与宿主注册表（job）。 */
+function kindOf(s: BgServer): "plugin" | "job" {
+	return s.kind === "job" ? "job" : "plugin";
+}
+
+/** 行标识：job 行是 `job:<id>`，插件行是插件自报的 taskId（缺省退回名字，保证 React key 稳定）。 */
+function rowIdOf(s: BgServer): string {
+	return s.taskId ?? s.plugin ?? s.name ?? String(s.since);
 }
 
 export function BgTasksModal({
@@ -220,7 +225,7 @@ export function BgTasksModal({
 
 	/**
 	 * 停一条后台任务的**唯一实现**（服务行与「本对话的任务」行共用）。
-	 * `token` 是面板回传 token：job 行是 `job:<id>` 这样的 `taskId`，端口行只有 `:port`。
+	 * `token` 是面板回传 token：job 行是 `job:<id>`，插件行是插件自报的 `taskId`。
 	 */
 	const stopTask = (token: string, dispatch: () => void) => {
 		setStopping((prev) => new Set(prev).add(token));
@@ -241,12 +246,7 @@ export function BgTasksModal({
 		}, 8000);
 	};
 	const stopServer = (s: BgServer) => {
-		const token = s.taskId ?? String(s.port);
-		const kind = kindOf(s);
-		stopTask(token, () => {
-			if (kind === "plugin" || kind === "job") appSend({ type: "kill_background_server", taskId: s.taskId });
-			else appSend({ type: "kill_background_server", port: s.port });
-		});
+		stopTask(rowIdOf(s), () => appSend({ type: "kill_background_server", taskId: s.taskId }));
 	};
 
 	/** 终态行的「清除」：只是不再回看（走 `forget_bg_job`，不是停止）。 */
@@ -259,7 +259,7 @@ export function BgTasksModal({
 	};
 
 	/**
-	 * 底部「全部关闭」的**唯一实现**：先停（`kill_background_servers` 把端口行与 job 行一起收），
+	 * 底部「全部关闭」的**唯一实现**：先停（`kill_background_servers` 收所有 job 行），
 	 * 再把已经收场的 job 行 `forget` 掉——否则点完满屏还是那几行终态记录，按钮看起来像坏了
 	 * （全部都是终态时更是“点了什么也没发生”）。停不成的行由宿主发 notice 说明。
 	 */
@@ -271,7 +271,7 @@ export function BgTasksModal({
 		}
 		// 对话视角的终态任务（转录派生）也一起收，否则上半段还挂着“已完成”的行。
 		onClearFinished?.();
-		// 端口行要等进程真退出才会消失：立即 + 两次复查（与 `stopTask` 同一套节奏）。
+		// job 行要等进程真退出 / 终态落盘才会消失：立即 + 复查（与 `stopTask` 同一套节奏）。
 		appSend({ type: "list_bg_servers" });
 		setTimeout(() => appSend({ type: "list_bg_servers" }), 1500);
 		setTimeout(() => appSend({ type: "list_bg_servers" }), 4000);
@@ -431,8 +431,8 @@ export function BgTasksModal({
 							const isJob = kind === "job";
 							const jobStatus = jobStatusOf(s);
 							const finishedJob = isJob && jobStatus !== "running";
-							const key = s.taskId ?? String(s.port);
-							const label = isPlugin ? s.plugin : isJob ? s.name || t("bgTaskJobKind") : `:${s.port}`;
+							const key = rowIdOf(s);
+							const label = isPlugin ? s.plugin : s.name || t("bgTaskJobKind");
 							const meta = [
 								s.name && !isJob ? s.name : null,
 								isPlugin && s.status ? s.status : null,
@@ -473,17 +473,6 @@ export function BgTasksModal({
 													{expanded ? <FiChevronDown /> : <FiChevronRight />}
 												</button>
 											)}
-											{kind === "port" && (
-												<button
-													type="button"
-													className={`bg-task-icon-btn ${s.keep ? "active" : ""}`}
-													title={s.keep ? t("bgTaskKeepOn") : t("bgTaskKeep")}
-													aria-pressed={!!s.keep}
-													onClick={() => appSend({ type: "set_bg_keep", port: s.port ?? 0, keep: !s.keep })}
-												>
-													<HostIcon name="pin" />
-												</button>
-											)}
 											{isJob && !finishedJob && (
 												<button
 													type="button"
@@ -507,10 +496,10 @@ export function BgTasksModal({
 												<button
 													type="button"
 													className="btn bg-task-btn danger sm"
-													disabled={stopping.has(s.taskId ?? String(s.port))}
+													disabled={stopping.has(rowIdOf(s))}
 													onClick={() => stopServer(s)}
 												>
-													{stopping.has(s.taskId ?? String(s.port)) ? t("bgTaskStopping") : t("bgTaskStop")}
+													{stopping.has(rowIdOf(s)) ? t("bgTaskStopping") : t("bgTaskStop")}
 												</button>
 											)}
 										</div>

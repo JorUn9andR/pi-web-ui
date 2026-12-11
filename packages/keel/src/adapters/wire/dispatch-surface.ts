@@ -16,7 +16,6 @@ export const DISPATCH_SURFACE = [
 	"listProjectScripts",
 	"startBgScript",
 	"restartBgJob",
-	"setBackgroundKeep",
 	"cleanBackgroundLeftovers",
 	"noteStructured",
 	"newChat",

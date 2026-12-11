@@ -78,14 +78,13 @@ export interface DispatchSession {
 	abort(): Promise<void>;
 	abortBash(conversationId?: string): Promise<void>;
 	retryLast(): Promise<void>;
-	killBackgroundServer(port?: number, taskId?: string): Promise<boolean>;
+	killBackgroundServer(taskId?: string): Promise<boolean>;
 	killAllBackgroundServers(): Promise<string[]>;
 	listBgServers(): Promise<void>;
 	listProjectScripts?(cwd?: string): void;
 	startBgScript?(script: string, cwd?: string): void;
 	restartBgJob?(taskId: string): void;
-	setBackgroundKeep(port: number, keep: boolean): boolean;
-	cleanBackgroundLeftovers(minutesOverride?: number): Promise<number[]>;
+	cleanBackgroundLeftovers(minutesOverride?: number): Promise<string[]>;
 	/**
 	 * 往指定对话的转录里追加一条**结构化旁述**（custom 消息 + `details`，不触发新一轮）。
 	 *

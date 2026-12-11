@@ -1,8 +1,8 @@
 /**
  * `bgJobRow()` 是后台 job 行的**唯一投影器**（守卫见 AGENTS.md「后台任务」行）：
  *   · 注册表原生快照（`BgTaskSnapshot`：status/name/startTime/outputPath）
- *   · 兼容面快照（`JobSnapshotCompat`：state/label/since/logPath）
- * 两种入参必须投影出**同一种行**——这就是「形状统一」的可执行定义。
+ *   · 旧字段名（`state`/`label`/`since`/`logPath`）：内核契约 `BackgroundJobInfo` 仍是这套叫法，
+ *     投影器必须把两种入参投影出**同一种行**——这就是「形状统一」的可执行定义。
  * 另一半在前端：`bgTaskFromJobRow()` / `bgTaskEntriesFromToolResult()` 只按形状认任务。
  */
 import { describe, expect, it } from "vitest";
@@ -59,19 +59,20 @@ describe("bgJobRow：两种入参 → 同一行", () => {
 		);
 	});
 
-	it("宿主侧的旧名字只是转出同一个实现", () => {
-		const job = {
-			id: "j2",
-			pid: 7,
-			command: "node server.js",
-			label: "server",
-			cwd: "/repo",
-			since: 5,
-			logPath: "/tmp/j2.log",
-			state: "running" as const,
+	it("宿主侧的便利函数只是转出同一个实现（原生快照直接吃）", () => {
+		const native = {
+			...base,
+			status: "running" as const,
+			name: "server",
+			startTime: 5,
+			outputPath: "/tmp/j2.log",
+			metadataPath: "/tmp/j2.json",
+			notified: false,
+			bytesWritten: 0,
+			timeoutSec: 0,
 			exitCode: null,
 		};
-		expect(backgroundJobRow(job)).toEqual(bgJobRow(job));
+		expect(backgroundJobRow(native)).toEqual(bgJobRow(native));
 	});
 });
 
@@ -128,7 +129,7 @@ describe("job 行 → 聊天/面板条目", () => {
 
 	it("认不出形状就返回 null（不造半截卡片）", () => {
 		expect(bgTaskFromJobRow(undefined)).toBeNull();
-		expect(bgTaskFromJobRow({ kind: "port", port: 3000, since: 1 })).toBeNull();
+		expect(bgTaskFromJobRow({ kind: "plugin", taskId: "notes", since: 1 })).toBeNull();
 		expect(bgTaskFromJobRow({ command: "npm run dev" })).toBeNull();
 	});
 

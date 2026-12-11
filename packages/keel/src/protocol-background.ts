@@ -26,7 +26,6 @@ export const JOB_TASK_PREFIX = "job:";
 export const BG_TASK_NOTIFICATION_TYPE = "background-task-notification";
 
 export interface BgServer {
-	port?: number;
 	pid?: number;
 	taskId?: string;
 	plugin?: string;
@@ -38,9 +37,8 @@ export interface BgServer {
 	 * job 行：只放 `BgJobStatus` 那四个词（见 `BgJobRow`），别再塞别的字符串。
 	 */
 	status?: string;
-	keep?: boolean;
-	/** 行来源：port（监听端口的进程）/ plugin（插件常驻任务）/ job（bash background 的后台任务） */
-	kind?: "port" | "plugin" | "job";
+	/** 行来源：plugin（插件常驻任务）/ job（bash background 的后台任务）。 */
+	kind?: "plugin" | "job";
 	/** job 行：发起归属（对话 id），多对话并行时用来区分是谁起的 */
 	origin?: string;
 	/** job 行：日志文件路径（面板上可直接复制去 read） */

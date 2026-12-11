@@ -8,30 +8,34 @@
  */
 import { describe, expect, it, vi } from "vitest";
 import { backgroundToolFace, cleanJobId } from "../../server/bg-tasks/index.js";
-import type { BackgroundJobsPort, JobSnapshotCompat } from "../../server/bg-tasks/index.js";
+import type { BackgroundJobsPort, BgTaskSnapshot } from "../../server/bg-tasks/index.js";
 
-function snapshot(over: Partial<JobSnapshotCompat> = {}): JobSnapshotCompat {
+function snapshot(over: Partial<BgTaskSnapshot> = {}): BgTaskSnapshot {
 	return {
 		id: "abc123",
 		pid: 4242,
 		command: "npm run dev",
-		label: "dev",
+		name: "dev",
+		status: "running",
 		cwd: "/tmp/ws",
-		since: 1_000,
-		logPath: "/tmp/ws/.bg/abc123.output",
-		state: "running",
+		outputPath: "/tmp/ws/.bg/abc123.output",
+		metadataPath: "/tmp/ws/.bg/abc123.json",
+		startTime: 1_000,
+		notified: false,
+		bytesWritten: 0,
+		timeoutSec: 0,
 		exitCode: null,
 		...over,
 	};
 }
 
-function fakePort(job: JobSnapshotCompat, over: Partial<BackgroundJobsPort> = {}) {
+function fakePort(job: BgTaskSnapshot, over: Partial<BackgroundJobsPort> = {}) {
 	const killAndWait = vi.fn(async () => ({ ok: false, exited: false, timedOut: true }));
 	const readNew = vi.fn(() => "delta");
 	const writeInput = vi.fn(() => ({ ok: true }));
 	const port: BackgroundJobsPort = {
 		start: vi.fn(() => job),
-		list: () => (job.state === "running" ? [job] : []),
+		list: () => (job.status === "running" ? [job] : []),
 		listAll: () => [job],
 		get: (id) => (id === job.id ? job : undefined),
 		tail: vi.fn(() => "tail"),

@@ -48,6 +48,11 @@ export interface BackgroundJobWaitResult {
 	completed: boolean;
 	job: BackgroundJobInfo;
 	output: string;
+	/**
+	 * 调用方中止（`signal`）：进程已被收掉，**不是**转后台 —— `job` 不会进面板、也不会有终态通知。
+	 * 缺这个字段就只能用 `completed === false` 当作「已转后台」，ESC 之后工具会报告一条并不存在的后台任务。
+	 */
+	aborted?: boolean;
 }
 
 /**
@@ -81,32 +86,31 @@ export interface BackgroundToolPort {
 
 export interface BackgroundPort extends BackgroundToolPort {
 	/**
-	 * 插件常驻任务变了：只重投影一帧 `bg_servers`（**不**重扫端口）。老实现 `refreshBgTasks()` = `bg.push()`。
-	 * 与 `listBgServers()` 的区别是真实的：后者要扫监听端口（`snapshotListeningPorts` = 子进程），
-	 * 插件任务变动却只是内存里的行变了——不为此扫一遍端口。
+	 * 插件常驻任务变了：只重投影一帧 `bg_servers`（面板行都在内存里）。
 	 * 出帧：宿主（`bg_servers`）。失败：不抛。
 	 */
 	refreshBgTasks(): void;
 
 	/**
-	 * 重算端口行（进程没了就摘掉）并下发一帧 `bg_servers`。老实现 `bg.listAndPush()`。
-	 * 出帧：宿主（`bg_servers`）。失败：端口 reject 则冒泡（老实现不抛）。
+	 * 重投影一帧 `bg_servers`（与 `refreshBgTasks()` 同一件事；保留这个名字是因为它是
+	 * wire / `DispatchSession` 的既有成员）。**不再扫监听端口**：端口行已删除，
+	 * AI 起的后台任务只有一个真源 —— `server/bg-tasks/` 注册表。
+	 * 出帧：宿主（`bg_servers`）。失败：不 reject。
 	 */
 	listBgServers(): Promise<void>;
 
 	/**
-	 * 停一个后台行，三条分支都在宿主里（顺序即老实现的判定顺序）：
+	 * 停一个后台行，两条分支都在宿主里：
 	 * `taskId` 带 `job:` 前缀 → `jobs.killAndWait` + 「不存在/超时」notice + 2s 后补一帧；
-	 * 其它 `taskId` → 插件常驻任务的 stop 回调；只有 `port` → `bg.killOne(port)`（杀前复核 pid）。
+	 * 其它 `taskId` → 插件常驻任务的 stop 回调。
 	 * 返回值 = 真的停了（`false` 时宿主已经发过解释性 notice，调用方不看这个值）。
 	 * 出帧：宿主（notice / `bg_servers` / 快照）。失败：查不到或停不掉都**不 reject**，走 `false` + notice。
 	 */
-	killBackgroundServer(port: number | undefined, taskId?: string): Promise<boolean>;
+	killBackgroundServer(taskId?: string): Promise<boolean>;
 
 	/**
-	 * 「全部关闭」：端口行 + job 行一起收（插件常驻任务不在内）。返回被停的标识，
-	 * 端口行是 `"3000"`、job 行是 `"job:<id>"`。老实现 `bg.killAll()`。
-	 * 出帧：宿主（`bg_servers` + 停不掉的端口走 error notice）。失败：不 reject。
+	 * 「全部关闭」：停所有 job 行（插件常驻任务不在内）。返回被停的标识 `job:<id>`。
+	 * 出帧：宿主（`bg_servers`）。失败：不 reject。
 	 */
 	killAllBackgroundServers(): Promise<string[]>;
 
@@ -126,17 +130,12 @@ export interface BackgroundPort extends BackgroundToolPort {
 	restartBgJob(taskId: string): void;
 
 	/**
-	 * 钉住/取消钉住端口行（钉住的不会被自动清理），返回是否真的改到了（端口不在列表 → `false` + notice）。
-	 * 出帧：宿主（`bg_servers`，`false` 时另有 notice）。失败：不抛。
+	 * 清理已结束的 job 记录（结束时间超阈值），返回被删的标识 `job:<id>`（运行中的不动）。
+	 * 阈值解析归宿主：`minutesOverride` > 设置项 `bgAutoCleanupMin` > 兜底分钟数。
+	 * 手动清理才发「没有可清理的」notice。
+	 * 出帧：宿主（notice / `bg_servers` / 快照）。失败：不 reject。
 	 */
-	setBackgroundKeep(port: number, keep: boolean): boolean;
-
-	/**
-	 * 清理闲置遗留实例，返回被清掉的端口。阈值解析归宿主：`minutesOverride` > 设置项
-	 * `bgAutoCleanupMin` > 兜底分钟数。手动清理才发「没有可清理的」/「清理失败」notice。
-	 * 出帧：宿主（notice / `bg_servers` / 快照）。失败：单个实例停不掉走 notice，不 reject。
-	 */
-	cleanBackgroundLeftovers(minutesOverride?: number): Promise<number[]>;
+	cleanBackgroundLeftovers(minutesOverride?: number): Promise<string[]>;
 
 	/** 启动一个后台任务并等待首屏输出。 */
 	startJob?(spec: BackgroundJobStartSpec): Promise<BackgroundJobInfo>;
@@ -145,7 +144,8 @@ export interface BackgroundPort extends BackgroundToolPort {
 	 * 先前台等待 `waitMs`，若未结束则无缝转为后台任务返回。
 	 *
 	 * 窗口内跑完的那次**不算后台任务**：结果随本次调用返回，宿主不得在面板/磁盘留下一条「已完成」
-	 * （只有真超时转后台才入列并参与通知）。
+	 * （只有真超时转后台才入列并参与通知）；调用方中止（`signal`）同理：进程收掉、记录不留，
+	 * 回执里 `aborted: true` 与「转后台」区分开。
 	 */
 	runJobWithWait?(
 		spec: BackgroundJobStartSpec & { waitMs: number; signal?: AbortSignal },

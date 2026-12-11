@@ -23,8 +23,11 @@ export function makeBgTaskTool(options: {
 	return defineTool<typeof parameters, Record<string, unknown>>({
 		name: BG_TASK_TOOL_NAME,
 		label: "Background Tasks",
-		description: "Inspect, tail, send stdin to, or stop running background jobs started by bash.",
-		promptSnippet: "list, tail, send input to, or stop background jobs",
+		// 「host-registered」是刻意的：外部引擎（Claude/Codex…）的 bash 是它自己的，那些后台任务不在宿主注册表里，
+		// 不写清这一点模型会拿它去管一个我们根本看不见的后台进程。
+		description:
+			"Inspect, tail, send stdin to, or stop host-registered background jobs (bash background=true, waitMs promotion, or panel scripts).",
+		promptSnippet: "list, tail, send input to, or stop host background jobs",
 		promptGuidelines: [
 			"Prefer bg_task(action='status', incremental=true) when polling a running job to avoid re-reading old output",
 			"Prefer bg_task(action='status'/'kill') over raw ps/kill commands when managing background jobs",
@@ -53,7 +56,7 @@ export function makeBgTaskTool(options: {
 									`${j.id} (pid ${j.pid}) — ${j.command}\n  since: ${new Date(j.since).toISOString()}\n  log: ${j.logPath}`,
 							)
 							.join("\n")
-					: "No running background jobs.";
+					: "No host-registered background jobs are running.";
 				return { content: [{ type: "text", text }], details };
 			}
 

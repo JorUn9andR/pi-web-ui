@@ -10,7 +10,6 @@ import {
 	createWriteToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Type } from "typebox";
 import { withToolGuard, makeLateToolGuard, type AskApprovalFn, type ToolGuardHook } from "../../tool-guards.js";
 import type { ApprovalRule } from "../../approval-rules.js";
 import type { ServerLang } from "../../i18n.js";
@@ -19,17 +18,8 @@ import type { BackgroundPort, BashAbortRegistry } from "../../contracts/backgrou
 import { bgJobRow } from "../../bg-job-row.js";
 import { resolveBackgroundTimeoutSec, withDefaultBashTimeout } from "./bash-timeout.js";
 import { resolveShellPath } from "./bash-shell.js";
-
-const BASH_TOOL_PARAMETERS = Type.Object({
-	command: Type.String(),
-	timeout: Type.Optional(Type.Number()),
-	persist: Type.Optional(Type.Boolean()),
-	background: Type.Optional(Type.Boolean()),
-	waitMs: Type.Optional(Type.Integer()),
-	notificationTimeoutSec: Type.Optional(Type.Integer()),
-	head: Type.Optional(Type.Integer()),
-	tail: Type.Optional(Type.Integer()),
-});
+import { BASH_DESCRIPTION, BASH_PARAMETERS, BASH_PROMPT_GUIDELINES, BASH_PROMPT_SNIPPET } from "./bash-prompt.js";
+import { applyHeadTail } from "./bash-output.js";
 
 export interface GuardedToolOptions {
 	cwd: string;
@@ -43,6 +33,13 @@ export interface GuardedToolOptions {
 	bashKills?: BashAbortRegistry;
 	/** 后台任务面（用于 `background: true` 与 `waitMs` 超时自动转后台）。 */
 	background?: () => BackgroundPort | undefined;
+	/**
+	 * 终端接管 bash（设置 `terminalBash`）：宿主返回一个能替代内置 bash 的工具。
+	 *
+	 * 返回 `undefined`（设置关 / 没终端管理器）= 用 SDK 原生实现。两支共用同一份模型可见面与守卫，
+	 * 只在「命令跑在哪」上不同；`persist` 只对终端那支有语义。
+	 */
+	terminalBash?: () => import("../../contracts/terminal-bash.js").TerminalBashTool | undefined;
 	/**
 	 * 插件 pre/post 守卫的来源（= 引擎钩子 `svc.toolGuard`，组合根在引擎建好后装上，所以要 getter 而不是值）。
 	 * 缺省 / 返回 `undefined` = **没有守卫**（不是错误）：工具照旧执行，只是插件看不到这一次调用。
@@ -117,115 +114,169 @@ export function createGuardedBuiltinTools(
 	const baseBash = createBashToolDefinition(options.cwd, {
 		operations: (remoteOps?.bash ?? createLocalBashOperations({ shellPath: resolveShellPath(options.cwd) })) as never,
 	});
-	const bash: ToolDefinition = {
-		...(baseBash as ToolDefinition),
-		parameters: BASH_TOOL_PARAMETERS,
-		execute: async (toolCallId, params, signal, onUpdate, ctx) => {
-			const raw = (params ?? {}) as {
-				command?: string;
-				timeout?: number;
-				background?: boolean;
-				waitMs?: number;
-				notificationTimeoutSec?: number;
-			};
-			const bg = options.background?.();
-			const command = String(raw.command ?? "").trim();
-			// 后台任务 / 前台校准都走宿主单源（`bash-timeout.ts`）：后台「0 = 不限」、前台「缺省 120s」。
-			const timeoutSec = resolveBackgroundTimeoutSec(raw.timeout);
-			const notificationTimeoutSec =
-				typeof raw.notificationTimeoutSec === "number" &&
-				Number.isFinite(raw.notificationTimeoutSec) &&
-				raw.notificationTimeoutSec > 0
-					? Math.floor(raw.notificationTimeoutSec)
-					: 0;
-
-			if (raw.background === true) {
-				if (!bg?.startJob) throw new Error("background=true is unavailable on this server");
-				if (!command) throw new Error("background=true requires a non-empty command");
-				if (remoteOps) throw new Error("background=true is not supported on remote SSH workspaces");
-				const job = await bg.startJob({
-					command,
-					cwd: options.cwd,
-					label: command,
-					timeoutSec,
-					notificationTimeoutSec,
-					...(options.conversationId?.() ? { origin: options.conversationId() } : {}),
-				});
-				const text = [
-					`Started in the background: job ${job.id}, pid ${job.pid}.`,
-					`Log file: ${job.logPath}`,
-					`Use bg_task(action="status"/"kill", jobId="${job.id}") to inspect or stop. You will be notified automatically when it exits.`,
-					job.head ? `Captured output:\n${job.head}` : "(no output yet)",
-				].join("\n");
-				return {
-					content: [{ type: "text", text }],
-					details: {
-						background: true,
-						jobId: job.id,
-						pid: job.pid,
-						logPath: job.logPath,
-						// 与 `bg_task` / `bg_servers` 同一种 job 行：面板「本对话的后台任务」只认这个形状。
-						// 少了它，任务运行期间对话内列表与计数看不见它（只能等终态通知才出现）。
-						job: bgJobRow(job),
-					},
-				} as never;
-			}
-
-			if (
-				typeof raw.waitMs === "number" &&
-				Number.isFinite(raw.waitMs) &&
-				raw.waitMs > 0 &&
-				bg?.runJobWithWait &&
-				!remoteOps
-			) {
-				if (!command) throw new Error("command must be non-empty");
-				const res = await bg.runJobWithWait({
-					command,
-					cwd: options.cwd,
-					label: command,
-					timeoutSec,
-					notificationTimeoutSec,
-					waitMs: Math.floor(raw.waitMs),
-					...(signal ? { signal } : {}),
-					...(options.conversationId?.() ? { origin: options.conversationId() } : {}),
-				});
-				if (res.completed) {
-					const exit = res.job.exitCode;
-					const body = res.output.trim() || "(no output)";
-					if (exit !== null && exit !== 0) {
-						throw new Error(`Command exited with code ${exit}\n${body}`);
-					}
-					return {
-						content: [{ type: "text", text: body }],
-						details: { exitCode: exit ?? 0, jobId: res.job.id },
-					} as never;
-				}
-				const text = [
-					`Command exceeded waitMs=${Math.floor(raw.waitMs)} and moved to background: job ${res.job.id}, pid ${res.job.pid}.`,
-					`Log file: ${res.job.logPath}`,
-					`Use bg_task(action="status"/"kill", jobId="${res.job.id}") to inspect or stop. You will be notified automatically when it exits.`,
-					res.output.trim() ? `Captured output:\n${res.output.trim()}` : "(no output yet)",
-				].join("\n");
-				return {
-					content: [{ type: "text", text }],
-					details: {
-						background: true,
-						promoted: true,
-						jobId: res.job.id,
-						pid: res.job.pid,
-						logPath: res.job.logPath,
-						// 转后台那一刻起它就是正式任务：把 job 行一起交给转录，面板立刻有这一条。
-						job: bgJobRow(res.job),
-					},
-				} as never;
-			}
-
-			// 默认硬超时在**唯一执行出口**补上：SDK 的 bash 是「无默认超时」，且 `timeout: 0` 会直接抛
-			// `Invalid timeout`（`server/tool-prompts.ts` 却告诉模型「default 120s」）。
-			// 不补这一层就是「文档写 120s、实际无限等，靠 20 分钟看门狗收尸」。
-			return await baseBash.execute(toolCallId, withDefaultBashTimeout(raw) as never, signal, onUpdate, ctx);
-		},
+	/**
+	 * 模型可见面单源（`bash-prompt.ts`，宿主 `server/tool-prompts.ts` 转出同一份）：
+	 * SDK 自带的 description 写的是「no default timeout」，与实际「默认 120s」互相矛盾。
+	 */
+	const modelFace = {
+		description: BASH_DESCRIPTION,
+		promptSnippet: BASH_PROMPT_SNIPPET,
+		promptGuidelines: BASH_PROMPT_GUIDELINES,
+		parameters: BASH_PARAMETERS,
 	};
+	// 终端接管（`terminalBash`）：语义全在宿主实现里（PTY、哨兵、后台通知），这里不再包 execute。
+	const terminalBash = options.terminalBash?.();
+	const bash: ToolDefinition = terminalBash
+		? // 宿主实现是 SDK 工具定义的形状（契约层不引 SDK，转型在这里做一次）。
+			({ ...terminalBash, ...modelFace } as unknown as ToolDefinition)
+		: {
+				...(baseBash as ToolDefinition),
+				...modelFace,
+				execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+					const raw = (params ?? {}) as {
+						command?: string;
+						timeout?: number;
+						background?: boolean;
+						waitMs?: number;
+						notificationTimeoutSec?: number;
+						head?: number;
+						tail?: number;
+					};
+					const bg = options.background?.();
+					const command = String(raw.command ?? "").trim();
+					// 后台任务 / 前台校准都走宿主单源（`bash-timeout.ts`）：后台「0 = 不限」、前台「缺省 120s」。
+					const timeoutSec = resolveBackgroundTimeoutSec(raw.timeout);
+					const notificationTimeoutSec =
+						typeof raw.notificationTimeoutSec === "number" &&
+						Number.isFinite(raw.notificationTimeoutSec) &&
+						raw.notificationTimeoutSec > 0
+							? Math.floor(raw.notificationTimeoutSec)
+							: 0;
+
+					if (raw.background === true) {
+						if (!command) throw new Error("background=true requires a non-empty command");
+						// 远程先判：不管本服务器有没有 background 端口，远程都走不通，别报成「这台服务器不支持」。
+						if (remoteOps) {
+							// 远程工作区没有宿主侧的进程监管（registry 只 spawn 本地进程）。这里必须给出**可执行的替代**，
+							// 一句 "not supported" 只会让模型改走 "nohup … &" 然后彻底看不见输出。
+							throw new Error(
+								"background=true is not supported on remote SSH workspaces: background jobs are supervised on the host machine only. " +
+									"Start long-lived remote processes detached yourself and keep a log (e.g. `nohup <command> > /tmp/<name>.log 2>&1 & echo $!`), then read that log; they do not appear under background tasks.",
+							);
+						}
+						if (!bg?.startJob) throw new Error("background=true is unavailable on this server");
+						const job = await bg.startJob({
+							command,
+							cwd: options.cwd,
+							label: command,
+							timeoutSec,
+							notificationTimeoutSec,
+							...(options.conversationId?.() ? { origin: options.conversationId() } : {}),
+						});
+						const text = [
+							`Started in the background: job ${job.id}, pid ${job.pid}.`,
+							`Log file: ${job.logPath}`,
+							`Use bg_task(action="status"/"kill", jobId="${job.id}") to inspect or stop. You will be notified automatically when it exits.`,
+							job.head ? `Captured output:\n${job.head}` : "(no output yet)",
+						].join("\n");
+						return {
+							content: [{ type: "text", text }],
+							details: {
+								background: true,
+								jobId: job.id,
+								pid: job.pid,
+								logPath: job.logPath,
+								// 与 `bg_task` / `bg_servers` 同一种 job 行：面板「本对话的后台任务」只认这个形状。
+								// 少了它，任务运行期间对话内列表与计数看不见它（只能等终态通知才出现）。
+								job: bgJobRow(job),
+							},
+						} as never;
+					}
+
+					const waitMs =
+						typeof raw.waitMs === "number" && Number.isFinite(raw.waitMs) && raw.waitMs > 0
+							? Math.floor(raw.waitMs)
+							: 0;
+					// 远程没有宿主侧后台监管：静默落到前台阻塞会让模型把「30 分钟的服务」当「等 10 秒就转后台」，
+					// 于是它以为任务在后台跑、实际这次调用会一直等到超时（输出也随超时丢掉）。
+					if (waitMs > 0 && remoteOps) {
+						throw new Error(
+							"waitMs is not supported on remote SSH workspaces: the command runs in the foreground until it exits. Pass a larger timeout instead.",
+						);
+					}
+					if (waitMs > 0 && bg?.runJobWithWait && !remoteOps) {
+						if (!command) throw new Error("command must be non-empty");
+						const res = await bg.runJobWithWait({
+							command,
+							cwd: options.cwd,
+							label: command,
+							timeoutSec,
+							notificationTimeoutSec,
+							waitMs,
+							...(signal ? { signal } : {}),
+							...(options.conversationId?.() ? { origin: options.conversationId() } : {}),
+						});
+						if (res.completed) {
+							const exit = res.job.exitCode;
+							const body = res.output.trim() || "(no output)";
+							if (exit !== null && exit !== 0) {
+								throw new Error(`Command exited with code ${exit}\n${body}`);
+							}
+							return {
+								content: [{ type: "text", text: body }],
+								details: { exitCode: exit ?? 0, jobId: res.job.id },
+							} as never;
+						}
+						// 中止（ESC / 上层 abort）：进程已被收掉、记录也没留。这里绝不能回「已转后台」——
+						// 那条任务不在面板里、也没有终态通知，细节还会把一条 stale 的 running 行写进转录。
+						if (res.aborted) {
+							return {
+								content: [
+									{
+										type: "text",
+										text: `Command aborted after waitMs=${waitMs}; the process was stopped and nothing is left in the background.`,
+									},
+								],
+								details: { background: false, aborted: true, jobId: res.job.id },
+							} as never;
+						}
+						const text = [
+							`Command exceeded waitMs=${waitMs} and moved to background: job ${res.job.id}, pid ${res.job.pid}.`,
+							`Log file: ${res.job.logPath}`,
+							`Use bg_task(action="status"/"kill", jobId="${res.job.id}") to inspect or stop. You will be notified automatically when it exits.`,
+							res.output.trim() ? `Captured output:\n${res.output.trim()}` : "(no output yet)",
+						].join("\n");
+						return {
+							content: [{ type: "text", text }],
+							details: {
+								background: true,
+								promoted: true,
+								jobId: res.job.id,
+								pid: res.job.pid,
+								logPath: res.job.logPath,
+								// 转后台那一刻起它就是正式任务：把 job 行一起交给转录，面板立刻有这一条。
+								job: bgJobRow(res.job),
+							},
+						} as never;
+					}
+
+					// 默认硬超时在**唯一执行出口**补上：SDK 的 bash 是「无默认超时」，且 `timeout: 0` 会直接抛
+					// `Invalid timeout`。不补这一层就是「文档写 120s、实际无限等，靠 20 分钟看门狗收尸」。
+					const result = (await baseBash.execute(
+						toolCallId,
+						withDefaultBashTimeout(raw) as never,
+						signal,
+						onUpdate,
+						ctx,
+					)) as { content?: Array<{ type: string; text?: string }> };
+					// `head` / `tail` 以前只存在于 schema 里（description 让模型别用 `| head`），实际没人实现。
+					// 现在在唯一出口截断一次：模型只看首尾几行，整段日志留在详情里。
+					if ((raw.head || raw.tail) && result?.content?.[0]?.text != null) {
+						result.content[0].text = applyHeadTail(result.content[0].text, raw.head, raw.tail, options.getLang());
+					}
+					return result as never;
+				},
+			};
 	const write = withClaimGuidance(
 		createWriteToolDefinition(options.cwd, remoteOps ? { operations: remoteOps.write as never } : undefined),
 	);
@@ -280,9 +331,17 @@ export function createGuardedBuiltinTools(
 			});
 		}
 		if (remoteOps.bash) {
-			tools.push(
-				createPowerShellToolDefinition(options.cwd, { operations: remoteOps.bash as never }) as ToolDefinition,
-			);
+			const powershell = createPowerShellToolDefinition(options.cwd, {
+				operations: remoteOps.bash as never,
+			}) as unknown as ToolDefinition & {
+				execute: (...args: unknown[]) => Promise<unknown>;
+			};
+			tools.push({
+				...powershell,
+				// 远程 powershell 与 bash 同一处归一：SDK 对漏传 timeout 是「不限时」。
+				execute: (id: unknown, params: unknown, signal: unknown, onUpdate: unknown, ctx: unknown) =>
+					powershell.execute(id, withDefaultBashTimeout((params ?? {}) as object) as never, signal, onUpdate, ctx),
+			} as ToolDefinition);
 		}
 	}
 	return tools;

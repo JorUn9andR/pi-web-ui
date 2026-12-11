@@ -35,9 +35,9 @@ const SESSION = join(ROOT, "server", "universal", "universal-session.ts");
  * 映射与记账本体已拆到 `server/universal/history-rows.ts`（不在本文件里涨行）；
  * 本文件只多一行字段与几行调用点。不修的话，超出当前页的对话在左栏两行都不出。
  * 2026-12-10：面板装配搬到 `server/background-panel.ts`（-6），5656 → 5647。
- * 端口行 + job 行 + 插件行只在一个地方装；本文件只剩「给哪个 sink」。
+ * job 行 + 插件行只在一个地方装；本文件只剩「给哪个 sink」。
  */
-const BUDGET = 5647;
+const BUDGET = 5639;
 
 function lines(path: string): number {
 	// 与 `wc -l` 同口径（只数换行），文档里的基线数字才对得上。

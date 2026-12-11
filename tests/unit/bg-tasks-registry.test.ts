@@ -13,7 +13,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	BgTaskRegistry,
 	ClientJobs,
-	CompatJobRegistry,
 	backgroundTaskHost,
 	bgTasksDir,
 	currentBackgroundTaskHost,
@@ -136,6 +135,63 @@ describe("BgTaskRegistry", () => {
 			expect(registry.get(started.id)?.status).toBe("killed");
 		} finally {
 			await registry.dispose();
+		}
+	});
+
+	it("UTF-8 跨 chunk 的汉字不被切坏（stdout / stderr 各自按字符解码）", async () => {
+		// 生因：`child.stdout.on("data", (c) => String(c))` 对每个 chunk 单独 `toString`，
+		// 被 pipe 边界切断的多字节序列会变成 U+FFFD ——— 中文日志 / 中文报错是常态，
+		// 切坏一次就同时污染日志文件、`tail` 给模型的上下文与终态通知卡片。
+		// （注：同一个字符被拆到 stdout / stderr **两根不同的流**上是无法拼回的，这里不构造那种场景。）
+		const dir = tmp();
+		const registry = new BgTaskRegistry({ dir: () => dir });
+		try {
+			// 汉字用码点生成（命令行里不出现字面量）；每个字都拆成「1 字节 + 2 字节」两笔写。
+			const zhong = "Buffer.from([0xe4,0xb8,0xad])";
+			const wen = "Buffer.from([0xe6,0x96,0x87])";
+			const node = JSON.stringify(process.execPath);
+			const started = registry.start({
+				command: `${node} -e "const a=${zhong},b=${wen};process.stdout.write(a.subarray(0,1));process.stderr.write(b.subarray(0,1));setTimeout(()=>{process.stdout.write(a.subarray(1));process.stderr.write(b.subarray(1))},80)"`,
+				cwd: dir,
+			});
+			await waitFor(() => registry.get(started.id)?.status !== "running", 12_000);
+			const log = readFileSync(started.outputPath, "utf8");
+			// 两笔写的先后可能被调度打乱，但两个字必须都在，且一个替换符都不该出现。
+			expect(log).toContain("\u4e2d");
+			expect(log).toContain("\u6587");
+			expect(log).not.toContain("\ufffd");
+			// 面板/工具读到的尾部也是同一份真值。
+			const tail = registry.tail(started.id);
+			expect(tail).toContain("\u4e2d");
+			expect(tail).not.toContain("\ufffd");
+		} finally {
+			await registry.dispose();
+		}
+	});
+
+	it("dispose 落真终态：随服务一起停掉的是 killed，不是下次启动对账里的「server restarted」", async () => {
+		// 生因：`dispose()` 只杀进程树、从不 `finalize` ——   盘上留一条 `status:running` + pid，
+		// 下次启动对账只能判成 failed（"server restarted before the task finished"），
+		// 而事实是「随服务一起停掉的」（对应用户眼里就是 killed）。
+		const dir = tmp();
+		const onTerminal = vi.fn();
+		const registry = new BgTaskRegistry({ dir: () => dir, onTerminal });
+		const started = registry.start({ command: CMD.slow, cwd: dir });
+		await waitFor(() => (registry.get(started.id)?.pid ?? 0) > 0);
+		await registry.dispose();
+		// 关服中只写盘、不外发：会话/通道正在拆，通知没人接。
+		expect(onTerminal).not.toHaveBeenCalled();
+		const meta = readTaskMetadata(taskPaths(dir, started.id).metadataPath);
+		expect(meta?.status).toBe("killed");
+		expect(meta?.reason).toBe("killed");
+		expect(meta?.endTime).toBeTypeOf("number");
+		// 下一次启动：认得这是终态，不再报「重启失联」。
+		const again = new BgTaskRegistry({ dir: () => dir });
+		try {
+			expect(again.get(started.id)?.status).toBe("killed");
+			expect(again.get(started.id)?.error).toBeUndefined();
+		} finally {
+			await again.dispose();
 		}
 	});
 
@@ -375,71 +431,6 @@ describe("重启对账", () => {
 	});
 });
 
-describe("CompatJobRegistry（旧 JobRegistry 形状）", () => {
-	it("快照字段与旧类型逐字对齐：state / logPath / since / reason", async () => {
-		const dir = tmp();
-		const registry = new CompatJobRegistry({ logDir: () => dir });
-		try {
-			const job = registry.start({ command: CMD.ok, cwd: dir, label: "compat" });
-			expect(job).toMatchObject({ label: "compat", state: "running", since: expect.any(Number) });
-			expect(job.logPath).toContain(".output");
-			expect(job.pid).toBeGreaterThan(0);
-			await waitFor(() => registry.get(job.id)?.state === "exited");
-			expect(registry.get(job.id)).toMatchObject({ state: "exited", exitCode: 0, reason: "exit" });
-			expect(registry.list()).toEqual([]);
-			expect(registry.listAll().map((j) => j.id)).toContain(job.id);
-		} finally {
-			await registry.dispose();
-		}
-	});
-
-	it("起不来的任务是 spawn-error（不是「正常退出」）：reason 是事实字段，不靠 error 文案反推", async () => {
-		const dir = tmp();
-		const registry = new CompatJobRegistry({ logDir: () => dir });
-		try {
-			// cwd 不存在 → spawn 异步报 ENOENT（不是 shell 退出码 127）。
-			const job = registry.start({ command: CMD.ok, cwd: join(dir, "no-such-cwd") });
-			await waitFor(() => registry.get(job.id)?.state === "exited");
-			expect(registry.get(job.id)?.reason).toBe("spawn-error");
-		} finally {
-			await registry.dispose();
-		}
-	});
-
-	it("onExit 收到带 tail 的终态快照（旧面板通知语义）", async () => {
-		const dir = tmp();
-		const onExit = vi.fn();
-		const registry = new CompatJobRegistry({ logDir: () => dir, onExit });
-		try {
-			registry.start({ command: CMD.fail, cwd: dir });
-			await waitFor(() => onExit.mock.calls.length > 0);
-			const job = onExit.mock.calls[0][0];
-			expect(job.state).toBe("exited");
-			expect(job.reason).toBe("exit");
-			expect(typeof job.tail).toBe("string");
-		} finally {
-			await registry.dispose();
-		}
-	});
-
-	it("kill / killAll / awaitFirstOutput / awaitCompletionOrTimeout 语义不变", async () => {
-		const dir = tmp();
-		const registry = new CompatJobRegistry({ logDir: () => dir });
-		try {
-			const job = registry.start({ command: CMD.ok, cwd: dir });
-			const head = await registry.awaitFirstOutput(job.id);
-			expect(head).toContain("bg-ok");
-			const awaited = await registry.awaitCompletionOrTimeout(job.id, 8000);
-			expect(awaited.completed).toBe(true);
-			expect(awaited.snapshot?.state).toBe("exited");
-			expect(registry.kill(job.id)).toBe(false);
-			expect(registry.killAll()).toEqual([]);
-		} finally {
-			await registry.dispose();
-		}
-	});
-});
-
 describe("一 dataDir 一份真值，客户端只是过滤视图（ClientJobs）", () => {
 	it("两个客户端共用一份注册表，互相看不见对方的任务", async () => {
 		const dir = tmp();
@@ -448,7 +439,7 @@ describe("一 dataDir 一份真值，客户端只是过滤视图（ClientJobs）
 		const b = new ClientJobs(registry, "client-b");
 		try {
 			const jobA = a.start({ command: CMD.ok, cwd: dir, label: "a 的任务" });
-			await waitFor(() => a.get(jobA.id)?.state === "exited");
+			await waitFor(() => a.get(jobA.id)?.status === "completed");
 			expect(a.listAll().map((j) => j.id)).toEqual([jobA.id]);
 			// B 看不见 A 的任务（读/停都当作不存在）。
 			expect(b.listAll()).toEqual([]);
@@ -473,9 +464,9 @@ describe("一 dataDir 一份真值，客户端只是过滤视图（ClientJobs）
 			const jobA = a.start({ command: CMD.slow, cwd: dir });
 			const jobB = b.start({ command: CMD.slow, cwd: dir });
 			expect(a.killAll()).toEqual([jobA.id]);
-			await waitFor(() => a.get(jobA.id)?.state === "exited", 9000);
-			expect(a.get(jobA.id)?.state).toBe("exited");
-			expect(b.get(jobB.id)?.state).toBe("running");
+			await waitFor(() => a.get(jobA.id)?.status !== "running", 9000);
+			expect(a.get(jobA.id)?.status).toBe("killed");
+			expect(b.get(jobB.id)?.status).toBe("running");
 		} finally {
 			await registry.dispose();
 		}
@@ -492,7 +483,7 @@ describe("一 dataDir 一份真值，客户端只是过滤视图（ClientJobs）
 		const other = new ClientJobs(registry, "other-id", canonicalize);
 		try {
 			const job = registry.start({ command: CMD.ok, cwd: dir, clientId: "old-id" });
-			await waitFor(() => view.get(job.id)?.state === "exited");
+			await waitFor(() => view.get(job.id)?.status === "completed");
 			expect(view.listAll().map((j) => j.id)).toEqual([job.id]);
 			expect(view.get(job.id)?.id).toBe(job.id);
 			// 归一不会把隔离打开：别人的 id 依然看不见。

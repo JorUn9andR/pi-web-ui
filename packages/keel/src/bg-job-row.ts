@@ -4,10 +4,11 @@
  * 为什么住在这儿（kernel）而不是宿主：`bg_servers` 帧、`bg_task` 工具回执、`bash({background})` 回执
  * 三个生产者都要发同一种行，而它们分处宿主与内核两侧 —— 投影只允许一处，否则又会长出三套字段名。
  *
- * 为什么入参宽松（同时认注册表原生的 `status/name/startTime/outputPath` 与兼容面的
- * `state/label/since/logPath`）：这两套词表已经是既成事实（`BgTaskSnapshot` 与 `JobSnapshotCompat`
- * 各被一堆调用方引用），硬改成一套要动几十处且不带来语义收益；**投影点只有这里一处**，
- * 容忍这两套字段名的成本就只付一次，出参从此是唯一形状。
+ * 为什么入参宽松（同时认注册表原生的 `status/name/startTime/outputPath` 与内核契约的
+ * `state/label/since/logPath`）：这两套词表都是既成事实（`BgTaskSnapshot` 在宿主侧、
+ * `BackgroundJobInfo` 在内核边界），硬改成一套要动几十处且不带来语义收益；**投影点只有这里一处**，
+ * 容忍这两套字段名的成本就只付一次，出参从此是唯一形状。宿主侧的兼容快照层已经删除，
+ * 旧名字只在 `toJobInfo()` 一次翻译出现。
  *
  * 红线：纯函数，不读环境、不碰 IO、不抛错（认不出来的状态按 `failed` 收场，不假装running）。
  */

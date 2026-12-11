@@ -28,6 +28,7 @@ import { BASH_DESCRIPTION, BASH_PARAMETERS, BASH_PROMPT_GUIDELINES, BASH_PROMPT_
 import { withDefaultBashTimeout } from "./bash-timeout.js";
 import { splitConptyDa1, stripTerminalQueryRequests, isTerminalQueryResponse } from "./terminal-query.js";
 import { pick, type ServerLang } from "./i18n.js";
+import { applyHeadTail } from "../packages/keel/src/adapters/tools/bash-output.js";
 import {
 	loadCommands as keelLoadCommands,
 	saveCommandsFile as keelSaveCommandsFile,
@@ -2257,34 +2258,11 @@ export function cleanBashOutput(raw: string, nonce: string, command = "", inject
 
 let oneShotBashSeq = 0;
 
-const MAX_HEAD_TAIL_LINES = 5000;
-
-export function applyHeadTail(text: string, head?: number, tail?: number, lang: ServerLang = "en"): string {
-	const headN = head && head > 0 ? Math.min(Math.floor(head), MAX_HEAD_TAIL_LINES) : 0;
-	const tailN = tail && tail > 0 ? Math.min(Math.floor(tail), MAX_HEAD_TAIL_LINES) : 0;
-	let data = text.split("\n");
-	let headNote: string | null = null;
-	let tailNote: string | null = null;
-	if (headN && data.length > headN) {
-		const n = data.length - headN;
-		headNote = pick(lang, `…（后 ${n} 行已省略）`, `…[${n} lines omitted below]…`, "terminals.headtail.omitted.below", {
-			n,
-		});
-		data = data.slice(0, headN);
-	}
-	if (tailN && data.length > tailN) {
-		const n = data.length - tailN;
-		tailNote = pick(lang, `…（前 ${n} 行已省略）`, `…[${n} lines omitted above]…`, "terminals.headtail.omitted.above", {
-			n,
-		});
-		data = data.slice(-tailN);
-	}
-	const parts: string[] = [];
-	if (tailNote) parts.push(tailNote);
-	parts.push(...data);
-	if (headNote) parts.push(headNote);
-	return parts.join("\n");
-}
+/**
+ * `head` / `tail` 截断的**单源在内核**（`packages/keel/src/adapters/tools/bash-output.ts`）：
+ * 生产 bash 在 `guarded` 里也用它，宿主这里只转出（终端接管与原生两条路的截断行为必须一样）。
+ */
+export { applyHeadTail };
 
 export function makeTerminalBashTool(
 	terminals: TerminalManager,

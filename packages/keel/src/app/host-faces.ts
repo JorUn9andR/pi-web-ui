@@ -148,7 +148,7 @@ export interface CoreBackgroundJobNotice {
 	origin?: string;
 	since: number;
 	logPath: string;
-	/** 兼容面二态（与 `JobSnapshotCompat.state` 同源）；投影按它 + `reason` 推终态。 */
+	/** 二态（内核契约 `BackgroundJobInfo` 的既有叫法）；投影按它 + `reason` 推终态。 */
 	state: "running" | "exited";
 	exitCode: number | null;
 	reason?: "exit" | "timeout" | "idle" | "killed" | "spawn-error";
@@ -305,6 +305,7 @@ export interface HostFaceDeps extends HostFaceFactories {
 	runtime: ClientRuntime;
 	sessions: SessionRegistry;
 	terminalHost: TerminalHost;
+	terminalBash?: import("../contracts/terminal-bash.js").TerminalBashFactory;
 	stateStore: SettingsStorePort;
 	projectSource: ProjectSource;
 	langOf(): ServerLang;
@@ -358,6 +359,7 @@ export interface HostFaces {
 	/** 按 `provider/id` 取模型对象（换模型用）。 */
 	resolveModel(provider: string, id: string): Promise<unknown | undefined>;
 	terminalOf?(conversationId: string, cliCwd?: string): unknown;
+	terminalBash?: import("../contracts/terminal-bash.js").TerminalBashFactory;
 }
 
 /**
@@ -592,5 +594,6 @@ export function createHostFaces(deps: HostFaceDeps): HostFaces {
 		frames,
 		resolveModel: (provider, id) => modelPusher.getModel(provider, id),
 		terminalOf: (conversationId: string, cliCwd?: string) => terminalHost.managerFor(conversationId, cliCwd ?? cwd),
+		...(deps.terminalBash ? { terminalBash: deps.terminalBash } : {}),
 	};
 }

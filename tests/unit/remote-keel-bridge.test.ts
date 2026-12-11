@@ -113,6 +113,41 @@ describe("remote SSH workspace bridge in keel", () => {
 		expect(grepRes.content[0].text).toContain("remote-ok");
 	});
 
+	it("background=true / waitMs 在远程工作区明确报错（不静默退化成前台阻塞）", async () => {
+		// 生因：registry 只 spawn 本地进程，远程既拿不到远端 pid 也没有远端日志。
+		// 以前 `waitMs` 的条件里带 `!remoteOps` —— 远程会**静默**落到前台阻塞执行，模型以为
+		// 「等 10 秒就转后台」，实际这次调用会一直等到超时（输出也随超时丢掉）。
+		const sessionDir = resolveWorkspaceSessionDir(root, REMOTE_URI);
+		const execInWorkspace = vi.fn(async () => ({ stdout: "", stderr: "", exitCode: 0 }));
+		setGlobalRemoteSshService({ execInWorkspace } as never);
+		const startJob = vi.fn();
+		const runJobWithWait = vi.fn();
+		const tools = createGuardedBuiltinTools({
+			cwd: sessionDir,
+			remoteOpsOf: (cwd) => createRemoteSdkOperations(cwd) ?? undefined,
+			getLang: () => "en",
+			askApproval: vi.fn(async () => ({ decision: "approve" as const })),
+			background: () => ({ startJob, runJobWithWait }) as never,
+		});
+		const bash = toolNamed(tools, "bash");
+		const fakeCtx = {
+			cwd: sessionDir,
+			sessionManager: { getSessionId: () => "s1", getSessionFile: () => undefined },
+		} as never;
+
+		await expect(
+			bash.execute("b1", { command: "npm run dev", background: true }, undefined, undefined, fakeCtx),
+		).rejects.toThrow(/remote SSH workspaces[\s\S]*nohup/);
+		expect(startJob).not.toHaveBeenCalled();
+
+		await expect(
+			bash.execute("b2", { command: "npm run dev", waitMs: 5000 }, undefined, undefined, fakeCtx),
+		).rejects.toThrow(/waitMs is not supported on remote SSH workspaces/);
+		expect(runJobWithWait).not.toHaveBeenCalled();
+		// 两条都不许落到前台执行（否则模型会以为命令已经跑着了）。
+		expect(execInWorkspace).not.toHaveBeenCalled();
+	});
+
 	it("openTurnSession preserves ssh:// URI without path.resolve() corruption", async () => {
 		const opened = await openTurnSession({
 			cwd: REMOTE_URI,

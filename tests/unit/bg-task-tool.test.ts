@@ -4,9 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BackgroundTaskService } from "../../server/background-task-service.js";
 import {
-	CompatJobRegistry as JobRegistry,
+	BgTaskRegistry,
+	ClientJobs,
 	disposeBackgroundTaskHost,
-	type JobSnapshotCompat as JobSnapshot,
+	type BgTaskSnapshot,
 } from "../../server/bg-tasks/index.js";
 import { createCoreBackground } from "../../server/core-background-adapter.js";
 import { makeBgTaskTool } from "../../packages/keel/src/adapters/tools/bg-task.js";
@@ -26,70 +27,82 @@ function makeDir(): string {
 	return dir;
 }
 
-describe("JobRegistry notificationTimeoutSec & awaitCompletionOrTimeout", () => {
-	it("同步 waitMs 内完成时返回输出且不重复触发 onExit", async () => {
+describe("注册表 notificationTimeoutSec & awaitCompletionOrTimeout", () => {
+	it("同步 waitMs 内完成时返回输出且不重复触发 onTerminal", async () => {
 		const dir = makeDir();
-		const exits: JobSnapshot[] = [];
-		const registry = new JobRegistry({
-			logDir: () => join(dir, "jobs"),
-			onExit: (job) => exits.push(job),
+		const exits: BgTaskSnapshot[] = [];
+		const registry = new BgTaskRegistry({
+			dir: () => join(dir, "jobs"),
+			onTerminal: (job) => exits.push(job),
 		});
-		const job = registry.start({
-			command: "echo hello-sync",
-			cwd: dir,
-			origin: "conv-1",
-		});
-		const res = await registry.awaitCompletionOrTimeout(job.id, 5000);
-		expect(res.completed).toBe(true);
-		expect(res.tail).toContain("hello-sync");
-		expect(exits).toEqual([]);
-		registry.dispose();
+		const jobs = new ClientJobs(registry);
+		try {
+			const job = jobs.start({
+				command: "echo hello-sync",
+				cwd: dir,
+				origin: "conv-1",
+			});
+			const res = await jobs.awaitCompletionOrTimeout(job.id, 5000);
+			expect(res.completed).toBe(true);
+			expect(res.tail).toContain("hello-sync");
+			expect(exits).toEqual([]);
+		} finally {
+			await registry.dispose();
+		}
 	});
 
-	it("超过 waitMs 自动转后台，结束后触发一次 onExit", async () => {
+	it("超过 waitMs 自动转后台，结束后触发一次 onTerminal", async () => {
 		const dir = makeDir();
-		const exits: JobSnapshot[] = [];
-		const registry = new JobRegistry({
-			logDir: () => join(dir, "jobs"),
-			onExit: (job) => exits.push(job),
+		const exits: Array<{ job: BgTaskSnapshot; tail: string }> = [];
+		const registry = new BgTaskRegistry({
+			dir: () => join(dir, "jobs"),
+			onTerminal: (job, tail) => exits.push({ job, tail }),
 		});
-		const job = registry.start({
-			command: "echo step1 && sleep 0.4 && echo step2",
-			cwd: dir,
-			origin: "conv-2",
-		});
-		const res = await registry.awaitCompletionOrTimeout(job.id, 80);
-		expect(res.completed).toBe(false);
-		expect(registry.list().some((j) => j.id === job.id)).toBe(true);
+		const jobs = new ClientJobs(registry);
+		try {
+			const job = jobs.start({
+				command: "echo step1 && sleep 0.4 && echo step2",
+				cwd: dir,
+				origin: "conv-2",
+			});
+			const res = await jobs.awaitCompletionOrTimeout(job.id, 80);
+			expect(res.completed).toBe(false);
+			expect(jobs.list().some((j) => j.id === job.id)).toBe(true);
 
-		await vi.waitFor(() => expect(exits.length).toBe(1), { timeout: 3000 });
-		expect(exits[0].id).toBe(job.id);
-		expect(exits[0].origin).toBe("conv-2");
-		expect(exits[0].tail).toContain("step2");
-		registry.dispose();
+			await vi.waitFor(() => expect(exits.length).toBe(1), { timeout: 3000 });
+			expect(exits[0].job.id).toBe(job.id);
+			expect(exits[0].job.origin).toBe("conv-2");
+			expect(exits[0].tail).toContain("step2");
+		} finally {
+			await registry.dispose();
+		}
 	});
 
-	it("notificationTimeoutSec 到期触发 onNotify 且不杀进程", async () => {
+	it("notificationTimeoutSec 到期触发 onProgress 且不杀进程", async () => {
 		const dir = makeDir();
-		const notifies: JobSnapshot[] = [];
-		const exits: JobSnapshot[] = [];
-		const registry = new JobRegistry({
-			logDir: () => join(dir, "jobs"),
-			onNotify: (job) => notifies.push(job),
-			onExit: (job) => exits.push(job),
+		const notifies: Array<{ job: BgTaskSnapshot; tail: string }> = [];
+		const exits: BgTaskSnapshot[] = [];
+		const registry = new BgTaskRegistry({
+			dir: () => join(dir, "jobs"),
+			onProgress: (job, tail) => notifies.push({ job, tail }),
+			onTerminal: (job) => exits.push(job),
 		});
-		registry.start({
-			command: "echo running-tick && sleep 1.4 && echo done-tick",
-			cwd: dir,
-			notificationTimeoutSec: 1,
-			origin: "conv-3",
-		});
-		await vi.waitFor(() => expect(notifies.length).toBe(1), { timeout: 3000 });
-		expect(notifies[0].state).toBe("running");
-		expect(notifies[0].tail).toContain("running-tick");
-		await vi.waitFor(() => expect(exits.length).toBe(1), { timeout: 3000 });
-		expect(notifies.length).toBe(1);
-		registry.dispose();
+		const jobs = new ClientJobs(registry);
+		try {
+			jobs.start({
+				command: "echo running-tick && sleep 1.4 && echo done-tick",
+				cwd: dir,
+				notificationTimeoutSec: 1,
+				origin: "conv-3",
+			});
+			await vi.waitFor(() => expect(notifies.length).toBe(1), { timeout: 3000 });
+			expect(notifies[0].job.status).toBe("running");
+			expect(notifies[0].tail).toContain("running-tick");
+			await vi.waitFor(() => expect(exits.length).toBe(1), { timeout: 3000 });
+			expect(notifies.length).toBe(1);
+		} finally {
+			await registry.dispose();
+		}
 	});
 });
 

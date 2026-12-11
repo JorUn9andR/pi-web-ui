@@ -15,7 +15,9 @@
  * 纯翻译层：不持状态、不读盘、不 spawn。
  */
 import { JOB_TASK_PREFIX } from "./types.js";
-import type { BackgroundJobsPort, JobSnapshotCompat } from "./port.js";
+import type { BackgroundJobInfo } from "../../packages/keel/src/contracts/background.js";
+import { toJobInfo } from "./client.js";
+import type { BackgroundJobsPort } from "./port.js";
 
 /**
  * 面板/工具互相传的 job 标识 → 注册表 id。
@@ -29,7 +31,7 @@ export function cleanJobId(id: string): string {
 /** 工具面读一条任务的回执（`bg_task action="status"`）。 */
 export interface JobStatusResult {
 	ok: boolean;
-	job?: JobSnapshotCompat;
+	job?: BackgroundJobInfo;
 	tail?: string;
 	incremental?: boolean;
 	error?: string;
@@ -42,7 +44,7 @@ export interface JobKillResult {
 }
 
 export interface BackgroundToolFace {
-	listJobs(): JobSnapshotCompat[];
+	listJobs(): BackgroundJobInfo[];
 	getJobStatus(id: string, tailLines?: number, opts?: { incremental?: boolean; consumer?: string }): JobStatusResult;
 	sendJobInput(id: string, input: string): { ok: boolean; error?: string };
 	killJob(id: string): Promise<JobKillResult>;
@@ -50,7 +52,7 @@ export interface BackgroundToolFace {
 
 export function backgroundToolFace(view: BackgroundJobsPort): BackgroundToolFace {
 	return {
-		listJobs: () => view.list(),
+		listJobs: () => view.list().map(toJobInfo),
 
 		getJobStatus(id, tailLines = 40, opts = {}) {
 			const jobId = cleanJobId(id);
@@ -61,7 +63,7 @@ export function backgroundToolFace(view: BackgroundJobsPort): BackgroundToolFace
 			const tail = incremental
 				? view.readNew(jobId, { advance: true, ...(opts.consumer ? { consumer: opts.consumer } : {}) })
 				: view.tail(jobId, tailLines);
-			return { ok: true, job, tail, incremental };
+			return { ok: true, job: toJobInfo(job), tail, incremental };
 		},
 
 		sendJobInput: (id, input) =>

@@ -120,7 +120,7 @@ describe("runJobWithWait：等完的命令不是后台任务", () => {
 			// promote 之后它才是后台任务：运行中可见（面板要能停它、看实时日志）。
 			const visible = jobs.listAll();
 			expect(visible.map((job) => job.id)).toEqual([res.job.id]);
-			expect(visible[0].state).toBe("running");
+			expect(visible[0].status).toBe("running");
 
 			await expect(jobs.killAndWait(res.job.id)).resolves.toMatchObject({ ok: true });
 			await waitFor(() => terminal.length > 0);
@@ -164,6 +164,29 @@ describe("foreground 记录的落盘口径", () => {
 			await new Promise((r) => setTimeout(r, 100));
 			expect(files(dir)).not.toContain(`${job.id}.json`);
 			await expect(jobs.killAndWait(job.id)).resolves.toMatchObject({ ok: true });
+		} finally {
+			await registry.dispose();
+		}
+	});
+
+	it("等待窗口里中止（ESC）→ aborted，记录与日志都不留，也不报「已转后台」", async () => {
+		// 生因：中止分支以前既不 `forget` 也不 `promote` —— 进程被收了、记录留在内存里（面板看不见、
+		// 要等 5min 宽限 + 下一次 finalize 才清），而工具回执照旧写「moved to background」。
+		const dir = tmp();
+		const { registry, jobs, terminal } = rig(dir);
+		try {
+			const ac = new AbortController();
+			const waiting = jobs.runJobWithWait({ command: CMD.slow, cwd: dir, label: "fg-abort" }, 10_000, ac.signal);
+			await waitFor(() => files(dir).some((name) => name.endsWith(".output")));
+			ac.abort();
+			const res = await waiting;
+			expect(res.completed).toBe(false);
+			expect(res.aborted).toBe(true);
+			// 记录与两个文件都没了（`forget` 只收终态：先等进程收完）。
+			expect(registry.get(res.job.id)).toBeUndefined();
+			expect(files(dir)).toEqual([]);
+			expect(jobs.listAll()).toEqual([]);
+			expect(terminal).toHaveLength(0);
 		} finally {
 			await registry.dispose();
 		}

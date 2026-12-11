@@ -718,8 +718,8 @@ export class UniversalSession implements DispatchSession {
 			"client",
 		);
 
-		// 面板装配单源（`server/background-panel.ts`）：端口行 + job 行 + 插件行一次装好、定时器随构造起跳。
-		// 没有任务服务时（独立测试）用空行替身：端口行照旧，job 行这一支为空。
+		// 面板装配单源（`server/background-panel.ts`）：job 行 + 插件行一次装好、清理定时器随构造起跳。
+		// 没有任务服务时（独立测试）用空行替身（job 行这一支为空）。
 		this.bg = createBackgroundPanel({
 			clientId: this.clientId,
 			tasks: this.backgroundTasks ?? EMPTY_PANEL_TASKS,
@@ -728,7 +728,6 @@ export class UniversalSession implements DispatchSession {
 			isDisposed: () => this.disposed,
 			pluginTasks: () => [],
 			cleanupMinutes: () => this.stateStore?.getSettings(this.clientId)?.bgAutoCleanupMin ?? 0,
-			workspaceCwd: () => this.cwd,
 		});
 
 		const existing = this.store.listConversations(this.cwd);
@@ -3348,12 +3347,9 @@ export class UniversalSession implements DispatchSession {
 		return this.cwd;
 	}
 
-	async killBackgroundServer(port?: number, taskId?: string): Promise<boolean> {
+	async killBackgroundServer(taskId?: string): Promise<boolean> {
 		if (taskId?.startsWith("job:")) return (await this.backgroundTasks?.killJob(this.clientId, taskId)) ?? false;
-		if (port === undefined) return false;
-		const killed = await this.bg.killOne(port);
-		if (killed) this.bg.push();
-		return killed;
+		return false;
 	}
 
 	async killAllBackgroundServers(): Promise<string[]> {
@@ -3366,11 +3362,7 @@ export class UniversalSession implements DispatchSession {
 		this.bg.push();
 	}
 
-	setBackgroundKeep(port: number, keep: boolean): boolean {
-		return this.bg.setKeep(port, keep);
-	}
-
-	async cleanBackgroundLeftovers(minutesOverride?: number): Promise<number[]> {
+	async cleanBackgroundLeftovers(minutesOverride?: number): Promise<string[]> {
 		// 阈值解析单源在 `bg-servers.resolveCleanupThresholdMs`（入参 > 设置项 > 兜底），与 core 适配器同口径。
 		return this.bg.clean(minutesOverride);
 	}

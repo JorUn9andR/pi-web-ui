@@ -7,15 +7,11 @@ import type { BackgroundJobsPort } from "../../server/bg-tasks/index.js";
 import { bgJobRow } from "../../packages/keel/src/bg-job-row.js";
 
 /**
- * 宿主后台任务适配器：`BgServerTracker`（真叶子）+ 后台任务注册表（替身：真实现会 spawn 进程）。
+ * 宿主后台任务适配器：`BackgroundRows`（真叶子：行聚合 + 清理节拍）+ 后台任务注册表（替身：真实现会 spawn 进程）。
  * 端口行相关的行为由真叶子跑，job 行只钉「适配器怎么装配、参数怎么传」，两边合起来覆盖 7 个成员（第 8 个 `abortBash` 不在这张端口上：句柄表与中止都在内核）。
  */
 const h = vi.hoisted(() => ({
-	/** 当前「系统里」的监听端口 → pid。 */
-	ports: new Map<number, number>(),
-	alive: new Set<number>(),
-	stubborn: new Set<number>(),
-	killedPids: [] as number[],
+	/** 面板行聚合器的实例（断言 sink 接线用）。 */
 	trackers: [] as any[],
 	taskKills: [] as string[],
 	taskKillResult: true,
@@ -40,7 +36,7 @@ vi.mock("../../server/bg-servers.js", async (importOriginal) => {
 	const real = await importOriginal<typeof import("../../server/bg-servers.js")>();
 	return {
 		...real,
-		BgServerTracker: class extends real.BgServerTracker {
+		BackgroundRows: class extends real.BackgroundRows {
 			constructor(opts: any) {
 				super(opts);
 				h.trackers.push(this);
@@ -99,23 +95,6 @@ const fakeJobs = {
 	},
 };
 
-vi.mock("../../server/async-utils.js", async (importOriginal) => ({
-	...(await importOriginal<typeof import("../../server/async-utils.js")>()),
-	sleep: async () => {},
-}));
-
-vi.mock("../../server/process-utils.js", async (importOriginal) => ({
-	...(await importOriginal<typeof import("../../server/process-utils.js")>()),
-	snapshotListeningPorts: async () => new Map(h.ports),
-	snapshotProcessTree: async () => new Map(),
-	lookupProcessDetailsBatch: async () => new Map([...h.alive].map((pid) => [pid, { name: "node.exe" }])),
-	killPidTree: async (pid: number) => {
-		h.killedPids.push(pid);
-		if (!h.stubborn.has(pid)) h.alive.delete(pid);
-	},
-	waitForPidGone: async (pid: number) => !h.alive.has(pid),
-}));
-
 const { createCoreBackground } = await import("../../server/core-background-adapter.js");
 
 type Sinks = Partial<Parameters<typeof createCoreBackground>[0]>;
@@ -171,20 +150,7 @@ function makePort(overrides: Sinks = {}) {
 	};
 }
 
-/** 从真实入口喂一条端口行：bash 之后新冒出来的监听端口。 */
-async function track(port: number, pid: number): Promise<void> {
-	h.alive.add(pid);
-	const tracker = h.trackers.at(-1);
-	tracker.snapshotBefore();
-	h.ports.set(port, pid);
-	await tracker.trackAfterBash();
-}
-
 beforeEach(() => {
-	h.ports.clear();
-	h.alive.clear();
-	h.stubborn.clear();
-	h.killedPids.length = 0;
 	h.trackers.length = 0;
 	h.taskKills.length = 0;
 	h.taskKillResult = true;
@@ -210,12 +176,11 @@ afterEach(() => {
 });
 
 describe("后台任务适配器：装配", () => {
-	it("tracker 的四个取值 sink 直通宿主：cleanupMinutes / getCwd / killAllJobs / jobs 行", () => {
+	it("面板的三个取值 sink 直通宿主：cleanupMinutes / killAllJobs / jobs 行", () => {
 		const opts = { cleanupMinutes: () => 12, getCwd: () => "/work/other" };
 		const { port } = makePort(opts);
 		const trackerOpts = (h.trackers.at(-1) as any).opts;
 		expect(trackerOpts.cleanupMinutes()).toBe(12);
-		expect(trackerOpts.workspaceCwd()).toBe("/work/other");
 		h.killAllResult = ["a"];
 		expect(trackerOpts.killAllJobs()).toEqual(["a"]);
 		expect(h.killAllCalls).toBe(1);
@@ -255,7 +220,7 @@ describe("后台任务适配器：装配", () => {
 });
 
 describe("后台任务适配器：7 个成员", () => {
-	it("listBgServers：重算并下发一帧（真叶子里的 job 行也在帧里）", async () => {
+	it("listBgServers：只重投影一帧（不再扫端口），job 行在帧里", async () => {
 		const { port, bgFrames } = makePort();
 		h.listed = [{ id: "abc", pid: 11, since: 5, label: "dev", command: "npm run dev", logPath: "/l/abc.log" }];
 		await port.listBgServers();
@@ -280,7 +245,7 @@ describe("后台任务适配器：7 个成员", () => {
 	it("killBackgroundServer(job:)：整条交给宿主任务服务（notice/转录在那边），适配器只补帧", async () => {
 		vi.useFakeTimers();
 		const { port, bgFrames, notices, flushes } = makePort();
-		await expect(port.killBackgroundServer(undefined, "job:j1")).resolves.toBe(true);
+		await expect(port.killBackgroundServer("job:j1")).resolves.toBe(true);
 		// 前缀原样交给服务（服务自己解析 `job:`，适配器不再各写一遍 slice）。
 		expect(h.taskKills).toEqual(["client-1|job:j1"]);
 		expect(notices()).toEqual([]);
@@ -294,7 +259,7 @@ describe("后台任务适配器：7 个成员", () => {
 	it("killBackgroundServer(job:)：返回值按宿主服务的结论（解释性 notice 不在这里重写）", async () => {
 		h.taskKillResult = false;
 		const { port, notices } = makePort();
-		await expect(port.killBackgroundServer(undefined, "job:gone")).resolves.toBe(false);
+		await expect(port.killBackgroundServer("job:gone")).resolves.toBe(false);
 		expect(notices()).toEqual([]);
 		port.dispose();
 	});
@@ -307,41 +272,30 @@ describe("后台任务适配器：7 个成员", () => {
 				return true;
 			},
 		});
-		await expect(withStop.port.killBackgroundServer(undefined, "plugin-task")).resolves.toBe(true);
+		await expect(withStop.port.killBackgroundServer("plugin-task")).resolves.toBe(true);
 		expect(seen).toEqual(["plugin-task"]);
 		expect(withStop.notices()).toEqual([]);
 		expect(withStop.bgFrames()).toHaveLength(1);
 		withStop.port.dispose();
 
 		const bare = makePort();
-		await expect(bare.port.killBackgroundServer(undefined, "plugin-task")).resolves.toBe(false);
+		await expect(bare.port.killBackgroundServer("plugin-task")).resolves.toBe(false);
 		expect(bare.notices().map((n) => n.text)).toEqual(["后台任务「plugin-task」不存在或已结束"]);
 		bare.port.dispose();
 	});
 
-	it("killBackgroundServer(port)：交给真叶子的 killOne（杀前复核 pid）", async () => {
-		const { port, notices } = makePort();
-		await track(3000, 4321);
-		await expect(port.killBackgroundServer(3000)).resolves.toBe(true);
-		expect(h.killedPids).toEqual([4321]);
-		expect(notices().at(-1)?.text).toBe("已停止后台任务：端口 3000（pid 4321）");
-		port.dispose();
-	});
-
-	it("killBackgroundServer(undefined)：什么都不给就不动（老实现的兜底 false）", async () => {
+	it("killBackgroundServer()：什么都不给就不动（兜底 false）", async () => {
 		const { port, frames } = makePort();
-		await expect(port.killBackgroundServer(undefined)).resolves.toBe(false);
+		await expect(port.killBackgroundServer()).resolves.toBe(false);
 		expect(frames).toEqual([]);
 		port.dispose();
 	});
 
-	it("killAllBackgroundServers：端口行 + job 行一起收，返回值原样透传", async () => {
+	it("killAllBackgroundServers：只收 job 行，返回值带 job: 前缀", async () => {
 		const { port } = makePort();
-		await track(3000, 4321);
 		h.killAllResult = ["abc"];
-		await expect(port.killAllBackgroundServers()).resolves.toEqual(["job:abc", "3000"]);
+		await expect(port.killAllBackgroundServers()).resolves.toEqual(["job:abc"]);
 		expect(h.killAllCalls).toBe(1);
-		expect(h.killedPids).toEqual([4321]);
 		port.dispose();
 	});
 
@@ -359,18 +313,6 @@ describe("后台任务适配器：7 个成员", () => {
 		port.restartBgJob("job:abc");
 		expect(h.restarts).toEqual(["client-1|job:abc"]);
 		expect(frames).toEqual([]);
-		port.dispose();
-	});
-
-	it("setBackgroundKeep：钉住落到真叶子（端口不在列表时 false + notice）", async () => {
-		const { port, bgFrames, notices } = makePort();
-		await track(3000, 4321);
-		expect(port.setBackgroundKeep(3000, true)).toBe(true);
-		expect(bgFrames().at(-1)).toEqual([
-			{ port: 3000, pid: 4321, since: expect.any(Number), kind: "port", name: "node.exe", keep: true },
-		]);
-		expect(port.setBackgroundKeep(8080, true)).toBe(false);
-		expect(notices().at(-1)?.text).toBe("端口 8080 不在后台任务列表中（可能已自行退出）");
 		port.dispose();
 	});
 
@@ -394,13 +336,51 @@ describe("后台任务适配器：7 个成员", () => {
 		expect(h.disposed).toBe(0);
 	});
 
-	it("工具面走注册表视图：listJobs 只回运行中的，killJob 去前缀后 killAndWait", async () => {
+	it("工具面走注册表视图：listJobs 只回运行中的（经 toJobInfo 翻成内核字段名），killJob 去前缀后 killAndWait", async () => {
 		const { port } = makePort();
-		h.listed = [{ id: "abc" }];
-		expect(port.listJobs?.()).toEqual([{ id: "abc" }]);
+		h.listed = [
+			{
+				id: "abc",
+				name: "dev",
+				command: "npm run dev",
+				status: "running",
+				cwd: "/work/project",
+				outputPath: "/tmp/abc.output",
+				metadataPath: "/tmp/abc.json",
+				startTime: 7,
+				notified: false,
+				bytesWritten: 0,
+				timeoutSec: 0,
+				pid: 4321,
+			},
+		];
+		expect(port.listJobs?.()).toEqual([
+			{
+				id: "abc",
+				pid: 4321,
+				command: "npm run dev",
+				label: "dev",
+				cwd: "/work/project",
+				since: 7,
+				logPath: "/tmp/abc.output",
+				state: "running",
+				exitCode: null,
+			},
+		]);
 		// 契约只有 `{ ok, timedOut }`（`BackgroundToolPort`）：`exited` 是实现细节，不再从工具面漏出去。
 		await expect(port.killJob?.("job:abc")).resolves.toEqual({ ok: true, timedOut: false });
 		expect(h.killAndWait).toEqual(["abc"]);
+		port.dispose();
+	});
+
+	it("startJob 回的是首屏等待**之后**的真值：600ms 内就退出的命令不报「started / running」", async () => {
+		const { port } = makePort();
+		// 启动瞬间的快照说 running，等首屏回来时进程已经退出：以注册表此刻的真值为准。
+		h.snapshot = { id: "j1", state: "exited", exitCode: 127, reason: "exit", command: "nope" };
+		const job = await port.startJob?.({ command: "nope", cwd: "/tmp" });
+		expect(h.getIds).toEqual(["j1"]);
+		expect(job?.state).toBe("exited");
+		expect(job?.exitCode).toBe(127);
 		port.dispose();
 	});
 });

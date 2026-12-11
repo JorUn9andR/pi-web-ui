@@ -6,19 +6,23 @@
  * 客户端 B 启动时就会把客户端 A 正在跑的任务对成 `failed`，清理时还会删掉别人的文件。
  * 所以真值只能一份 —— 隔离靠 `clientId` 字段，不靠实例边界。
  *
- * `ClientJobs` 就是那层过滤视图：方法面与旧 `JobRegistry` 逐字兼容（`bash-tool` /
- * `core-background-adapter` / `background-task-service` 都按这个面调用），
- * 写入口自动带上 `clientId`，读/停只看得见自己的任务。
+ * `ClientJobs` 就是那层过滤视图：写入口自动带 `clientId`，读/停只看得见自己的任务。
+ *
+ * **快照只有一个形状**（`BgTaskSnapshot`）：以前这里还有一层 `JobSnapshotCompat`（`state` 二态 +
+ * `label`/`since`/`logPath`），它把「failed 还是 killed」压成 `exited`，下游只能靠
+ * `error.startsWith("timeout after")` 反解原因 —— 措辞一改就静默失效。现在视图直接把注册表快照交出去，
+ * 与面板/Tool 面之间只有 `bgJobRow` 一处投影。需要旧字段名的边界（内核 `BackgroundJobInfo`）走
+ * `toJobInfo()` 一次翻译，不再有「兼容面」这种东西。
  */
-import { JOB_TASK_PREFIX } from "./types.js";
+import { JOB_TASK_PREFIX, type BgTaskSnapshot } from "./types.js";
 
-/** 后台任务注册表的**调用面**（旧 `JobRegistry` 的形状）：宿主各处只认这一份声明。 */
+/** 后台任务注册表的**调用面**：宿主各处只认这一份声明。 */
 export interface BackgroundJobsPort {
-	start(spec: JobRegistrySpec): JobSnapshotCompat;
-	list(): JobSnapshotCompat[];
-	/** 运行中 + 保留的终态（新面板用它；旧调用方继续用 `list()`）。 */
-	listAll(): JobSnapshotCompat[];
-	get(id: string): JobSnapshotCompat | undefined;
+	start(spec: JobRegistrySpec): BgTaskSnapshot;
+	list(): BgTaskSnapshot[];
+	/** 运行中 + 保留的终态（面板用它；`list()` 只回运行中）。 */
+	listAll(): BgTaskSnapshot[];
+	get(id: string): BgTaskSnapshot | undefined;
 	tail(id: string, lines?: number): string;
 	/** 增量读；`consumer` 把游标按读取方隔开（同一个任务可被对话 / 面板 / 工具各读各的）。 */
 	readNew(id: string, opts?: { advance?: boolean; consumer?: string }): string;
@@ -28,7 +32,7 @@ export interface BackgroundJobsPort {
 		id: string,
 		waitMs: number,
 		signal?: AbortSignal,
-	): Promise<{ completed: boolean; snapshot?: JobSnapshotCompat; tail: string }>;
+	): Promise<{ completed: boolean; snapshot?: BgTaskSnapshot; tail: string }>;
 	/**
 	 * **先前台等 `waitMs`，超时才算后台任务**：等待窗口内跑完的命令结果随本次调用返回，
 	 * 不留记录、不进面板、不发通知；只有真的还在跑才 `promote` 成正式任务（进面板 + 终态通知）。
@@ -38,7 +42,7 @@ export interface BackgroundJobsPort {
 		spec: JobRegistrySpec,
 		waitMs: number,
 		signal?: AbortSignal,
-	): Promise<{ completed: boolean; job: JobSnapshotCompat; output: string }>;
+	): Promise<{ completed: boolean; job: BgTaskSnapshot; output: string; aborted?: boolean }>;
 	kill(id: string): boolean;
 	/** 删掉一条终态记录（运行中的不删，返回 false）；面板上的「清除」走这里。 */
 	forget(id: string): boolean;
@@ -52,27 +56,11 @@ export interface BackgroundJobsPort {
 	dispose(): void | Promise<void>;
 }
 
-/** 旧 `JobRegistry` 的快照形状（`state` 二态 + `reason` + `logPath`）。 */
-export interface JobSnapshotCompat {
-	id: string;
-	pid: number;
-	command: string;
-	label: string;
-	cwd: string;
-	origin?: string;
-	clientId?: string;
-	since: number;
-	logPath: string;
-	state: "running" | "exited";
-	exitCode: number | null;
-	reason?: "exit" | "timeout" | "idle" | "killed" | "spawn-error";
-	/** 硬超时（秒，0/缺省 = 不限）：`restartBgJob` 靠它复原同一条 spec。 */
-	timeoutSec?: number;
-	/** 运行满 N 秒的提醒（0/缺省 = 关闭）：同上。 */
-	notificationTimeoutSec?: number;
-	tail?: string;
-}
-
+/**
+ * **起任务的入参**（不是快照）：宿主侧 API 就长这样——`label` / `notificationTimeoutSec` 是
+ * 面板与内核契约既有的叫法，`ClientJobs` 在写入口一次翻成 `BgTaskSpec`（`name` / `progressNotifySec`）。
+ * 别再为它造第二个「兼容快照」：形状归一在快照层，不在参数层。
+ */
 export interface JobRegistrySpec {
 	command: string;
 	cwd: string;

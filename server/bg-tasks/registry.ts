@@ -109,6 +109,8 @@ interface TaskRecord {
 	writeChain?: Promise<void>;
 	/** 收场进行中（已写收场行、等日志流 flush）：挡住二次 `finalize`（close 与强制收场会撞车）。 */
 	closing?: boolean;
+	/** 收场已落盘（`done()` 跑完）：`dispose()` 靠它等最后一笔终态 metadata 写完再退。 */
+	finalized?: Promise<void>;
 	/** 写进日志的抬头字节数（`awaitFirstOutput` 只回抬头之后的内容）。 */
 	headerBytes: number;
 	/** 增量读游标：**按消费者分**（模型 A 读过的输出不能被模型 B 的游标吃掉）。 */
@@ -231,6 +233,11 @@ export class BgTaskRegistry {
 			record.lastOutputAt = this.now();
 			this.writeOutput(record, String(chunk));
 		};
+		// 管道 chunk 的边界是任意的：直接 `String(chunk)` 会把被切断的多字节 UTF-8 解成 U+FFFD。
+		// `setEncoding("utf8")` 走 Node 内部的 StringDecoder，残缺序列留到下一块 —— 中文日志、
+		// 中文报错是常态，切坏一次就同时污染日志文件、`tail` 给模型的上下文与终态通知卡片。
+		child.stdout?.setEncoding("utf8");
+		child.stderr?.setEncoding("utf8");
 		child.stdout?.on("data", onData);
 		child.stderr?.on("data", onData);
 		child.once("error", (error) => {
@@ -488,17 +495,42 @@ export class BgTaskRegistry {
 		return ids;
 	}
 
-	/** 服务器退出前收场：杀整棵进程树，别留孤儿。 */
+	/**
+	 * 服务器退出前收场：杀整棵进程树，别留孤儿，并把**真终态**写回磁盘。
+	 *
+	 * 为什么必须 finalize（不只是杀进程）：收场真值只有 `finalize` 一条路。只杀不落盘会在
+	 * `<dataDir>/bg-tasks/<id>.json` 里留一条 `status:running` + pid 的假记录，下次启动对账只能
+	 * 判成 `failed`（"server restarted before the task finished"）——而事实是「随服务一起停掉的」
+	 * （对应用户眼里就是 `killed`）。关服过程中的 `onChange` / `onTerminal` 一律不外发（会话正在拆）。
+	 */
 	async dispose(): Promise<void> {
 		this.disposed = true;
 		this.stopTicker();
+		const records = [...this.tasks.values()];
+		// 先给「随服务一起停」盖章（`stop()` 里就是这一句），再收进程树。顺序不能反：树一收，
+		// `close` 就会带着 exit code 先 `finalize` 成 failed/completed —— 那时真值已经被写定了。
+		// 已经退出过（`exit` 到了、`close` 还没来）的不盖章：真实退出码才是真值。
+		for (const record of records) {
+			if (record.snapshot.status !== "running" || record.exitedAt !== undefined) continue;
+			record.killReason ??= "killed";
+		}
 		const stops: Promise<unknown>[] = [];
-		for (const record of this.tasks.values()) {
+		for (const record of records) {
 			if ((record.snapshot.pid ?? 0) > 1 && record.stop) stops.push(record.stop().catch(() => false));
 		}
 		await Promise.allSettled(stops);
+		for (const record of records) {
+			if (record.snapshot.status !== "running") continue;
+			// 树没走干净（极端情况）也在这里强制收场：关服不把进程树和「转圈的行」留给下一次启动。
+			this.finalize(record, this.statusForClose(record, record.exitCode ?? null), {
+				exitCode: record.exitCode ?? null,
+				signal: record.exitSignal ?? null,
+			});
+		}
+		// 收场要先 flush 日志流再排 metadata（`finalized` → `writeChain`），否则「终态已写」只是一句口号。
+		await Promise.allSettled(records.map((record) => record.finalized ?? Promise.resolve()));
 		// 排队中的 metadata 写也要落完：关服不该留下「上一次运行」和磁盘不一致的尾巴。
-		await Promise.allSettled([...this.tasks.values()].map((record) => record.writeChain ?? Promise.resolve()));
+		await Promise.allSettled(records.map((record) => record.writeChain ?? Promise.resolve()));
 	}
 
 	// ── 内部 ────────────────────────────────────────────────────────────────
@@ -650,6 +682,11 @@ export class BgTaskRegistry {
 		const snapshot = record.snapshot;
 		if (isTerminalStatus(snapshot.status) || record.closing) return;
 		record.closing = true;
+		// 收场完成信号（`done()` 里 release）：先声明再赋值，`done` 可能在同步路径上就跑到。
+		let release: (() => void) | undefined;
+		record.finalized = new Promise<void>((resolve) => {
+			release = resolve;
+		});
 		// 收场行必须在把状态改成终态**之前**写进日志（`writeOutput` 会拒绝终态后的写入）。
 		this.writeOutput(
 			record,
@@ -683,6 +720,10 @@ export class BgTaskRegistry {
 					wake(this.copy(record));
 				} catch {}
 			}
+			// 收场已落到终态、最后一笔 metadata 已排队（`dispose()` 靠这个等落盘）。
+			release?.();
+			// 关服收场：只把真值写上盘，不再对外回调（会话/通道正在拆，通知没人接）。
+			if (this.disposed) return;
 			// 前台等待任务面板看不见，也不报终态：结果已经/将要随那次工具调用返回，推帧与通知都是噪声。
 			// 真转后台的任务在 `promote()` 里清掉这个标记，此后推帧与终态通知照旧（含「等待期间就已退出」的补发）。
 			if (snapshot.foreground === true) return;

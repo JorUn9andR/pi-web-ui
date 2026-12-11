@@ -450,6 +450,7 @@ export function assembleClient(ctx: ClientAssemblyContext): {
 		sandbox: options.sandbox,
 		workspaceHost: options.workspaceHost,
 		nativeCli: options.nativeCli,
+		terminalBash: options.terminalBash,
 		bots: options.bots,
 		chatMode: options.chatMode,
 		// 会话级权限预设 / 模式开关的转录面（`permission/preset`、`plan/mode` 条目）：与 `chatMode` 同一棵树。

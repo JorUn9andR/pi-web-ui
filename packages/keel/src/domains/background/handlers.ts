@@ -27,12 +27,11 @@ export interface BackgroundHandlersOptions {
 /** 后台任务面的 8 个 handler：签名与 `DispatchSession` 的同名成员一致（契约里都是可选成员）。 */
 export interface BackgroundHandlers {
 	listBgServers(): Promise<void>;
-	killBackgroundServer(port?: number, taskId?: string): Promise<boolean>;
+	killBackgroundServer(taskId?: string): Promise<boolean>;
 	killAllBackgroundServers(): Promise<string[]>;
 	startBgScript(script: string, cwd?: string): void;
 	restartBgJob(taskId: string): void;
-	setBackgroundKeep(port: number, keep: boolean): boolean;
-	cleanBackgroundLeftovers(minutesOverride?: number): Promise<number[]>;
+	cleanBackgroundLeftovers(minutesOverride?: number): Promise<string[]>;
 	abortBash(conversationId?: string): Promise<void>;
 	/** 后台任务终态 / 进度：落进原对话的转录（面板从转录派生，notice 帧它看不见）。 */
 	noteStructured(
@@ -60,8 +59,7 @@ export function createBackgroundHandlers(options: BackgroundHandlersOptions): Ba
 		listBgServers: () => port("listBgServers").listBgServers(),
 
 		// `job:` 前缀 / 插件任务 / 端口三条分支在宿主里按老顺序判：前缀常量是宿主单源，内核不解析。
-		killBackgroundServer: (p: number | undefined, taskId?: string) =>
-			port("killBackgroundServer").killBackgroundServer(p, taskId),
+		killBackgroundServer: (taskId?: string) => port("killBackgroundServer").killBackgroundServer(taskId),
 		killAllBackgroundServers: () => port("killAllBackgroundServers").killAllBackgroundServers(),
 
 		// 两个同步成员写成方法体：端口解析发生在**调用时**（写成 async 就变 rejected promise，注册表口径就变了）。
@@ -71,7 +69,6 @@ export function createBackgroundHandlers(options: BackgroundHandlersOptions): Ba
 		restartBgJob(taskId: string): void {
 			port("restartBgJob").restartBgJob(taskId);
 		},
-		setBackgroundKeep: (p: number, keep: boolean) => port("setBackgroundKeep").setBackgroundKeep(p, keep),
 		cleanBackgroundLeftovers: (minutesOverride?: number) =>
 			port("cleanBackgroundLeftovers").cleanBackgroundLeftovers(minutesOverride),
 

@@ -246,11 +246,11 @@ describe("后台任务面板里的对话任务", () => {
 });
 
 describe("同一个任务只画一行（转录段 + 注册表帧不再重复）", () => {
-	it("转录里已有的 job 不再出现在 servers 段；端口行照旧", () => {
+	it("转录里已有的 job 不再出现在 servers 段", () => {
 		const container = document.createElement("div");
 		document.body.appendChild(container);
 		const root = createRoot(container);
-		// TASKS 有两条（b1a2b3c4 运行中 / c5d6e7f8 失败），servers 把同样两条又发了一遍 + 一条端口行。
+		// TASKS 有两条（b1a2b3c4 运行中 / c5d6e7f8 失败），servers 把同样两条又发了一遍 + 一条插件行。
 		const servers = [
 			{
 				kind: "job",
@@ -261,7 +261,7 @@ describe("同一个任务只画一行（转录段 + 注册表帧不再重复）"
 				since: 1_000,
 			},
 			{ kind: "job", taskId: "job:c5d6e7f8", name: "run tests", command: "npm test", status: "failed", since: 1_500 },
-			{ kind: "port", port: 3000, pid: 999, since: 900 },
+			{ kind: "plugin", taskId: "notes-sync", plugin: "notes", status: "watching", since: 900 },
 		];
 		act(() => {
 			root.render(
@@ -274,9 +274,9 @@ describe("同一个任务只画一行（转录段 + 注册表帧不再重复）"
 		});
 		try {
 			const cards = document.body.querySelectorAll(".bg-task-run-card");
-			// 2 条转录行 + 1 条端口行（两条重复的 job 行被滤掉）。
+			// 2 条转录行 + 1 条插件行（两条重复的 job 行被滤掉）。
 			expect(cards).toHaveLength(3);
-			expect(document.body.textContent).toContain(":3000");
+			expect(document.body.textContent).toContain("notes");
 		} finally {
 			act(() => root.unmount());
 			container.remove();

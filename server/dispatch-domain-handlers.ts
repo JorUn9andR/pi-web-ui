@@ -212,7 +212,7 @@ export function handleScmMessage(msg: ClientMessage, cs: DispatchSession, send: 
 export function handleBgServerMessage(msg: ClientMessage, cs: DispatchSession): boolean {
 	switch (msg.type) {
 		case "kill_background_server":
-			void cs.killBackgroundServer(msg.port, msg.taskId);
+			void cs.killBackgroundServer(msg.taskId);
 			return true;
 		case "kill_background_servers":
 			void cs.killAllBackgroundServers();
@@ -228,9 +228,6 @@ export function handleBgServerMessage(msg: ClientMessage, cs: DispatchSession): 
 			return true;
 		case "restart_bg_job":
 			cs.restartBgJob?.(msg.taskId);
-			return true;
-		case "set_bg_keep":
-			cs.setBackgroundKeep(msg.port, msg.keep);
 			return true;
 		case "clean_bg_leftovers":
 			void cs.cleanBackgroundLeftovers((msg as { minutes?: number }).minutes);

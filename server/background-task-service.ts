@@ -6,23 +6,17 @@ import {
 	jobStartNotice,
 	type BgJobNotice,
 } from "../packages/keel/src/bg-job-notice.js";
-import {
-	ClientJobs,
-	JOB_TASK_PREFIX,
-	backgroundTaskHost,
-	toJobSnapshot,
-	type JobSnapshotCompat,
-} from "./bg-tasks/index.js";
+import { ClientJobs, JOB_TASK_PREFIX, backgroundTaskHost, type BgTaskSnapshot } from "./bg-tasks/index.js";
 import { buildProjectScriptsFrame, resolveProjectScripts } from "./project-scripts.js";
 import type { BgJobRow, ClientMessage, ServerMessage } from "./protocol.js";
 
 /**
- * 后台 job 在面板里的统一形状；端口行与插件行仍由各引擎的端口追踪器补充。
+ * 后台 job 在面板里的统一形状（插件行由各引擎的插件 sink 补充）。
  *
  * **不要在这里另写字段映射**：投影单源是 `packages/keel/src/bg-job-row.ts`（内核与宿主共用），
  * 这里只是给宿主侧留一个熟悉的旧名字。
  */
-export function backgroundJobRow(job: JobSnapshotCompat): BgJobRow {
+export function backgroundJobRow(job: BgTaskSnapshot): BgJobRow {
 	return bgJobRow(job);
 }
 
@@ -111,10 +105,10 @@ export class BackgroundTaskService implements BackgroundPanelTasks {
 			onChange: () => this.refreshAll(),
 			// 终态 / 进度只报给发起它的那个客户端（`clientId` 由注册表记在快照上）。
 			onTerminal: (task, tail) => {
-				if (task.clientId) this.notifyExit(task.clientId, { ...toJobSnapshot(task), tail });
+				if (task.clientId) this.notifyExit(task.clientId, task, tail);
 			},
 			onProgress: (task, tail) => {
-				if (task.clientId) this.notifyProgress(task.clientId, { ...toJobSnapshot(task), tail });
+				if (task.clientId) this.notifyProgress(task.clientId, task, tail);
 			},
 		});
 		// 身份两边都归一：任务身上的 `clientId` 可能是过户前的老 id，视图这边是活的那个。
@@ -230,11 +224,11 @@ export class BackgroundTaskService implements BackgroundPanelTasks {
 		}
 		void (async () => {
 			try {
-				if (snapshot.state === "running") await jobs.killAndWait(snapshot.id);
+				if (snapshot.status === "running") await jobs.killAndWait(snapshot.id);
 				const restarted = jobs.start({
 					command: snapshot.command,
 					cwd: snapshot.cwd,
-					label: snapshot.label,
+					label: snapshot.name,
 					...(snapshot.timeoutSec ? { timeoutSec: snapshot.timeoutSec } : {}),
 					...(snapshot.notificationTimeoutSec ? { notificationTimeoutSec: snapshot.notificationTimeoutSec } : {}),
 					origin: snapshot.origin ?? this.options.getSession(clientId)?.activeConversationId?.(),
@@ -356,7 +350,7 @@ export class BackgroundTaskService implements BackgroundPanelTasks {
 		this.options.getSession(this.resolveClientId(clientId))?.emitNotice(level, text, textEn);
 	}
 
-	private notifyExit(clientId: string, job: JobSnapshotCompat): void {
+	private notifyExit(clientId: string, job: BgTaskSnapshot, tail?: string): void {
 		const targetId = this.resolveClientId(clientId);
 		const reason = job.reason ?? "exit";
 		this.notice(
@@ -365,19 +359,19 @@ export class BackgroundTaskService implements BackgroundPanelTasks {
 			`后台任务 ${job.id} 已结束（${reason}，退出码 ${job.exitCode ?? "null"}）：${job.command}`,
 			`Background job ${job.id} finished (${reason}, exit=${job.exitCode ?? "null"}): ${job.command}`,
 		);
-		this.noteTranscript(job, jobExitNotice(job, job.tail));
+		this.noteTranscript(job, jobExitNotice(job, tail));
 	}
 
-	private notifyProgress(clientId: string, job: JobSnapshotCompat): void {
+	private notifyProgress(clientId: string, job: BgTaskSnapshot, tail?: string): void {
 		const targetId = this.resolveClientId(clientId);
-		const elapsed = Math.max(1, Math.round((Date.now() - job.since) / 1000));
+		const elapsed = Math.max(1, Math.round((Date.now() - job.startTime) / 1000));
 		this.notice(
 			targetId,
 			"info",
 			`后台任务 ${job.id} 已运行 ${elapsed} 秒：${job.command}`,
 			`Background job ${job.id} has been running for ${elapsed}s: ${job.command}`,
 		);
-		this.noteTranscript(job, jobProgressNotice(job, elapsed, job.tail));
+		this.noteTranscript(job, jobProgressNotice(job, elapsed, tail));
 	}
 
 	/**
@@ -387,7 +381,7 @@ export class BackgroundTaskService implements BackgroundPanelTasks {
 	 * 于是任务永远停在 running。所以终态/进度必须是一条带 `details.job` 的 custom 消息。
 	 * 引擎不支持结构化旁述（`noteStructured` 缺省）时只发 notice，不假装成功。
 	 */
-	private noteTranscript(job: JobSnapshotCompat, notice: BgJobNotice): void {
+	private noteTranscript(job: BgTaskSnapshot, notice: BgJobNotice): void {
 		const origin = job.origin;
 		if (!origin) return;
 		const targetId = this.resolveClientId(job.clientId ?? "");

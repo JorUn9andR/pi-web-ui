@@ -66,28 +66,21 @@ describe("后台任务模块接线", () => {
 		expect(index).toMatch(/await disposeBackgroundTaskHost\(\)/);
 	});
 
-	it("迁移壳 CompatJobRegistry 方法面完整（切换 bash 时形状不用再想）", () => {
-		const index = source("index.ts");
-		expect(index).toContain("export class CompatJobRegistry");
-		for (const method of [
-			"start(",
-			"list(",
-			"get(",
-			"tail(",
-			"readNew(",
-			"awaitFirstOutput(",
-			"awaitCompletionOrTimeout(",
-			"kill(",
-			"killAndWait(",
-			"killAll(",
-			"dispose(",
-		]) {
-			expect(index, `CompatJobRegistry 缺 ${method}`).toContain(method);
-		}
-		// 快照形状必须还是旧名字（state/logPath/since），否则调用方得跟着改（映射单源在 client.ts）。
-		for (const field of ["state:", "logPath:", "since:"]) {
-			expect(codeOf(source("client.ts"))).toContain(field);
-		}
+	it("没有「兼容快照」这种东西：视图直接吃注册表快照，旧名字只在 toJobInfo 里翻一次", () => {
+		// 曾经的 `JobSnapshotCompat`（state/label/since/logPath）把 failed/killed 压成 exited，
+		// 下游只能靠 error 文案反解原因。删掉后守住两条：模块里不再有兼容壳 / 兼容类型；
+		// 旧字段名只允许出现在内核边界的 `toJobInfo`（一次翻译）。
+		// 断言代码（去注释）里不再有那一层：文件头可以讲「以前那一层」，但不能真把它声明回来。
+		const all = ["index.ts", "port.ts", "client.ts", "tool-face.ts", "types.ts"]
+			.map((f) => codeOf(source(f)))
+			.join("\n");
+		expect(all).not.toMatch(/\b(?:JobSnapshotCompat|CompatJobRegistry)\b/);
+		const client = codeOf(source("client.ts"));
+		expect(client).toContain("export function toJobInfo");
+		// `reason` 是事实字段，不许再从 error 文案反解（措辞一改就静默失效）。
+		expect(client).not.toMatch(/startsWith\(["']timeout after/);
+		// 视图面不再做快照转换：给出去的就是注册表那一份。
+		expect(client).not.toContain("toJobSnapshot");
 	});
 
 	it("metadata 的版本判定只走 versioned-doc（不在模块里手写一份读写）", () => {
@@ -169,7 +162,7 @@ describe("旧 JobRegistry 已退役（统一到 server/bg-tasks/）", () => {
 		expect(universal).not.toContain("as unknown as import(");
 	});
 
-	it("面板装配只有一处（BgServerTracker 只在 background-panel.ts 里 new）", () => {
+	it("面板装配只有一处（BackgroundRows 只在 background-panel.ts 里 new）", () => {
 		const offenders: string[] = [];
 		const walk = (dir: string): void => {
 			for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -181,11 +174,11 @@ describe("旧 JobRegistry 已退役（统一到 server/bg-tasks/）", () => {
 				}
 				if (!entry.name.endsWith(".ts") || entry.name === "background-panel.ts") continue;
 				const code = codeOf(readFileSync(path, "utf8"));
-				if (/new BgServerTracker\(/.test(code)) offenders.push(path.slice(ROOT.length));
+				if (/new BackgroundRows\(/.test(code)) offenders.push(path.slice(ROOT.length));
 			}
 		};
 		walk(join(ROOT, "server"));
-		expect(offenders, "端口行装配应该只在 server/background-panel.ts 里做一次").toEqual([]);
+		expect(offenders, "面板装配应该只在 server/background-panel.ts 里做一次").toEqual([]);
 	});
 
 	it("任务目录不再出现 <dataDir>/jobs（旧落点只剩 bg-tasks）", () => {

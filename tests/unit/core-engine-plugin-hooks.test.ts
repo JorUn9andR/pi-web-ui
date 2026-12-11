@@ -59,7 +59,6 @@ function fakeBackground(): BackgroundPort & { refreshes: number } {
 		killAllBackgroundServers: async () => [],
 		startBgScript: () => {},
 		restartBgJob: () => {},
-		setBackgroundKeep: () => true,
 		cleanBackgroundLeftovers: async () => [],
 	};
 	return port;

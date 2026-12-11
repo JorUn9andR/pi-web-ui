@@ -88,6 +88,11 @@ export interface CoreEngineOptions extends HostFaceFactories {
 		cwd: () => string;
 		lang: () => ServerLang;
 	}) => TerminalManagerLike;
+	/**
+	 * 终端接管 bash 的宿主工厂（`server/terminals.ts` 的 `makeTerminalBashTool`）：
+	 * 设置 `terminalBash` 开着时 bash 换成可见终端实现；缺省 = 只有 SDK 原生 bash。
+	 */
+	terminalBash?: import("../contracts/terminal-bash.js").TerminalBashFactory;
 	/** 自定义命令文件的路径解析（远程工作区落会话目录）；缺省由运行时拼本地路径。 */
 	commandsPathOf?: (workspaceRoot: string) => string;
 	/** 目标运行面工厂（宿主实现 `server/core-goal-run-adapter.ts`）；缺省 = 未接（三个 handler 同步抛）。 */

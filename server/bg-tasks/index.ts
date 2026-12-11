@@ -12,8 +12,8 @@
  * durable.ts  <dataDir>/bg-tasks 落盘：metadata 走 versioned-doc，输出按字节窗口读
  * registry.ts BgTaskRegistry：起停 / 超时 / 看门狗 / 终态保留 / 重启对账
  * host.ts     宿主单例 + <dataDir>/bg-tasks 目录单源
- * port.ts     调用面（旧 JobRegistry 形状）+ JOB_TASK_PREFIX 转出
- * client.ts   ClientJobs：共享注册表上的按客户端视图
+ * port.ts     调用面（`BackgroundJobsPort`）+ 起任务入参 `JobRegistrySpec` + JOB_TASK_PREFIX 转出
+ * client.ts   ClientJobs：共享注册表上的按客户端视图 + 内核边界翻译 `toJobInfo`
  * tool-face.ts bg_task 工具面：前缀剥离 + list/status/input/kill 的唯一翻译（两个引擎共用）
  * ```
  *
@@ -39,100 +39,7 @@ export {
 	disposeBackgroundTaskHost,
 	resetBackgroundTaskHostForTests,
 } from "./host.js";
-export { ClientJobs, toJobSnapshot } from "./client.js";
+export { ClientJobs, toJobInfo, toJobSpec } from "./client.js";
 export { backgroundToolFace, cleanJobId } from "./tool-face.js";
 export type { BackgroundToolFace, JobKillResult, JobStatusResult } from "./tool-face.js";
-export type { BackgroundJobsPort, JobRegistrySpec, JobSnapshotCompat } from "./port.js";
-
-import { join } from "node:path";
-import { ClientJobs, toJobSnapshot } from "./client.js";
-import type { BackgroundJobsPort, JobRegistrySpec, JobSnapshotCompat } from "./port.js";
-import { BgTaskRegistry } from "./registry.js";
-
-export interface JobRegistryCompatOptions {
-	/** 任务目录（默认 `<dataDir>/bg-tasks`）。 */
-	logDir?: () => string;
-	onChange?: () => void;
-	/** 任务结束（正常退出 / 超时 / 被杀 / 起不来）。 */
-	onExit?: (job: JobSnapshotCompat) => void;
-	/** 运行满 `notificationTimeoutSec` 仍未结束时触发一次（不杀进程）。 */
-	onNotify?: (job: JobSnapshotCompat) => void;
-}
-
-/**
- * `JobRegistry` 的**逐字兼容壳**：方法名、参数、快照形状都不变，内部换成 `BgTaskRegistry`。
- * 它自己持有一份注册表（测试 / 单实例场景）；宿主里请用 `backgroundTaskHost(dataDir)` 单例
- * 加 `new ClientJobs(registry, clientId)`。
- */
-export class CompatJobRegistry implements BackgroundJobsPort {
-	private readonly registry: BgTaskRegistry;
-	private readonly view: ClientJobs;
-
-	constructor(opts: JobRegistryCompatOptions = {}) {
-		const dir = opts.logDir ?? (() => join(process.cwd(), ".safe-exec", "jobs"));
-		this.registry = new BgTaskRegistry({
-			dir,
-			...(opts.onChange ? { onChange: opts.onChange } : {}),
-			...(opts.onExit ? { onTerminal: (task, tail) => opts.onExit?.({ ...toJobSnapshot(task), tail }) } : {}),
-			...(opts.onNotify ? { onProgress: (task, tail) => opts.onNotify?.({ ...toJobSnapshot(task), tail }) } : {}),
-		});
-		this.view = new ClientJobs(this.registry);
-	}
-
-	start(spec: JobRegistrySpec): JobSnapshotCompat {
-		return this.view.start(spec);
-	}
-	list(): JobSnapshotCompat[] {
-		return this.view.list();
-	}
-	listAll(): JobSnapshotCompat[] {
-		return this.view.listAll();
-	}
-	get(id: string): JobSnapshotCompat | undefined {
-		return this.view.get(id);
-	}
-	tail(id: string, lines?: number): string {
-		return this.view.tail(id, lines);
-	}
-	readNew(id: string, opts: { advance?: boolean; consumer?: string } = {}): string {
-		return this.view.readNew(id, opts);
-	}
-	writeInput(id: string, input: string): { ok: boolean; error?: string } {
-		return this.view.writeInput(id, input);
-	}
-	async awaitFirstOutput(id: string, ms?: number): Promise<string> {
-		return await this.view.awaitFirstOutput(id, ms);
-	}
-	async awaitCompletionOrTimeout(
-		id: string,
-		waitMs: number,
-		signal?: AbortSignal,
-	): Promise<{ completed: boolean; snapshot?: JobSnapshotCompat; tail: string }> {
-		return await this.view.awaitCompletionOrTimeout(id, waitMs, signal);
-	}
-	async runJobWithWait(
-		spec: JobRegistrySpec,
-		waitMs: number,
-		signal?: AbortSignal,
-	): Promise<{ completed: boolean; job: JobSnapshotCompat; output: string }> {
-		return await this.view.runJobWithWait(spec, waitMs, signal);
-	}
-	kill(id: string): boolean {
-		return this.view.kill(id);
-	}
-	forget(id: string): boolean {
-		return this.view.forget(id);
-	}
-	pruneTerminalOlderThan(olderThanMs: number, opts?: { now?: number }): string[] {
-		return this.view.pruneTerminalOlderThan(olderThanMs, opts);
-	}
-	async killAndWait(id: string, timeoutMs?: number): Promise<{ ok: boolean; exited: boolean; timedOut: boolean }> {
-		return await this.view.killAndWait(id, timeoutMs);
-	}
-	killAll(): string[] {
-		return this.view.killAll();
-	}
-	async dispose(): Promise<void> {
-		await this.registry.dispose();
-	}
-}
+export type { BackgroundJobsPort, JobRegistrySpec } from "./port.js";

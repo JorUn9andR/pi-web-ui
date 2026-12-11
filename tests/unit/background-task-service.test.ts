@@ -28,7 +28,7 @@ const h = vi.hoisted(() => ({
  */
 vi.mock("../../server/bg-tasks/index.js", () => ({
 	JOB_TASK_PREFIX: "job:",
-	toJobSnapshot: (task: any) => task,
+	toJobInfo: (task: any) => task,
 	backgroundTaskHost: (_dataDir: string, hooks: any) => {
 		h.hostCalls++;
 		h.hostHooks = hooks;
@@ -175,15 +175,18 @@ describe("引擎无关的后台任务宿主服务", () => {
 			id: "j1",
 			pid: 42,
 			command: "npm run dev",
-			label: "dev",
+			name: "dev",
 			cwd: dir,
 			origin: "conv-1",
-			since: 1,
-			logPath: "/tmp/j1.log",
-			state: "running",
+			startTime: 1,
+			outputPath: "/tmp/j1.log",
+			metadataPath: "/tmp/j1.json",
+			status: "running",
 			exitCode: null,
-			// 重启要复原同一条 spec：硬超时/进度提醒跟着快照走（以前重起就变「不限时」）。
+			notified: false,
+			bytesWritten: 0,
 			timeoutSec: 12,
+			// 重启要复原同一条 spec：硬超时/进度提醒跟着快照走（以前重起就变「不限时」）。
 			notificationTimeoutSec: 30,
 		};
 		expect(
@@ -224,23 +227,27 @@ describe("引擎无关的后台任务宿主服务", () => {
 		expect(h.killAndWait).toEqual([]);
 	});
 
-	it("非 job 停止请求交回引擎端口追踪器", () => {
-		expect(
-			handleHostBackgroundTaskMessage({ type: "kill_background_server", port: 5173 }, "client-1", () => {}, service),
-		).toBe(false);
+	it("没有 taskId 的停止请求不归宿主（交给引擎侧）", () => {
+		expect(handleHostBackgroundTaskMessage({ type: "kill_background_server" }, "client-1", () => {}, service)).toBe(
+			false,
+		);
 	});
 
 	it("job 行形状只有一份实现", () => {
 		expect(
 			backgroundJobRow({
 				id: "j1",
-				pid: 42,
+				name: "dev",
 				command: "npm run dev",
-				label: "dev",
+				status: "running",
 				cwd: dir,
-				since: 1,
-				logPath: "/tmp/j1.log",
-				state: "running",
+				outputPath: "/tmp/j1.log",
+				metadataPath: "/tmp/j1.json",
+				pid: 42,
+				startTime: 1,
+				notified: false,
+				bytesWritten: 0,
+				timeoutSec: 0,
 				exitCode: null,
 			}),
 		).toEqual({

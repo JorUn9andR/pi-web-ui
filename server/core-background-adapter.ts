@@ -1,7 +1,7 @@
 import type { BackgroundPort } from "../packages/keel/src/contracts/background.js";
 import { createBackgroundPanel } from "./background-panel.js";
 import type { BackgroundPanelTasks } from "./background-task-service.js";
-import { JOB_TASK_PREFIX, backgroundToolFace, type BackgroundJobsPort } from "./bg-tasks/index.js";
+import { JOB_TASK_PREFIX, backgroundToolFace, toJobInfo, type BackgroundJobsPort } from "./bg-tasks/index.js";
 import type { BgServer, ServerMessage } from "./protocol.js";
 
 /** 宿主实现 `BackgroundPort` 时要拼的几块现成东西：本客户端的帧出口 + 老实现里现取的那几个值。 */
@@ -80,17 +80,20 @@ export function createCoreBackground(options: CoreBackgroundSinks): BackgroundPo
 		flushSnapshot: () => options.flushSnapshot(),
 		isDisposed: () => options.isDisposed(),
 		cleanupMinutes: () => options.cleanupMinutes(),
-		workspaceCwd: () => options.getCwd(),
 		...(options.pluginTasks ? { pluginTasks: () => options.pluginTasks?.() ?? [] } : {}),
 	});
 
 	return {
 		refreshBgTasks: () => panel.push(),
 
-		listBgServers: () => panel.listAndPush(),
+		// 端口扫描已下线：`listBgServers` 与 `refreshBgTasks` 现在是同一件事（都只重投影一帧）。
+		// 名字保留是因为它是 wire / `DispatchSession` 的既有成员，改签名会把影响面扩大到所有引擎。
+		async listBgServers(): Promise<void> {
+			panel.push();
+		},
 
-		async killBackgroundServer(port: number | undefined, taskId?: string): Promise<boolean> {
-			// 三条分支的顺序就是老实现的判定顺序：`job:` 前缀 → 插件常驻任务 → 只有端口。
+		async killBackgroundServer(taskId?: string): Promise<boolean> {
+			// 两条分支：`job:` 前缀 → 插件常驻任务（端口行已删除）。
 			if (taskId?.startsWith(JOB_TASK_PREFIX)) {
 				const ok = await tasks.killJob(clientId, taskId);
 				panel.push();
@@ -116,8 +119,7 @@ export function createCoreBackground(options: CoreBackgroundSinks): BackgroundPo
 				options.flushSnapshot();
 				return ok;
 			}
-			if (typeof port !== "number") return false;
-			return panel.killOne(port);
+			return false;
 		},
 
 		killAllBackgroundServers: () => panel.killAll(),
@@ -127,19 +129,22 @@ export function createCoreBackground(options: CoreBackgroundSinks): BackgroundPo
 
 		restartBgJob: (taskId: string) => tasks.restartJob(clientId, taskId),
 
-		setBackgroundKeep: (port: number, keep: boolean) => panel.setKeep(port, keep),
-
 		cleanBackgroundLeftovers: (minutesOverride?: number) => panel.clean(minutesOverride),
 
 		async startJob(spec) {
 			const job = jobs.start(spec);
 			const head = await jobs.awaitFirstOutput(job.id);
-			return { ...job, head };
+			// 首屏等待期间进程可能已经退出（起不来的命令 / 秒退的命令）：以**此刻**的真值为准。
+			// 拿启动瞬间的 running 快照去拼工具回执与面板行，就会对着一条已经不存在的任务写
+			// "Started in the background… you will be notified"。
+			return { ...toJobInfo(jobs.get(job.id) ?? job), head };
 		},
 
 		async runJobWithWait({ waitMs, signal, ...spec }) {
 			// 语义全在视图层（`ClientJobs.runJobWithWait`）：等完了的命令不该沉淀成后台任务行。
-			return await jobs.runJobWithWait(spec, waitMs, signal);
+			// 快照 → 内核契约的字段翻译只在 `toJobInfo` 一处（与 `startJob` / `bg_task` 同一份）。
+			const res = await jobs.runJobWithWait(spec, waitMs, signal);
+			return { ...res, job: toJobInfo(res.job) };
 		},
 
 		listJobs: () => toolFace.listJobs(),

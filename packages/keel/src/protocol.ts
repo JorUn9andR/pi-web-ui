@@ -1299,7 +1299,7 @@ export type ClientMessage =
 	| { type: "abort" }
 	| { type: "abort_bash"; conversationId?: string }
 	| { type: "retry_last" }
-	| { type: "kill_background_server"; port?: number; taskId?: string }
+	| { type: "kill_background_server"; taskId?: string }
 	/**
 	 * 清掉一条**已结束**的后台任务记录（面板上的「清除」）：不杀进程（早就没了），只是不再回看。
 	 * 运行中的行走 `kill_background_server` —— 两件事语义不同，别合并成一个消息。
@@ -1310,7 +1310,6 @@ export type ClientMessage =
 	| { type: "project_scripts"; cwd?: string }
 	| { type: "start_bg_script"; script: string; cwd?: string }
 	| { type: "restart_bg_job"; taskId: string }
-	| { type: "set_bg_keep"; port: number; keep: boolean }
 	| { type: "clean_bg_leftovers"; minutes?: number }
 	| { type: "search_files"; reqId: number; query: string; scope?: string }
 	| { type: "search_sessions"; reqId: number; query: string }

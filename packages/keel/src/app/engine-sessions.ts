@@ -19,6 +19,7 @@ import { wrapPatchToolWithPermission, type AskApprovalFn, type ToolGuardHook } f
 import { approvalSuppressionReason } from "../tool-approval.js";
 import { LOAD_TOOLS_TOOL_NAME } from "../tool-names.js";
 import type { BashKills } from "../domains/background/index.js";
+import { terminalBashOption } from "./terminal-bash-wiring.js";
 import { gateConversationPreset } from "./preset-handlers.js";
 import { subscribePluginSessionEvents } from "./plugin-engine-hooks.js";
 import { bindSessionFileWithNotice, subscribeSessionCompactionAndRetry } from "./session-compaction.js";
@@ -353,6 +354,8 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 							background: () => deps.getFaces().background,
 							guard: deps.toolGuard,
 							askApproval: askApprovalFor(conv),
+							// 终端接管 bash：宿主工厂返回实现就替换内置 bash（见 `terminal-bash-wiring.ts`）。
+							...terminalBashOption(deps, conv, resolveWorkspaceSessionDir(deps.stateStore.dataDir, conv.meta.cwd)),
 						}),
 						makeBgTaskTool({ background: () => deps.getFaces().background, conversation: () => conv.id }),
 						/**

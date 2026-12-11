@@ -17,13 +17,13 @@ function fakeBackground(overrides: Partial<BackgroundPort> = {}): { port: Backgr
 		listBgServers: async () => {
 			calls.push(["listBgServers"]);
 		},
-		killBackgroundServer: async (p: number | undefined, taskId?: string) => {
-			calls.push(["killBackgroundServer", p, taskId]);
+		killBackgroundServer: async (taskId?: string) => {
+			calls.push(["killBackgroundServer", taskId]);
 			return true;
 		},
 		killAllBackgroundServers: async () => {
 			calls.push(["killAllBackgroundServers"]);
-			return ["3000", "job:j1"];
+			return ["job:j1"];
 		},
 		startBgScript: (script: string, cwd?: string) => {
 			calls.push(["startBgScript", script, cwd]);
@@ -31,13 +31,9 @@ function fakeBackground(overrides: Partial<BackgroundPort> = {}): { port: Backgr
 		restartBgJob: (taskId: string) => {
 			calls.push(["restartBgJob", taskId]);
 		},
-		setBackgroundKeep: (p: number, keep: boolean) => {
-			calls.push(["setBackgroundKeep", p, keep]);
-			return keep;
-		},
 		cleanBackgroundLeftovers: async (minutesOverride?: number) => {
 			calls.push(["cleanBackgroundLeftovers", minutesOverride]);
-			return [3000];
+			return ["job:j1"];
 		},
 		...overrides,
 	};
@@ -46,24 +42,17 @@ function fakeBackground(overrides: Partial<BackgroundPort> = {}): { port: Backgr
 
 const cases: [string, (h: BackgroundHandlers) => unknown, Call][] = [
 	["listBgServers", (h) => h.listBgServers(), ["listBgServers"]],
-	// 三支都盖：只有端口 / job: 行的 taskId / 插件任务的 taskId —— 判别在宿主，内核按位转交不许改动。
-	["killBackgroundServer(port)", (h) => h.killBackgroundServer(3000), ["killBackgroundServer", 3000, undefined]],
-	[
-		"killBackgroundServer(taskId=job:)",
-		(h) => h.killBackgroundServer(undefined, "job:j1"),
-		["killBackgroundServer", undefined, "job:j1"],
-	],
+	// 两支都盖：`job:` 行的 taskId / 插件任务的 taskId —— 判别在宿主，内核按位转交不许改动。
+	["killBackgroundServer(taskId=job:)", (h) => h.killBackgroundServer("job:j1"), ["killBackgroundServer", "job:j1"]],
 	[
 		"killBackgroundServer(taskId=plugin)",
-		(h) => h.killBackgroundServer(undefined, "plugin-task"),
-		["killBackgroundServer", undefined, "plugin-task"],
+		(h) => h.killBackgroundServer("plugin-task"),
+		["killBackgroundServer", "plugin-task"],
 	],
 	["killAllBackgroundServers", (h) => h.killAllBackgroundServers(), ["killAllBackgroundServers"]],
 	["startBgScript(script,cwd)", (h) => h.startBgScript("dev", "/work"), ["startBgScript", "dev", "/work"]],
 	["startBgScript(script)", (h) => h.startBgScript("dev"), ["startBgScript", "dev", undefined]],
 	["restartBgJob", (h) => h.restartBgJob("job:j1"), ["restartBgJob", "job:j1"]],
-	["setBackgroundKeep(keep=true)", (h) => h.setBackgroundKeep(3000, true), ["setBackgroundKeep", 3000, true]],
-	["setBackgroundKeep(keep=false)", (h) => h.setBackgroundKeep(3000, false), ["setBackgroundKeep", 3000, false]],
 	["cleanBackgroundLeftovers(minutes)", (h) => h.cleanBackgroundLeftovers(15), ["cleanBackgroundLeftovers", 15]],
 	["cleanBackgroundLeftovers()", (h) => h.cleanBackgroundLeftovers(), ["cleanBackgroundLeftovers", undefined]],
 ];
@@ -77,13 +66,12 @@ describe("后台任务 handler（B5）· 7 个按位转发", () => {
 		});
 	}
 
-	it("返回值原样透出：是否真停了 / 停掉的行 / 是否改到 keep / 清掉的端口", async () => {
+	it("返回值原样透出：是否真停了 / 停掉的行 / 清掉的记录", async () => {
 		const { port } = fakeBackground();
 		const handlers = createBackgroundHandlers({ background: () => port });
-		await expect(handlers.killBackgroundServer(3000)).resolves.toBe(true);
-		await expect(handlers.killAllBackgroundServers()).resolves.toEqual(["3000", "job:j1"]);
-		expect(handlers.setBackgroundKeep(3000, false)).toBe(false);
-		await expect(handlers.cleanBackgroundLeftovers()).resolves.toEqual([3000]);
+		await expect(handlers.killBackgroundServer("job:j1")).resolves.toBe(true);
+		await expect(handlers.killAllBackgroundServers()).resolves.toEqual(["job:j1"]);
+		await expect(handlers.cleanBackgroundLeftovers()).resolves.toEqual(["job:j1"]);
 	});
 
 	it("端口缺省时 7 个转发成员都同步抛 CoreEngineNotReadyError（register 表口径：不能变 rejected promise）", () => {

@@ -1205,14 +1205,14 @@ app.get("/api/bg-tasks/:id/log", (req, res) => {
 			return;
 		}
 		// `pending > 0`：这一窗没读完，前端据此再拉一轮（终态也一样），别把尾巴丢掉。
-		const { text, next, pending } = readFromOffset(task.logPath, Math.floor(offset));
-		res.json({ text, next, pending, status: task.state, exitCode: task.exitCode ?? null });
+		const { text, next, pending } = readFromOffset(task.outputPath, Math.floor(offset));
+		res.json({ text, next, pending, status: task.status, exitCode: task.exitCode ?? null });
 		return;
 	}
 	const tailLines = Math.max(1, Math.min(500, Number(req.query.tail) || 120));
-	const text = readTailText(task.logPath, tailLines);
-	const next = outputSize(task.logPath);
-	res.json({ text, next, pending: 0, status: task.state, exitCode: task.exitCode ?? null });
+	const text = readTailText(task.outputPath, tailLines);
+	const next = outputSize(task.outputPath);
+	res.json({ text, next, pending: 0, status: task.status, exitCode: task.exitCode ?? null });
 });
 
 app.post("/api/bg-tasks/:id/input", (req, res) => {
@@ -2025,6 +2025,7 @@ import type { EngineId, EngineStatus } from "./protocol.js";
 
 import type { DispatchSession, EngineService } from "./engine-service.js";
 import { TerminalManager } from "./terminals.js";
+import { createCoreTerminalBash } from "./core-terminal-bash-adapter.js";
 import { imageMimeOfName } from "./text-sniff.js";
 import {
 	hasActiveSubagentRun,
@@ -2330,6 +2331,11 @@ function ensureEngine(engine: EngineId): EngineService {
 				}),
 			// 远程工作区里的内置工具要用 SSH/SFTP：传入 cwd 可能是 ssh:// URI 或含 .pi-remote-uri 的本地镜像目录。
 			terminalManager: ({ emit, cwd, lang }) => new TerminalManager(emit, cwd, lang),
+			// 终端接管 bash：设置开着时 bash 走可见终端（宿主真实现 `server/terminals.ts`）。
+			// 这段接线一度随 `agent-service` 一起丢失，设置/preset/UI 成了空开关；这里接回。
+			terminalBash: createCoreTerminalBash({
+				getSettings: (clientId) => sharedStateStore.getSettingsSnapshot(clientId),
+			}),
 			remoteOpsOf: (cwd) => createRemoteSdkOperations(cwd) ?? undefined,
 			settingsFrame: (sinks) =>
 				createCoreSettingsAdapter({
