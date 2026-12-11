@@ -20,10 +20,21 @@ export function validateScheduledCanvas(dataDir: string, task: SchedulerTask): v
 
 export async function executeScheduledCanvas(
 	dataDir: string,
-	orchestrator: Pick<CanvasOrchestrator, "runAll">,
+	orchestrator: Pick<CanvasOrchestrator, "runAll" | "stopAll">,
 	task: SchedulerTask,
+	/** `signal` = 预算到点 / 停机：画布的停止就是 `stopAll`（与人工「停止」同一支）。 */
+	opts: { signal?: AbortSignal } = {},
 ): Promise<SchedulerExecutorResult> {
 	const graphId = task.graphId ?? "";
+	const signal = opts.signal;
+	if (signal?.aborted) return { ok: false, graphId, error: "任务已中止" };
+	// 中止要真的停图：否则「超时」只是调度器自己不等了，画布还在写节点产物，下一轮又撞 already running。
+	const onAbort = (): void => {
+		try {
+			orchestrator.stopAll(graphId);
+		} catch {}
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
 	let runId: string | undefined;
 	try {
 		const graph = loadScheduledCanvas(dataDir, graphId);
@@ -41,5 +52,7 @@ export async function executeScheduledCanvas(
 		};
 	} catch (error) {
 		return { ok: false, graphId, ...(runId ? { runId } : {}), error: (error as Error).message };
+	} finally {
+		signal?.removeEventListener("abort", onAbort);
 	}
 }

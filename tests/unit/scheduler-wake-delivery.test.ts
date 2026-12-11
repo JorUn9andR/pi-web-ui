@@ -2,11 +2,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	deliverScheduledRun,
 	hasConversationAddress,
 	type SchedulerDeliveryHost,
+	type SchedulerWakeReceipt,
 } from "../../server/scheduler-delivery.js";
 import {
 	normalizeSchedulerInput,
@@ -69,6 +70,31 @@ function recorder(over: Partial<SchedulerDeliveryHost> = {}): Recorder {
 	};
 	return rec;
 }
+
+describe("投递等待有上限（不把执行器挂在一次投递上）", () => {
+	it("wake 一直没有回执：到点如实报结果未知，绝不转后台执行", async () => {
+		const rec = recorder({ wake: () => new Promise<SchedulerWakeReceipt>(() => {}) });
+		const started = Date.now();
+		const r = await deliverScheduledRun(task(), rec.host, { wakeAcceptTimeoutMs: 20 });
+		expect(Date.now() - started).toBeLessThan(1_000);
+		expect(r.ok).toBe(false);
+		expect(r.error).toContain("投递等待超时");
+		// 已经在等回执了，可能投进去了：再跑一遍后台就是同一轮跑两次。
+		expect(rec.headless).toBe(0);
+		expect(rec.wakes).toHaveLength(1);
+	});
+
+	it("预算中止（abort）同样停止等待，也不落无头", async () => {
+		const ac = new AbortController();
+		const rec = recorder({ wake: () => new Promise<SchedulerWakeReceipt>(() => {}) });
+		const pending = deliverScheduledRun(task(), rec.host, { signal: ac.signal, wakeAcceptTimeoutMs: 60_000 });
+		ac.abort();
+		const r = await pending;
+		expect(r.ok).toBe(false);
+		expect(r.error).toContain("投递等待已中止");
+		expect(rec.headless).toBe(0);
+	});
+});
 
 describe("每次运行新建对话", () => {
 	it("打开这个开关就不投旧地址：直接新建一条（地址由运行历史承载）", async () => {
@@ -280,5 +306,50 @@ describe("occurrence 对账（issues #976：终态单调、不静默重投）", 
 		expect(notices[0]?.text).toContain("run-x");
 		expect(readOccurrence()).toBeNull();
 		rmSync(dir, { recursive: true, force: true });
+	});
+
+	it("中断的那一格算已消费：catchUp=once 不会替「结果未知」重跑同一槽位（#1180）", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-06-01T08:00:00.000Z"));
+		const dir = mkdtempSync(join(tmpdir(), "sched-lost-slot-"));
+		try {
+			// 第一进程：到点触发一次，执行器永不返回（等价于进程崩在半路）。
+			const hang = new SchedulerStore(dir, { executor: () => new Promise(() => {}) });
+			await hang.upsert({
+				id: "task-lost-slot",
+				name: "对账4",
+				cwd: "/proj",
+				kind: "interval",
+				spec: String(60_000),
+				prompt: "检查",
+				conversationId: "c1",
+				catchUp: "once",
+			});
+			hang.start();
+			await vi.advanceTimersByTimeAsync(70_000);
+
+			const fired: number[] = [];
+			const reopened = new SchedulerStore(dir, {
+				executor: async () => {
+					fired.push(Date.now());
+					return { ok: true };
+				},
+			});
+			reopened.start();
+			await vi.advanceTimersByTimeAsync(10);
+
+			// 同一槽位绝不能再跑一次；相位从补记的那一格往后推一格。
+			expect(fired).toEqual([]);
+			const view = reopened.list()[0]!;
+			expect(view.history[0]?.error).toContain("结果未知");
+			expect(view.history[0]?.scheduledFor).toBe(Date.parse("2026-06-01T08:01:00.000Z"));
+			expect(view.nextFire).toBe(Date.parse("2026-06-01T08:02:00.000Z"));
+
+			reopened.stop();
+			hang.stop();
+		} finally {
+			vi.useRealTimers();
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 });

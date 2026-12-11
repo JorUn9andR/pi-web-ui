@@ -36,6 +36,11 @@ interface SchedulerPanelProps {
 	tasks: SchedulerTaskView[];
 	cwd: string;
 	models: UiVisionBridgeModel[];
+	/**
+	 * 设置面板所在页面「此刻打开的对话」：只用于「绑定到当前对话」这个显式改绑入口。
+	 * 缺省（只读视图 / 拿不到转录）就不给这个入口——没地址的改绑只会制造新的串台。
+	 */
+	activeConversation?: { conversationId: string; sessionFile: string };
 }
 
 const CRON_PRESETS: { value: string; key: string }[] = [
@@ -44,6 +49,25 @@ const CRON_PRESETS: { value: string; key: string }[] = [
 	{ value: "*/30 * * * *", key: "schedulerPresetHalfHour" },
 	{ value: "0 9 * * 1-5", key: "schedulerPresetWorkday" },
 	{ value: "0 9 * * 1", key: "schedulerPresetMonday" },
+];
+
+/** cron 时区候选（IANA）：留空 = 跟随服务器本地时区。任务已有但不在表里的时区会单独补一项。 */
+const TIMEZONE_CHOICES = [
+	"UTC",
+	"Asia/Shanghai",
+	"Asia/Hong_Kong",
+	"Asia/Taipei",
+	"Asia/Tokyo",
+	"Asia/Seoul",
+	"Asia/Singapore",
+	"Europe/London",
+	"Europe/Paris",
+	"Europe/Berlin",
+	"America/New_York",
+	"America/Chicago",
+	"America/Denver",
+	"America/Los_Angeles",
+	"Australia/Sydney",
 ];
 
 const PROMPT_TEMPLATES = [
@@ -125,6 +149,12 @@ export interface Draft {
 	catchUp: boolean;
 	/** 每次运行都新建一条对话（默认关闭 = 有就复用、没有就新建）。 */
 	newConversationPerRun: boolean;
+	/** 只触发一次（触发成功后自删；「立即运行」是彩排，不消费）。 */
+	oneShot: boolean;
+	/** cron 时区（IANA）；空串 = 跟随服务器本地时区。 */
+	timezone: string;
+	/** 材料指针：工作区相对路径（相对 cwd），每次执行时由服务端归一 + 清单化。 */
+	materials: string[];
 	/** 用哪个引擎跑（缺省 pi）。 */
 	engine: string;
 }
@@ -147,6 +177,9 @@ export function blankDraft(cwd: string): Draft {
 		botId: "",
 		catchUp: false,
 		newConversationPerRun: false,
+		oneShot: false,
+		timezone: "",
+		materials: [],
 		engine: "pi",
 	};
 }
@@ -170,6 +203,9 @@ export function draftFromTask(t: SchedulerTaskView): Draft {
 		botId: t.botId ?? "",
 		catchUp: t.catchUp === "once",
 		newConversationPerRun: t.newConversationPerRun === true,
+		oneShot: t.oneShot === true,
+		timezone: t.timezone ?? "",
+		materials: [...(t.materials ?? [])],
 		engine: t.engine || "pi",
 	};
 }
@@ -182,10 +218,7 @@ export function canSaveDraft(draft: Draft, graphs: CanvasGraphSummary[], loading
 	);
 }
 
-/** 面板会带上「每次新建对话」这个扩展字段；协议输入不为此多一行（服务端输入类型本来就有它）。 */
-export type SchedulerDraftInput = SchedulerTaskInput & { newConversationPerRun?: boolean };
-
-export function taskInputFromDraft(draft: Draft): SchedulerDraftInput {
+export function taskInputFromDraft(draft: Draft): SchedulerTaskInput {
 	return {
 		...(draft.id ? { id: draft.id } : {}),
 		target: draft.target,
@@ -199,12 +232,22 @@ export function taskInputFromDraft(draft: Draft): SchedulerDraftInput {
 				? draft.cron.trim()
 				: String(Math.max(1, Math.floor(Number(draft.intervalMinutes) || 0)) * 60000),
 		prompt: draft.prompt.trim(),
-		...(draft.target === "conversation" && draft.model.trim() ? { model: draft.model.trim() } : {}),
-		...(draft.target === "conversation" && draft.thinkingLevel.trim()
-			? { thinkingLevel: draft.thinkingLevel.trim() }
+		// 面板自己管的字段一律**显式**给值（`""` = 清空）：服务端是 patch 语义，「没给 = 不改」，
+		// 省略会让「清空 Bot / 模型」变成静默无效。画布任务没有这三个字段（模型归节点）。
+		...(draft.target === "conversation"
+			? {
+					model: draft.model.trim(),
+					thinkingLevel: draft.thinkingLevel.trim(),
+					botId: draft.botId.trim(),
+				}
 			: {}),
-		...(draft.target === "conversation" && draft.botId.trim() ? { botId: draft.botId.trim() } : {}),
 		newConversationPerRun: draft.newConversationPerRun,
+		// 一次性与 cron 时区都是**排期**的一部分（与目标无关），面板一律显式给值：
+		// 服务端是 patch 语义，「没给 = 不改」，省略会让「取消单次 / 清空时区」静默失效。
+		oneShot: draft.oneShot,
+		timezone: draft.timezone.trim(),
+		// 空数组 = 清空材料（服务端 patch：省略 = 不改）。
+		materials: draft.materials.map((ref) => ref.trim()).filter(Boolean),
 		engine: draft.engine.trim() || "pi",
 		catchUp: draft.catchUp ? "once" : "skip",
 	};
@@ -249,7 +292,31 @@ export function runOpenMessage(taskId: string, run: SchedulerRunInfo) {
 	};
 }
 
-export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
+/**
+ * 「绑定到当前对话」这条消息该不该给、带什么（空 = 不给入口）。
+ *
+ * 只接对话型、非「每次新建」的任务，且当前对话确实不是它已在用的那一份：
+ * 其余情况点了也只会得到一条「没有可改绑的任务」的回执。
+ */
+export function rebindMessage(
+	task: SchedulerTaskView,
+	active: { conversationId: string; sessionFile: string } | null | undefined,
+) {
+	const sessionFile = String(active?.sessionFile ?? "").trim();
+	if (!sessionFile) return null;
+	if ((task.target ?? (task.graphId ? "canvas" : "conversation")) !== "conversation") return null;
+	if (task.newConversationPerRun) return null;
+	if (String(task.sessionFile ?? "").trim() === sessionFile) return null;
+	const conversationId = String(active?.conversationId ?? "").trim();
+	return {
+		type: "schedule_rebind" as const,
+		id: task.id,
+		...(conversationId ? { conversationId } : {}),
+		sessionFile,
+	};
+}
+
+export function SchedulerPanel({ tasks, cwd, models, activeConversation }: SchedulerPanelProps) {
 	const t = useT();
 	const projects = useAppField("projects") ?? [];
 	// 可选执行引擎：pi 恒在（默认），其余按宿主的引擎状态列出来（未安装的也能选，运行时如实报错）。
@@ -341,162 +408,184 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 				<p className="set-hint">{t("schedulerEmpty")}</p>
 			) : (
 				<ul className="scheduler-list">
-					{tasks.map((task) => (
-						<li key={task.id} className={`scheduler-item ${task.enabled ? "" : "off"}`}>
-							<div className="scheduler-line1">
-								<span className="scheduler-name" title={task.description || task.name}>
-									{task.running ? `${t("schedulerRunning")} ` : ""}
-									{task.name}
-								</span>
-								<span className={`scheduler-badge ${task.enabled ? "on" : ""}`}>
-									{task.enabled ? t("schedulerEnabled") : t("schedulerDisabled")}
-								</span>
-								<button
-									type="button"
-									className={`set-switch ${task.enabled ? "on" : ""}`}
-									title={task.enabled ? t("schedulerDisable") : t("schedulerEnable")}
-									onClick={() => appSend({ type: "schedule_toggle", id: task.id, enabled: !task.enabled })}
-								>
-									<span className="set-switch-knob" />
-								</button>
-							</div>
-							<div className="scheduler-line2">
-								{(task.target ?? (task.graphId ? "canvas" : "conversation")) === "canvas" && (
-									<span>
-										{t("schedulerTargetCanvas")} · {task.graphId}
+					{tasks.map((task) => {
+						const rebind = rebindMessage(task, activeConversation);
+						return (
+							<li key={task.id} className={`scheduler-item ${task.enabled ? "" : "off"}`}>
+								<div className="scheduler-line1">
+									<span className="scheduler-name" title={task.description || task.name}>
+										{task.running ? `${t("schedulerRunning")} ` : ""}
+										{task.name}
 									</span>
-								)}
-								{task.botId && <span>Bot: {bots.find((b) => b.id === task.botId)?.name ?? task.botId} ·</span>}
-								<span title={task.cwd}>{task.cwd}</span>
-								<span>·</span>
-								<span title={task.kind === "cron" ? task.spec : `${task.spec} ms`}>{specSummary(task, t)}</span>
-							</div>
-							{task.materials && task.materials.length > 0 && (
-								<div className="scheduler-line2">
-									<span title={task.materials.join("\n")}>
-										{t("attachContent", { path: task.materials.join("、") })} · {task.materials.length}
+									<span className={`scheduler-badge ${task.enabled ? "on" : ""}`}>
+										{task.enabled ? t("schedulerEnabled") : t("schedulerDisabled")}
 									</span>
-								</div>
-							)}
-							<div className="scheduler-line2">
-								<span>
-									{t("schedulerNextFire")}: {task.nextFire ? formatTime(task.nextFire) : "—"}
-								</span>
-								<span>·</span>
-								<span>
-									{t("schedulerLastRun")}:{" "}
-									{task.lastRun ? (
-										<>
-											{formatTime(task.lastRun.at)} ·{" "}
-											<span className={task.lastRun.ok ? "scheduler-ok" : "scheduler-fail"}>
-												{task.lastRun.ok ? t("schedulerRunOk") : t("schedulerRunFail")}
-											</span>
-											{task.lastRun.manual ? ` · ${t("schedulerManualBadge")}` : ""}
-											{task.lastRun.error ? ` · ${task.lastRun.error}` : ""}
-										</>
-									) : (
-										t("schedulerNeverRun")
-									)}
-								</span>
-								{task.history.length > 1 && (
-									<button type="button" className="scheduler-link" onClick={() => toggleHistory(task.id)}>
-										{t("schedulerHistory")} ({task.history.length})
-									</button>
-								)}
-								{task.sessionFile && !task.newConversationPerRun && (
+									{task.oneShot && <span className="scheduler-badge">{t("schedulerOneShot")}</span>}
 									<button
 										type="button"
-										className="scheduler-link"
-										title={t("schedulerOpenConversationTip")}
-										onClick={() =>
-											appSend({
-												type: "open_scheduled_conversation",
-												taskId: task.id,
-												...(task.conversationId ? { conversationId: task.conversationId } : {}),
-												sessionFile: task.sessionFile,
-											})
-										}
+										className={`set-switch ${task.enabled ? "on" : ""}`}
+										title={task.enabled ? t("schedulerDisable") : t("schedulerEnable")}
+										onClick={() => appSend({ type: "schedule_toggle", id: task.id, enabled: !task.enabled })}
 									>
-										<FiMessageSquare /> {t("schedulerOpenConversation")}
+										<span className="set-switch-knob" />
 									</button>
+								</div>
+								<div className="scheduler-line2">
+									{(task.target ?? (task.graphId ? "canvas" : "conversation")) === "canvas" && (
+										<span>
+											{t("schedulerTargetCanvas")} · {task.graphId}
+										</span>
+									)}
+									{task.botId && <span>Bot: {bots.find((b) => b.id === task.botId)?.name ?? task.botId} ·</span>}
+									<span title={task.cwd}>{task.cwd}</span>
+									<span>·</span>
+									<span title={task.kind === "cron" ? task.spec : `${task.spec} ms`}>{specSummary(task, t)}</span>
+								</div>
+								{task.materials && task.materials.length > 0 && (
+									<div className="scheduler-line2">
+										<span title={task.materials.join("\n")}>
+											{t("schedulerMaterials")}: {task.materials.join("、")} · {task.materials.length}
+										</span>
+									</div>
 								)}
-								{viewableRun(task) && (
+								<div className="scheduler-line2">
+									<span>
+										{t("schedulerNextFire")}: {task.nextFire ? formatTime(task.nextFire) : "—"}
+									</span>
+									<span>·</span>
+									<span>
+										{t("schedulerLastRun")}:{" "}
+										{task.lastRun ? (
+											<>
+												{formatTime(task.lastRun.at)} ·{" "}
+												<span className={task.lastRun.ok ? "scheduler-ok" : "scheduler-fail"}>
+													{task.lastRun.ok
+														? task.lastRun.accepted
+															? t("schedulerRunDelivered")
+															: t("schedulerRunOk")
+														: t("schedulerRunFail")}
+												</span>
+												{task.lastRun.manual ? ` · ${t("schedulerManualBadge")}` : ""}
+												{task.lastRun.error ? ` · ${task.lastRun.error}` : ""}
+											</>
+										) : (
+											t("schedulerNeverRun")
+										)}
+									</span>
+									{task.history.length > 1 && (
+										<button type="button" className="scheduler-link" onClick={() => toggleHistory(task.id)}>
+											{t("schedulerHistory")} ({task.history.length})
+										</button>
+									)}
+									{task.sessionFile && !task.newConversationPerRun && (
+										<button
+											type="button"
+											className="scheduler-link"
+											title={t("schedulerOpenConversationTip")}
+											onClick={() =>
+												appSend({
+													type: "open_scheduled_conversation",
+													taskId: task.id,
+													...(task.conversationId ? { conversationId: task.conversationId } : {}),
+													sessionFile: task.sessionFile,
+												})
+											}
+										>
+											<FiMessageSquare /> {t("schedulerOpenConversation")}
+										</button>
+									)}
+									{viewableRun(task) && (
+										<button
+											type="button"
+											className="scheduler-link"
+											title={t("schedulerOpenConversationTip")}
+											onClick={() => {
+												const run = viewableRun(task);
+												if (run) appSend(runOpenMessage(task.id, run));
+											}}
+										>
+											<FiMessageSquare /> {t("schedulerOpenConversation")}
+										</button>
+									)}
+								</div>
+								{openHistory.has(task.id) && task.history.length > 0 && (
+									<ul className="scheduler-history">
+										{task.history.map((h, i) => (
+											<li key={`${h.at}-${i}`}>
+												{formatTime(h.at)} ·{" "}
+												<span className={h.ok ? "scheduler-ok" : "scheduler-fail"}>
+													{h.ok
+														? h.accepted
+															? t("schedulerRunDelivered")
+															: t("schedulerRunOk")
+														: t("schedulerRunFail")}
+												</span>
+												{` · ${(h.durationMs / 1000).toFixed(0)}s`}
+												{h.manual ? ` · ${t("schedulerManualBadge")}` : ""}
+												{h.error ? ` · ${h.error}` : ""}
+												{(h.conversationId || h.sessionFile) && (
+													<>
+														{" · "}
+														<button
+															type="button"
+															className="scheduler-link"
+															title={t("schedulerOpenConversationTip")}
+															onClick={() => appSend(runOpenMessage(task.id, h))}
+														>
+															{t("schedulerOpenConversation")}
+														</button>
+													</>
+												)}
+											</li>
+										))}
+									</ul>
+								)}
+								<div className="scheduler-actions">
 									<button
 										type="button"
-										className="scheduler-link"
-										title={t("schedulerOpenConversationTip")}
+										className="btn"
+										disabled={task.running}
+										title={t("schedulerRunNow")}
+										onClick={() => appSend({ type: "schedule_run", id: task.id })}
+									>
+										<FiPlay /> {t("schedulerRunNow")}
+									</button>
+									<button
+										type="button"
+										className="btn"
+										title={t("schedulerEdit")}
 										onClick={() => {
-											const run = viewableRun(task);
-											if (run) appSend(runOpenMessage(task.id, run));
+											setDraft(draftFromTask(task));
+											setIsNew(false);
 										}}
 									>
-										<FiMessageSquare /> {t("schedulerOpenConversation")}
+										<FiEdit3 /> {t("schedulerEdit")}
 									</button>
-								)}
-							</div>
-							{openHistory.has(task.id) && task.history.length > 0 && (
-								<ul className="scheduler-history">
-									{task.history.map((h, i) => (
-										<li key={`${h.at}-${i}`}>
-											{formatTime(h.at)} ·{" "}
-											<span className={h.ok ? "scheduler-ok" : "scheduler-fail"}>
-												{h.ok ? t("schedulerRunOk") : t("schedulerRunFail")}
-											</span>
-											{` · ${(h.durationMs / 1000).toFixed(0)}s`}
-											{h.manual ? ` · ${t("schedulerManualBadge")}` : ""}
-											{h.error ? ` · ${h.error}` : ""}
-											{(h.conversationId || h.sessionFile) && (
-												<>
-													{" · "}
-													<button
-														type="button"
-														className="scheduler-link"
-														title={t("schedulerOpenConversationTip")}
-														onClick={() => appSend(runOpenMessage(task.id, h))}
-													>
-														{t("schedulerOpenConversation")}
-													</button>
-												</>
-											)}
-										</li>
-									))}
-								</ul>
-							)}
-							<div className="scheduler-actions">
-								<button
-									type="button"
-									className="btn"
-									disabled={task.running}
-									title={t("schedulerRunNow")}
-									onClick={() => appSend({ type: "schedule_run", id: task.id })}
-								>
-									<FiPlay /> {t("schedulerRunNow")}
-								</button>
-								<button
-									type="button"
-									className="btn"
-									title={t("schedulerEdit")}
-									onClick={() => {
-										setDraft(draftFromTask(task));
-										setIsNew(false);
-									}}
-								>
-									<FiEdit3 /> {t("schedulerEdit")}
-								</button>
-								<button
-									type="button"
-									className="btn"
-									title={t("schedulerDelete")}
-									onClick={() => {
-										if (window.confirm(t("schedulerConfirmDelete", { name: task.name })))
-											appSend({ type: "schedule_delete", id: task.id });
-									}}
-								>
-									<FiTrash2 /> {t("schedulerDelete")}
-								</button>
-							</div>
-						</li>
-					))}
+									<button
+										type="button"
+										className="btn"
+										title={t("schedulerDelete")}
+										onClick={() => {
+											if (window.confirm(t("schedulerConfirmDelete", { name: task.name })))
+												appSend({ type: "schedule_delete", id: task.id });
+										}}
+									>
+										<FiTrash2 /> {t("schedulerDelete")}
+									</button>
+									{rebind && (
+										<button
+											type="button"
+											className="btn"
+											title={t("schedulerRebindTip")}
+											onClick={() => appSend(rebind)}
+										>
+											<FiMessageSquare /> {t("schedulerRebind")}
+										</button>
+									)}
+								</div>
+							</li>
+						);
+					})}
 				</ul>
 			)}
 
@@ -778,6 +867,30 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 										</div>
 									)}
 
+									{draft.kind === "cron" && (
+										<div className="scheduler-sub-row">
+											<div className="scheduler-field" style={{ flex: 1 }}>
+												<label className="scheduler-field-label">{t("schedulerTimezone")}</label>
+												<select
+													className="set-input"
+													value={draft.timezone}
+													onChange={(e) => setDraft({ ...draft, timezone: e.target.value })}
+												>
+													<option value="">{t("schedulerTimezoneLocal")}</option>
+													{TIMEZONE_CHOICES.map((tz) => (
+														<option key={tz} value={tz}>
+															{tz}
+														</option>
+													))}
+													{draft.timezone && !TIMEZONE_CHOICES.includes(draft.timezone) && (
+														<option value={draft.timezone}>{draft.timezone}</option>
+													)}
+												</select>
+												<span className="set-hint">{t("schedulerTimezoneHint")}</span>
+											</div>
+										</div>
+									)}
+
 									{(() => {
 										const exp = explainSchedule(draft, t);
 										return (
@@ -836,6 +949,53 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 										value={draft.prompt}
 										onChange={(e) => setDraft({ ...draft, prompt: e.target.value })}
 									/>
+								</div>
+
+								<div className="scheduler-card">
+									<div className="scheduler-card-head">
+										<span className="scheduler-card-title">
+											<FiFileText /> {t("schedulerMaterials")}
+										</span>
+										<button
+											type="button"
+											className="scheduler-pill-btn"
+											onClick={() => setDraft({ ...draft, materials: [...draft.materials, ""] })}
+										>
+											<FiPlus /> {t("schedulerMaterialsAdd")}
+										</button>
+									</div>
+									<span className="set-hint">{t("schedulerMaterialsHint")}</span>
+									{draft.materials.length > 0 && (
+										<div className="scheduler-material-list">
+											{draft.materials.map((value, index) => (
+												<div className="scheduler-material-row" key={index}>
+													<input
+														className="set-input"
+														placeholder={t("schedulerMaterialsPlaceholder")}
+														value={value}
+														onChange={(e) => {
+															const next = [...draft.materials];
+															next[index] = e.target.value;
+															setDraft({ ...draft, materials: next });
+														}}
+													/>
+													<button
+														type="button"
+														className="btn sm"
+														title={t("schedulerMaterialsRemove")}
+														onClick={() =>
+															setDraft({
+																...draft,
+																materials: draft.materials.filter((_, i) => i !== index),
+															})
+														}
+													>
+														<FiX />
+													</button>
+												</div>
+											))}
+										</div>
+									)}
 								</div>
 
 								<div className="scheduler-card">
@@ -900,6 +1060,21 @@ export function SchedulerPanel({ tasks, cwd, models }: SchedulerPanelProps) {
 												{t("schedulerCatchUp")} <HintTip text={t("schedulerCatchUpHint")} />
 											</span>
 											<span className="scheduler-switch-desc">{t("schedulerCatchUpHint")}</span>
+										</div>
+										<span className="scheduler-switch-knob-track">
+											<span className="scheduler-switch-knob-thumb" />
+										</span>
+									</div>
+
+									<div
+										className={`scheduler-switch-row ${draft.oneShot ? "on" : ""}`}
+										onClick={() => setDraft({ ...draft, oneShot: !draft.oneShot })}
+									>
+										<div className="scheduler-switch-info">
+											<span className="scheduler-switch-title">
+												{t("schedulerOneShot")} <HintTip text={t("schedulerOneShotHint")} />
+											</span>
+											<span className="scheduler-switch-desc">{t("schedulerOneShotHint")}</span>
 										</div>
 										<span className="scheduler-switch-knob-track">
 											<span className="scheduler-switch-knob-thumb" />

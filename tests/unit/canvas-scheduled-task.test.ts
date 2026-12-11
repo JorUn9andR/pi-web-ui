@@ -95,7 +95,7 @@ describe("scheduled canvas executor", () => {
 			graph.status = "waiting_approval";
 			await saveCanvasRuntimeState(dir, graph);
 		});
-		const result = await executeScheduledCanvas(dir, { runAll }, task());
+		const result = await executeScheduledCanvas(dir, { runAll, stopAll: vi.fn() }, task());
 		// 第 4 个参数是 run 级材料（材料规格契约 §3）；本用例没配材料 → undefined
 		expect(runAll).toHaveBeenCalledWith(expect.objectContaining({ id: "flow" }), "requirements", dir, undefined);
 		expect(result).toMatchObject({
@@ -114,12 +114,29 @@ describe("scheduled canvas executor", () => {
 					graph.run = { id: "deleted-run", graphRev: 0, startedAt: 1, scope: "all" };
 					deleteCanvasGraph(dir, graph.id);
 				},
+				stopAll: vi.fn(),
 			},
 			task(),
 		);
 		expect(result).toMatchObject({ ok: false, graphId: "flow", runId: "deleted-run" });
 		expect(result.error).toContain("not found");
 	});
+	it("abort really stops the graph run instead of only giving up on waiting", async () => {
+		await saveFlow();
+		let finish!: () => void;
+		const stopAll = vi.fn(() => finish());
+		const runAll = async (graph: Parameters<CanvasOrchestrator["runAll"]>[0]) => {
+			graph.run = { id: "abort-run", graphRev: 0, startedAt: 1, scope: "all" };
+			await new Promise<void>((resolve) => (finish = resolve));
+		};
+		const ac = new AbortController();
+		const pending = executeScheduledCanvas(dir, { runAll, stopAll }, task(), { signal: ac.signal });
+		ac.abort();
+		const result = await pending;
+		expect(stopAll).toHaveBeenCalledWith("flow");
+		expect(result.ok).toBe(false);
+	});
+
 	it("propagates the orchestrator overlap refusal without claiming an existing run", async () => {
 		await saveFlow();
 		const result = await executeScheduledCanvas(
@@ -128,6 +145,7 @@ describe("scheduled canvas executor", () => {
 				runAll: async () => {
 					throw new Error("Canvas graph already running");
 				},
+				stopAll: vi.fn(),
 			},
 			task(),
 		);

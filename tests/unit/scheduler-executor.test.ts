@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
 	createSchedulerExecutor,
 	type SchedulerEngineHolder,
@@ -42,7 +45,7 @@ function harness(input: {
 	const notice = vi.fn();
 	const executor = createSchedulerExecutor({
 		dataDir: "/tmp/keel-scheduler-executor-test",
-		canvas: { runAll: vi.fn(async () => {}) },
+		canvas: { runAll: vi.fn(async () => {}), stopAll: vi.fn() },
 		store: () => ({ rebind }) as never,
 		engines: () => input.holders,
 		ensureEngine: (id) => input.ensureEngine?.(id) ?? input.pi,
@@ -175,8 +178,34 @@ describe("定时任务执行器路由", () => {
 		const h = harness({ holders: [], pi });
 		const result = await h.executor(task({ newConversationPerRun: true }), {});
 		expect(result.ok).toBe(true);
-		expect(headless).toHaveBeenCalledWith(expect.objectContaining({ newConversation: true }));
+		const calls = headless.mock.calls as unknown as Array<
+			[Record<string, unknown>, { signal?: AbortSignal } | undefined]
+		>;
+		expect(calls[0]![0]).toMatchObject({ newConversation: true });
 		expect(h.rebind).not.toHaveBeenCalled();
+	});
+
+	it("中止信号透传到无头执行：预算到点 / 停机要真能停", async () => {
+		const headless = vi.fn(async () => ({ ok: true, conversationId: "c-1", sessionFile: "/s.jsonl" }));
+		const pi = engine({ chatFromScheduler: headless });
+		const h = harness({ holders: [], pi });
+		const ac = new AbortController();
+		await h.executor(task(), { signal: ac.signal });
+		const calls = headless.mock.calls as unknown as Array<
+			[Record<string, unknown>, { signal?: AbortSignal } | undefined]
+		>;
+		expect(calls[0]![1]).toMatchObject({ signal: ac.signal });
+	});
+
+	it("wake 投进去 = 已投递，不是已完成：结果带 accepted，通知标题不说「已完成」", async () => {
+		const pi = engine({
+			getConversation: () => ({ cwd: "/proj" }),
+			wakeConversation: vi.fn(async () => ({ ok: true, conversationId: "c-1", sessionFile: "/sessions/p/x.jsonl" })),
+		});
+		const h = harness({ holders: [{ engine: "pi", service: pi }], pi });
+		const result = await h.executor(task(), {});
+		expect(result.accepted).toBe(true);
+		expect(h.publish.mock.calls[0]![0]).toMatchObject({ title: expect.stringContaining("已投递") });
 	});
 
 	it("任务可以选择引擎：无头执行走所选引擎，不落到 pi", async () => {
@@ -208,5 +237,61 @@ describe("定时任务执行器路由", () => {
 		expect(result.ok).toBe(false);
 		expect(pi.wakeConversation).not.toHaveBeenCalled();
 		expect(pi.chatFromScheduler).not.toHaveBeenCalled();
+	});
+
+	it("执行期间 signal 中止后不再回写 rebind 也不发完成通知", async () => {
+		const ac = new AbortController();
+		const pi = engine({
+			getConversation: () => ({ cwd: "/proj" }),
+			wakeConversation: vi.fn(async () => {
+				ac.abort();
+				return { ok: true, conversationId: "c-2", sessionFile: "/sessions/p/new.jsonl" };
+			}),
+		});
+		const h = harness({ holders: [{ engine: "pi", service: pi }], pi });
+		const result = await h.executor(task({ ownConversation: true }), { signal: ac.signal });
+		expect(result.ok).toBe(false);
+		expect(h.rebind).not.toHaveBeenCalled();
+		expect(h.publish).not.toHaveBeenCalled();
+	});
+
+	it("持有者是所选引擎且 wakeConversation 返回 undefined 时不再重复调用一次", async () => {
+		const wake = vi.fn(async () => undefined);
+		const headless = vi.fn(async () => ({ ok: true, conversationId: "sched-1" }));
+		const pi = engine({
+			getConversation: () => ({ cwd: "/proj" }),
+			wakeConversation: wake,
+			chatFromScheduler: headless,
+		});
+		const h = harness({ holders: [{ engine: "pi", service: pi }], pi });
+		await h.executor(task(), {});
+		expect(wake).toHaveBeenCalledOnce();
+		expect(headless).toHaveBeenCalledOnce();
+	});
+
+	it("材料执行目录按转录寻址：同名运行时 id 的另一条对话不会把材料搬走", async () => {
+		// 回归：运行时 id（`c-1` / `c-2`）只在单个 runtime 内唯一，每个客户端都从头数。
+		// 按 id 查 cwd 会命中**另一个客户端的另一条对话**，于是材料被复制进别人的项目目录，
+		// 而真正的投递（按转录寻址）落在原对话——两边对不上，任务还“成功”了。
+		const mine = mkdtempSync(join(tmpdir(), "sched-cwd-mine-"));
+		const other = mkdtempSync(join(tmpdir(), "sched-cwd-other-"));
+		try {
+			writeFileSync(join(mine, "a.txt"), "hello");
+			const pi = engine({
+				// 按 id 查命中“别人的”那条对话
+				getConversation: () => ({ cwd: other }),
+				// 按转录查才是这条任务真正汇报的对话
+				getConversationBySessionFile: () => ({ cwd: mine, conversationId: "c-1" }),
+				wakeConversation: vi.fn(async () => ({ ok: true, conversationId: "c-1", sessionFile: "/sessions/p/x.jsonl" })),
+			});
+			const h = harness({ holders: [{ engine: "pi", service: pi }], pi });
+			const result = await h.executor(task({ cwd: mine, materials: ["a.txt"] }), {});
+			expect(result.ok).toBe(true);
+			// 执行 cwd 就是任务 cwd（材料不必搬家），别人的项目里一个字也不该多出来。
+			expect(existsSync(join(other, ".pi-materials"))).toBe(false);
+		} finally {
+			rmSync(mine, { recursive: true, force: true });
+			rmSync(other, { recursive: true, force: true });
+		}
 	});
 });

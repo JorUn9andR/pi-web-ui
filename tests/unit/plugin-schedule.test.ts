@@ -235,4 +235,82 @@ describe("host.schedule 持久版", () => {
 		);
 		off();
 	});
+	it("重入保护：上一轮还没结束就跳过本轮，不叠并发", async () => {
+		makePlugin("s");
+		const h = await hostOf("s");
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date(2026, 0, 1, 0, 0, 0));
+		let calls = 0;
+		let finish: (() => void) | undefined;
+		const slow = () => {
+			calls++;
+			return new Promise<void>((resolve) => (finish = resolve));
+		};
+		const off = h.schedule(60_000, slow);
+		vi.advanceTimersByTime(60_000);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(calls).toBe(1);
+		// 上一轮还挂着：本轮直接跳过，绝不叠第二轮
+		vi.advanceTimersByTime(60_000);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(calls).toBe(1);
+		finish?.();
+		await vi.advanceTimersByTimeAsync(0);
+		vi.advanceTimersByTime(60_000);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(calls).toBe(2);
+		off();
+		finish?.();
+		await vi.advanceTimersByTimeAsync(0);
+	});
+});
+
+describe("插件定时任务的槽位推进（与内置调度器同源）", () => {
+	let dir: string;
+	let mgr: PluginManager;
+	function makePlugin(id: string): void {
+		const pdir = join(dir, "plugins", id);
+		mkdirSync(pdir, { recursive: true });
+		writeFileSync(join(pdir, "manifest.json"), JSON.stringify({ name: id }));
+		writeFileSync(join(pdir, "index.mjs"), `export default { activate(h) { globalThis.__hosts["${id}"] = h; } };`);
+	}
+	async function hostOf(id: string): Promise<PluginHost> {
+		(globalThis as unknown as { __hosts?: Record<string, PluginHost> }).__hosts ??= {};
+		await mgr.ensureLoaded();
+		return (globalThis as unknown as { __hosts: Record<string, PluginHost> }).__hosts[id];
+	}
+	beforeEach(() => {
+		dir = mkdtempSync(join(tmpdir(), "plugin-slot-test-"));
+		mgr = new PluginManager(dir, dir);
+	});
+	afterEach(async () => {
+		await mgr.dispose();
+		vi.useRealTimers();
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	it("慢一轮只跳过槽位：下一格仍锁在计划时刻上（不按跑完时间重算）", async () => {
+		makePlugin("s");
+		const h = await hostOf("s");
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date(2026, 0, 1, 0, 0, 0));
+		const t0 = Date.now();
+		const at: number[] = [];
+		let release!: () => void;
+		const gate = new Promise<void>((r) => (release = r));
+		const off = h.schedule(60_000, async () => {
+			at.push(Date.now());
+			await gate;
+		});
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(at).toEqual([t0 + 60_000]);
+		// 上一轮还没结束：这一格直接跳过（不叠并发），但槽位照常前移。
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(at).toEqual([t0 + 60_000]);
+		release();
+		await vi.advanceTimersByTimeAsync(60_000);
+		// 旧实现「跑完 + 间隔」会推到 t0 + 180s + 执行时长；按槽位推进仍是 t0 + 180s。
+		expect(at).toEqual([t0 + 60_000, t0 + 180_000]);
+		off();
+	});
 });

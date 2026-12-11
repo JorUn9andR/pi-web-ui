@@ -5,6 +5,7 @@ import {
 	canvasScheduleDraft,
 	canSaveDraft,
 	draftFromTask,
+	rebindMessage,
 	runOpenMessage,
 	taskInputFromDraft,
 	viewableRun,
@@ -48,6 +49,36 @@ describe("每次运行新建对话（可选）", () => {
 		expect(taskInputFromDraft(draft).newConversationPerRun).toBe(true);
 		expect(draftFromTask(existingTask({ newConversationPerRun: true })).newConversationPerRun).toBe(true);
 		expect(draftFromTask(existingTask()).newConversationPerRun).toBe(false);
+	});
+});
+
+describe("单次任务与 cron 时区（可选）", () => {
+	it("草稿默认：不是单次、跟随本地时区；往返都带上", () => {
+		expect(blankDraft("/p").oneShot).toBe(false);
+		expect(blankDraft("/p").timezone).toBe("");
+		const draft = { ...blankDraft("/p"), name: "提醒", prompt: "开会", oneShot: true, timezone: "Asia/Tokyo" };
+		expect(taskInputFromDraft(draft)).toMatchObject({ oneShot: true, timezone: "Asia/Tokyo" });
+		expect(draftFromTask(existingTask({ oneShot: true, timezone: "UTC" }))).toMatchObject({
+			oneShot: true,
+			timezone: "UTC",
+		});
+	});
+
+	it("清空时区要显式给空串（服务端是 patch：省略 = 不改）", () => {
+		const draft = { ...draftFromTask(existingTask({ timezone: "UTC" })), timezone: "" };
+		expect(taskInputFromDraft(draft)).toMatchObject({ timezone: "" });
+	});
+});
+
+describe("材料（可选）", () => {
+	it("草稿默认空；往返保留；清空要显式给空数组", () => {
+		expect(blankDraft("/p").materials).toEqual([]);
+		const draft = { ...blankDraft("/p"), name: "日报", prompt: "汇报", materials: [" a.md ", "", "docs/b.md"] };
+		expect(taskInputFromDraft(draft).materials).toEqual(["a.md", "docs/b.md"]);
+		expect(draftFromTask(existingTask({ materials: ["docs/a.md"] })).materials).toEqual(["docs/a.md"]);
+		expect(
+			taskInputFromDraft({ ...draftFromTask(existingTask({ materials: ["a.md"] })), materials: [] }).materials,
+		).toEqual([]);
 	});
 });
 
@@ -174,6 +205,32 @@ describe("scheduler panel: 打开某次运行的对话", () => {
 		expect(runOpenMessage("task-1", { at: 1, ok: true, durationMs: 1 })).toEqual({
 			type: "open_scheduled_conversation",
 			taskId: "task-1",
+		});
+	});
+});
+
+describe("绑定到当前对话（显式改绑）", () => {
+	const active = { conversationId: "c-live", sessionFile: "/sessions/live.jsonl" };
+
+	it("只给对话型、非「每次新建」、且不是在用同一份转录的任务", () => {
+		expect(rebindMessage(existingTask(), active)).toEqual({
+			type: "schedule_rebind",
+			id: "task-1",
+			conversationId: "c-live",
+			sessionFile: "/sessions/live.jsonl",
+		});
+		expect(rebindMessage(existingTask({ target: "canvas", graphId: "g1" }), active)).toBeNull();
+		expect(rebindMessage(existingTask({ newConversationPerRun: true }), active)).toBeNull();
+		expect(rebindMessage(existingTask({ sessionFile: active.sessionFile }), active)).toBeNull();
+		expect(rebindMessage(existingTask(), undefined)).toBeNull();
+		expect(rebindMessage(existingTask(), { conversationId: "", sessionFile: "" })).toBeNull();
+	});
+
+	it("没有运行时 id 就不带 conversationId（寻址只认转录）", () => {
+		expect(rebindMessage(existingTask(), { conversationId: "", sessionFile: "/sessions/live.jsonl" })).toEqual({
+			type: "schedule_rebind",
+			id: "task-1",
+			sessionFile: "/sessions/live.jsonl",
 		});
 	});
 });

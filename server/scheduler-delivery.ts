@@ -6,13 +6,17 @@
  * 会话退役换绑，或者对话被打开的对话数上限 LRU 收起——后果却是永久的（周期任务从此
  * 汇报到别处，二次失败还会把绑定清空、永久转无头）。
  *
- * 这里只做三件互不纠缠的事：
+ * 这里只做四件互不纠缠的事：
  * 1. **寻址只认持久身份**（`sessionFile`）。运行时 id 只在本进程内有意义，不参与寻址，
  *    更不写进绑定；老任务只有 id 时，靠宿主按 id + cwd 找，找不回来就如实失败。
  * 2. **一封回执说实话**：`wake` 说成了才是成了。门关着（压缩 / 退役窗口）不是失败——
  *    那是宿主的意图队列在存着，`wake` 返回 ok 就代表「已受理，一定会落到这条对话」。
+ *    「受理」不是「跑完」：这一趟只能报 `accepted`，报告还在那条对话里跑。
  * 3. **绝不改换目标**。投不进就退到后台执行，绑定一字不改：下次触发仍然先找原对话。
  *    真要让任务改投别处，那是用户命令（面板/工具显式改绑），不是执行副作用。
+ * 4. **等「受理」有上限**（`wakeAcceptTimeoutMs`，缺省 120s；或预算到点的 signal）：投递契约只等受理，
+ *    引擎卡在恢复/排队里不能让执行器永远挂着。中止或超时时如实报「结果未知」，**不转后台**——
+ *    那一轮可能已经投进去了，再跑一遍就是同一轮跑两次。
  *
  * 本模块不 import 引擎、不碰 Conversation：宿主能力由 `SchedulerDeliveryHost` 注入，
  * 便于单测（策略在 `index.ts` 里当闭包时，四层回落没有任何测试能覆盖）。
@@ -20,6 +24,19 @@
 import { resolve } from "node:path";
 import type { SchedulerExecutorResult, SchedulerTask } from "./scheduler-tasks.js";
 import { describeMaterials, normalizeMaterials, planMaterialDelivery, stageMaterials } from "./material.js";
+
+/**
+ * 等「受理」的上限：投递契约只等受理（一轮可能跑几分钟），但等待本身必须有界——
+ * 引擎卡在按转录恢复 / attach 上时，执行器不能永远挂在这一次投递上。
+ */
+const DEFAULT_WAKE_ACCEPT_TIMEOUT_MS = 2 * 60_000;
+
+export interface SchedulerDeliveryOptions {
+	/** 本轮的中止信号（预算到点 / 停机）：只用来停止等待，不会把已投递的那一轮撤回来。 */
+	signal?: AbortSignal;
+	/** 覆盖「等受理」的上限（毫秒）：测试与宿主可调，缺省 120s。 */
+	wakeAcceptTimeoutMs?: number;
+}
 
 /** 唤醒回执：只说宿主真的知道的事。 */
 export interface SchedulerWakeReceipt {
@@ -59,6 +76,50 @@ export interface SchedulerDeliveryHost {
 /** 任务是否已经有可寻址的对话（有转录文件，或老任务至少有个运行时 id）。 */
 export function hasConversationAddress(task: Pick<SchedulerTask, "conversationId" | "sessionFile">): boolean {
 	return Boolean(String(task.sessionFile ?? "").trim() || String(task.conversationId ?? "").trim());
+}
+
+/** 等唤醒的结果：`stopped` = 等本身被停掉（不知道投没投进去），与「宿主明确拒收」是两件事。 */
+type WakeOutcome = { stopped: false; receipt: SchedulerWakeReceipt } | { stopped: true; error: string };
+
+/**
+ * 等唤醒回执，但**有时限**（signal 或 `wakeAcceptTimeoutMs`）。
+ *
+ * 超时/中止不产生「未投递」这个结论：引擎可能已经把这一轮排进去了，只是回执晚到。
+ * 所以调用方拿到 `stopped` 只能如实报「结果未知」，不能转后台执行（那会把同一轮跑两遍）。
+ */
+function waitForWake(pending: Promise<SchedulerWakeReceipt>, opts: SchedulerDeliveryOptions): Promise<WakeOutcome> {
+	const timeoutMs = Math.max(1, Math.floor(opts.wakeAcceptTimeoutMs ?? DEFAULT_WAKE_ACCEPT_TIMEOUT_MS));
+	const signal = opts.signal;
+	const stoppedError = (why: string): string => `投递等待${why}：本轮结果未知（不转后台执行，避免同一轮跑两遍）`;
+	if (signal?.aborted) return Promise.resolve({ stopped: true, error: stoppedError("已中止（预算到点 / 停机）") });
+	return new Promise<WakeOutcome>((resolveOutcome) => {
+		let done = false;
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		const finish = (outcome: WakeOutcome): void => {
+			if (done) return;
+			done = true;
+			if (timer) clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			resolveOutcome(outcome);
+		};
+		const onAbort = (): void => finish({ stopped: true, error: stoppedError("已中止（预算到点 / 停机）") });
+		signal?.addEventListener("abort", onAbort, { once: true });
+		timer = setTimeout(
+			() =>
+				finish({
+					stopped: true,
+					error: stoppedError(`超时（${Math.round(timeoutMs / 1000)}s 内没有受理）`),
+				}),
+			timeoutMs,
+		);
+		// 不吊住进程退出：等待本身有 timer/signal 兜底，不靠它保活。
+		timer.unref?.();
+		pending.then(
+			(receipt) => finish({ stopped: false, receipt }),
+			(err: unknown) =>
+				finish({ stopped: false, receipt: { ok: false, error: String((err as Error)?.message ?? err) } }),
+		);
+	});
 }
 
 /** 同一个目录的不同写法（Windows 大小写 / 分隔符）不算不一致，否则会白白多复制一次。 */
@@ -132,6 +193,7 @@ async function taskMaterialsManifest(task: SchedulerTask, host: SchedulerDeliver
 export async function deliverScheduledRun(
 	task: SchedulerTask,
 	host: SchedulerDeliveryHost,
+	opts: SchedulerDeliveryOptions = {},
 ): Promise<SchedulerExecutorResult> {
 	const name = String(task.name ?? "").trim() || task.id;
 	const file = String(task.sessionFile ?? "").trim();
@@ -177,18 +239,26 @@ export async function deliverScheduledRun(
 	}
 
 	const text = `[定时任务 ${name}] ${prompt}`;
-	let receipt: SchedulerWakeReceipt;
+	let wakeOutcome: WakeOutcome;
 	try {
-		receipt = await host.wake({
-			conversationId,
-			sessionFile: file,
-			cwd: String(task.cwd ?? ""),
-			text,
-			taskId: task.id,
-		});
+		wakeOutcome = await waitForWake(
+			host.wake({
+				conversationId,
+				sessionFile: file,
+				cwd: String(task.cwd ?? ""),
+				text,
+				taskId: task.id,
+			}),
+			opts,
+		);
 	} catch (err) {
-		receipt = { ok: false, error: String((err as Error)?.message ?? err) };
+		wakeOutcome = { stopped: false, receipt: { ok: false, error: String((err as Error)?.message ?? err) } };
 	}
+	if (wakeOutcome.stopped) {
+		// 等待被停掉：不知道到底投没投进去。**绝不**转后台——那一轮可能已经在跑，再开一轮就是同一轮跑两次。
+		return { ok: false, error: wakeOutcome.error };
+	}
+	const receipt = wakeOutcome.receipt;
 
 	if (receipt.ok) {
 		if (receipt.resumed) {
@@ -200,6 +270,8 @@ export async function deliverScheduledRun(
 		}
 		return {
 			ok: true,
+			// 受理 ≠ 跑完：这一轮的报告还在那条对话里跑，面板与通知只能说「已投递」。
+			accepted: true,
 			...(receipt.conversationId ? { conversationId: receipt.conversationId } : {}),
 			...(receipt.sessionFile ? { sessionFile: receipt.sessionFile } : {}),
 			// 补录地址只来自「真的投回原对话」的回执：失败转后台的路径不许改绑定（#959/#976）。

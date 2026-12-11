@@ -44,6 +44,21 @@
 	color: var(--green);
 	border-color: var(--green);
 }
+.scheduler-material-list {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	margin-top: 6px;
+}
+.scheduler-material-row {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+.scheduler-material-row .set-input {
+	flex: 1;
+	min-width: 0;
+}
 .scheduler-line2 {
 	display: flex;
 	align-items: center;

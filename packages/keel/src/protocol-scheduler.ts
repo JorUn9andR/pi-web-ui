@@ -8,8 +8,14 @@ export interface SchedulerRunInfo {
 	target?: "conversation" | "canvas";
 	graphId?: string;
 	runId?: string;
+	scheduledFor?: number;
 	at: number;
 	ok: boolean;
+	/**
+	 * true = 这一轮只是**把报告投进了对话**，那一轮还在跑（wake 路径只等「受理」）。
+	 * `ok` 只回答「这一趟投递/执行有没有出错」，`accepted` 回答「跑完了没有」。
+	 */
+	accepted?: boolean;
 	durationMs: number;
 	conversationId?: string;
 	/** 本次运行落盘的会话文件：持有方没了（服务重启/对话被回收）也能按文件打开历史 */
@@ -27,6 +33,7 @@ export interface SchedulerTaskInput {
 	cwd?: string;
 	kind?: "cron" | "interval";
 	spec?: string | number;
+	timezone?: string;
 	prompt?: string;
 	/** 任务材料指针（工作区相对路径），每次执行时归一 + 清单化 */
 	materials?: string[];
@@ -38,6 +45,8 @@ export interface SchedulerTaskInput {
 	sessionFile?: string;
 	botId?: string;
 	oneShot?: boolean;
+	ownConversation?: boolean;
+	newConversationPerRun?: boolean;
 	engine?: string;
 }
 
@@ -50,6 +59,7 @@ export interface SchedulerTaskView {
 	cwd: string;
 	kind: "cron" | "interval";
 	spec: string;
+	timezone?: string;
 	prompt: string;
 	materials?: string[];
 	enabled: boolean;
@@ -60,6 +70,7 @@ export interface SchedulerTaskView {
 	sessionFile: string;
 	botId?: string;
 	oneShot: boolean;
+	ownConversation?: boolean;
 	newConversationPerRun: boolean;
 	engine: string;
 	createdAt: number;
@@ -68,4 +79,6 @@ export interface SchedulerTaskView {
 	lastRun: SchedulerRunInfo | null;
 	history: SchedulerRunInfo[];
 	running: boolean;
+	/** 这一轮开始的时间（`running` 为 true 时才有）：用来看「执行器一直没有收尾」。 */
+	runningSince?: number;
 }

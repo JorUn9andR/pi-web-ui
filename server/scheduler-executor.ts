@@ -25,20 +25,37 @@ import type { SchedulerExecutor, SchedulerStore, SchedulerTask } from "./schedul
 export interface SchedulerWakeEngine {
 	/** 目标对话的当前 cwd（材料跨 cwd 时先暂存到执行侧；缺失则退回 task.cwd）。 */
 	getConversation?: (id: string) => { cwd?: string } | undefined;
+	/**
+	 * 同一个 cwd 查询，但按**持久身份**（转录文件）寻址。
+	 *
+	 * 运行时对话 id（`c-1` / `c-2`）只在单个 runtime 内唯一，多客户端同时开着时按 id 查会命中
+	 * 另一条对话：材料就会被搬进别人项目的目录，而真正的投递（按转录寻址）落在原对话。
+	 * 有转录就只走这一条；没实现它的引擎回退到按 id 查（老行为）。
+	 */
+	getConversationBySessionFile?: (sessionFile: string) => { cwd?: string; conversationId?: string } | undefined;
 	wakeConversation?: (
 		id: string,
 		text: string,
 		opts?: { sessionFile?: string; cwd?: string; taskId?: string },
 	) => Promise<SchedulerWakeReceipt | undefined>;
-	chatFromScheduler?: (task: {
-		id: string;
-		name?: string;
-		cwd: string;
-		prompt: string;
-		model?: string;
-		thinkingLevel?: string;
-		botId?: string;
-	}) => Promise<{ ok: boolean; conversationId?: string; sessionFile?: string; error?: string }>;
+	/** 无头跑一轮。`signal` = 预算到点 / 停机：引擎能中断就中断，中断不了就自己跑完（槽位跟着它走）。 */
+	chatFromScheduler?: (
+		task: {
+			id: string;
+			name?: string;
+			cwd: string;
+			prompt: string;
+			model?: string;
+			thinkingLevel?: string;
+			botId?: string;
+			/**
+			 * 每次运行新建一条对话（`newConversationPerRun`）。
+			 * 没有「复用同一条」概念的引擎（通用引擎：它的无头执行本来就是新对话）可以忽略它。
+			 */
+			newConversation?: boolean;
+		},
+		opts?: { signal?: AbortSignal },
+	) => Promise<{ ok: boolean; conversationId?: string; sessionFile?: string; error?: string }>;
 }
 
 /** 活跃引擎清单里的一项（引擎 id 只用来判断「回退 pi 是否安全」）。 */
@@ -49,8 +66,8 @@ export interface SchedulerEngineHolder {
 
 export interface SchedulerExecutorDeps {
 	dataDir: string;
-	/** 画布执行只认这一份编排器（`canvas` 目标的任务不走对话投递）。 */
-	canvas: Pick<CanvasOrchestrator, "runAll">;
+	/** 画布执行只认这一份编排器（`canvas` 目标的任务不走对话投递）；`stopAll` 给中止用。 */
+	canvas: Pick<CanvasOrchestrator, "runAll" | "stopAll">;
 	/** 延迟读：`SchedulerStore` 在模块末尾才构造（统一由 backgroundExecutors boot）。 */
 	store: () => SchedulerStore;
 	/** 当前活跃引擎（宿主 `engineHolders()` 的同一份清单，不另建引擎表）。 */
@@ -62,9 +79,16 @@ export interface SchedulerExecutorDeps {
 }
 
 export function createSchedulerExecutor(deps: SchedulerExecutorDeps): SchedulerExecutor {
-	return async (task) => {
+	return async (task, ctx) => {
+		const signal = ctx?.signal;
+		if (signal?.aborted) {
+			return { ok: false, error: "任务已中止" };
+		}
 		if (task.target === "canvas") {
-			return executeScheduledCanvas(deps.dataDir, deps.canvas, task);
+			// 画布：中止 = `stopAll`（它自己的 30 分钟 deadline 与人工「停止」是同一支），所以 abort 真能停。
+			const res = await executeScheduledCanvas(deps.dataDir, deps.canvas, task, { signal });
+			if (!signal?.aborted) publishResult(deps, task, res);
+			return res;
 		}
 		const engineId = String(task.engine ?? "").trim() || "pi";
 		const target = deps.ensureEngine(engineId);
@@ -72,64 +96,96 @@ export function createSchedulerExecutor(deps: SchedulerExecutorDeps): SchedulerE
 			return { ok: false, error: `所选引擎「${engineId}」不支持定时任务` };
 		}
 		const conversationId = String(task.conversationId ?? "");
+		const sessionFile = String(task.sessionFile ?? "").trim();
 		const holders = deps.engines();
-		const holder = holders.find(
-			(entry) =>
-				Boolean(conversationId.trim()) &&
-				typeof (entry.service as SchedulerWakeEngine).getConversation === "function" &&
-				Boolean((entry.service as SchedulerWakeEngine).getConversation?.(conversationId)),
-		);
+		// 寻址只认持久身份：**有转录就先按转录找持有者**（与 `wakeConversation` 同一口径），
+		// 找不到再按运行时 id 回退（老任务 / 没实现转录寻址的引擎）。
+		// 顺序不能反：运行时 id（`c-1` / `c-2`）在每个客户端都从头数，先按 id 找会命中**另一个客户端的另一条对话**
+		// （cwd / 引擎都可能错），而它本该只用来给「没转录的老任务」兜底。
+		const holder =
+			(sessionFile
+				? holders.find((entry) =>
+						Boolean((entry.service as SchedulerWakeEngine).getConversationBySessionFile?.(sessionFile)),
+					)
+				: undefined) ??
+			holders.find(
+				(entry) =>
+					Boolean(conversationId.trim()) &&
+					typeof (entry.service as SchedulerWakeEngine).getConversation === "function" &&
+					Boolean((entry.service as SchedulerWakeEngine).getConversation?.(conversationId)),
+			);
 		const holderSvc = (holder?.service ?? null) as SchedulerWakeEngine | null;
-		const result = await deliverScheduledRun(task, {
-			// R7：执行侧真实 cwd（会话可能被切到别的工作区/工作树）
-			runCwd: (t) => {
-				const id = String(t.conversationId ?? "").trim();
-				if (!id) return undefined;
-				const cwd = holderSvc?.getConversation?.(id)?.cwd ?? target.getConversation?.(id)?.cwd;
-				return String(cwd ?? "").trim() || undefined;
+		const result = await deliverScheduledRun(
+			task,
+			{
+				// R7：执行侧真实 cwd（会话可能被切到别的工作区/工作树）
+				runCwd: (t) => {
+					const file = String(t.sessionFile ?? "").trim();
+					if (file) {
+						// 有转录就按转录（与投递同一份寻址口径），不拿可能歧义的运行时 id 去猜。
+						const byFile =
+							holderSvc?.getConversationBySessionFile?.(file) ?? target.getConversationBySessionFile?.(file);
+						const cwd = String(byFile?.cwd ?? "").trim();
+						if (cwd) return cwd;
+					}
+					const id = String(t.conversationId ?? "").trim();
+					if (!id) return undefined;
+					const cwd = holderSvc?.getConversation?.(id)?.cwd ?? target.getConversation?.(id)?.cwd;
+					return String(cwd ?? "").trim() || undefined;
+				},
+				wake: async (o) => {
+					const opts = {
+						...(o.sessionFile ? { sessionFile: o.sessionFile } : {}),
+						cwd: o.cwd,
+						taskId: o.taskId,
+					};
+					let triedHolder = false;
+					if (holderSvc?.wakeConversation) {
+						triedHolder = true;
+						const receipt = await holderSvc.wakeConversation(o.conversationId, o.text, opts);
+						if (receipt) return receipt;
+					}
+					// 通用引擎的对话关掉后没有转录可恢复：别让 pi 去认领一条不属于它的对话，直接说实话。
+					if (!holder && !String(o.sessionFile ?? "").trim()) {
+						return { ok: false, error: "原对话已关闭，且没有可恢复的转录地址" };
+					}
+					// 回退到**所选引擎**：pi 能按转录恢复（并会自验转录所有权），通用引擎只认自己开着的对话。
+					if ((!holder || (holder.engine === engineId && !triedHolder)) && target.wakeConversation) {
+						const receipt = await target.wakeConversation(o.conversationId, o.text, opts);
+						if (receipt) return receipt;
+					}
+					return { ok: false, error: `原对话已不在运行中（${engineId} 无法按转录恢复）` };
+				},
+				headless: (t) =>
+					target.chatFromScheduler
+						? target.chatFromScheduler(
+								{
+									id: t.id,
+									name: t.name,
+									cwd: t.cwd,
+									prompt: t.prompt,
+									model: t.model,
+									thinkingLevel: t.thinkingLevel,
+									...(t.botId ? { botId: t.botId } : {}),
+									...(t.newConversationPerRun ? { newConversation: true } : {}),
+								},
+								{ signal },
+							)
+						: Promise.resolve({ ok: false, error: `所选引擎「${engineId}」不支持运行定时任务` }),
+				notice: (level, text, textEn) => deps.notice(level, text, textEn),
 			},
-			wake: async (o) => {
-				const opts = {
-					...(o.sessionFile ? { sessionFile: o.sessionFile } : {}),
-					cwd: o.cwd,
-					taskId: o.taskId,
-				};
-				if (holderSvc?.wakeConversation) {
-					const receipt = await holderSvc.wakeConversation(o.conversationId, o.text, opts);
-					if (receipt) return receipt;
-				}
-				// 通用引擎的对话关掉后没有转录可恢复：别让 pi 去认领一条不属于它的对话，直接说实话。
-				if (!holder && !String(o.sessionFile ?? "").trim()) {
-					return { ok: false, error: "原对话已关闭，且没有可恢复的转录地址" };
-				}
-				// 回退到**所选引擎**：pi 能按转录恢复（并会自验转录所有权），通用引擎只认自己开着的对话。
-				if ((!holder || holder.engine === engineId) && target.wakeConversation) {
-					const receipt = await target.wakeConversation(o.conversationId, o.text, opts);
-					if (receipt) return receipt;
-				}
-				return { ok: false, error: `原对话已不在运行中（${engineId} 无法按转录恢复）` };
-			},
-			headless: (t) =>
-				target.chatFromScheduler
-					? target.chatFromScheduler({
-							id: t.id,
-							name: t.name,
-							cwd: t.cwd,
-							prompt: t.prompt,
-							model: t.model,
-							thinkingLevel: t.thinkingLevel,
-							...(t.botId ? { botId: t.botId } : {}),
-							...(t.newConversationPerRun ? { newConversation: true } : {}),
-						})
-					: Promise.resolve({ ok: false, error: `所选引擎「${engineId}」不支持运行定时任务` }),
-			notice: (level, text, textEn) => deps.notice(level, text, textEn),
-		});
+			{ signal },
+		);
+		if (signal?.aborted) {
+			// 中止后不再回写地址；但错误要说真话：投递等待自己报的「结果未知」比笼统的「任务已中止」更有用。
+			return { ok: false, error: result.error || "任务已中止" };
+		}
 		const nextAddress = addressToPersist(task, result);
 		if (nextAddress) {
 			try {
 				await deps.store().rebind(task.id, {
-					sessionFile: nextAddress.sessionFile ?? "",
-					conversationId: nextAddress.conversationId ?? "",
+					...(nextAddress.sessionFile !== undefined ? { sessionFile: nextAddress.sessionFile } : {}),
+					...(nextAddress.conversationId !== undefined ? { conversationId: nextAddress.conversationId } : {}),
 				});
 			} catch {}
 		}
@@ -174,8 +230,14 @@ function publishResult(
 		const taskLabel = String(task.name ?? "").trim() || task.id;
 		const targetConvId = result.conversationId || task.conversationId || undefined;
 		const targetSessionFile = result.sessionFile || task.sessionFile || undefined;
+		// 「已投递」与「已完成」不能共用一句话：wake 路径只等受理，报告还在那条对话里跑。
+		const title = result.ok
+			? result.accepted
+				? `定时任务已投递：${taskLabel}`
+				: `定时任务已完成：${taskLabel}`
+			: `定时任务执行失败：${taskLabel}`;
 		deps.publish({
-			title: result.ok ? `定时任务已完成：${taskLabel}` : `定时任务执行失败：${taskLabel}`,
+			title,
 			body: result.error ? result.error : task.prompt.slice(0, 160),
 			level: result.ok ? "success" : "error",
 			sourceKind: task.botId ? "bot" : "scheduler",

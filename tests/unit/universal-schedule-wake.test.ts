@@ -179,3 +179,16 @@ describe("通用引擎的定时任务唤醒（#1112）", () => {
 		await service.disposeAll();
 	});
 });
+
+describe("通用引擎无头执行的对话落点（契约：一律新建）", () => {
+	it("同一任务跑两轮 = 两条对话；「有就复用」只经 wake（引擎重启后那条测试已覆盖）", async () => {
+		const { service } = makeService();
+		const first = await service.chatFromScheduler({ id: "job-dup", name: "日报", cwd: dir, prompt: "汇报" });
+		const second = await service.chatFromScheduler({ id: "job-dup", name: "日报", cwd: dir, prompt: "汇报" });
+		expect(first.ok, first.error).toBe(true);
+		expect(second.ok, second.error).toBe(true);
+		expect(second.conversationId).toBeTruthy();
+		expect(second.conversationId).not.toBe(first.conversationId);
+		await service.disposeAll();
+	});
+});

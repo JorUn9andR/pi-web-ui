@@ -189,6 +189,7 @@ describe("SchedulerStore botId persistence & view", () => {
 			expect(afterRename.conversationId).toBe("c-old");
 
 			// 改换或清空 botId 时，清空旧会话绑定
+			// 清空 = 显式给 `""`：编辑是 patch 语义，「没给 = 不改」（面板清空 Bot 时就是这么发的）。
 			await store.upsert({
 				id: created.id,
 				name: "Bot 日报 v2",
@@ -196,11 +197,31 @@ describe("SchedulerStore botId persistence & view", () => {
 				kind: "cron",
 				spec: "0 9 * * *",
 				prompt: "run",
+				botId: "",
 			});
 			const afterClear = store.list().find((t) => t.id === created.id)!;
 			expect(afterClear.botId).toBeUndefined();
 			expect(afterClear.conversationId).toBe("");
 			expect(afterClear.sessionFile).toBe("");
+
+			// 省略 botId = 不动它（patch 语义）：编辑没提到的字段不能被静默重置。
+			const keep = await store.upsert({
+				name: "Bot 保留",
+				cwd: dir,
+				kind: "cron",
+				spec: "0 9 * * *",
+				prompt: "run",
+				botId: "bot-2",
+			});
+			await store.upsert({
+				id: keep.id,
+				name: "Bot 保留 v2",
+				cwd: dir,
+				kind: "cron",
+				spec: "0 9 * * *",
+				prompt: "run",
+			});
+			expect(store.list().find((t) => t.id === keep.id)?.botId).toBe("bot-2");
 
 			// 编辑未传 enabled / timezone / oneShot 时保留原值
 			const custom = await store.upsert({

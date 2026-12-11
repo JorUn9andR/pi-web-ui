@@ -1,34 +1,41 @@
 /**
  * 一次定时任务执行的 scope（Cordis 语义：**注册即 effect，卸载自动回滚**）。
  *
- * 一次执行要收尾的东西只有三样：中止信号、硬超时定时器、父 scope 里的登记。
- * 以前它们分散在 `fire()` 的局部变量与 `try/finally` 里，新增一种收尾原因（超时之后又加了
- * 用户取消时）就得再改一遍三处。现在收尾只有 `dispose(reason)` 一个出口：
+ * 一次执行要收尾的东西只有三样：中止信号、预算定时器、父 scope 里的登记。收尾只有 `dispose()` 一个出口：
  *
- * - `abort`     → `AbortSignal`（执行器据此停子进程 / 停轮次）
- * - `timeout`   → 同一个 abort，外加一个失败回执
- * - `settled`   → 正常收尾（定时器与信号一起回收）
+ * - `settled` → 执行真的结束了（正常收尾）
+ * - `stop`    → 停机 / 任务被删（abort，等执行自己停）
  *
- * 父 scope 是调度器自己的根：`SchedulerStore.stop()` 会连带中止所有在飞的执行，
- * 不需要每个调用点各自记得清理。
+ * **预算不是结束条件**（这是本模块唯一的口径）：`maxRunMs` 到点只做两件事——`abort()`（请求引擎停下）
+ * 与一次告警；`wait()` 仍然等执行器自己 settle。
+ *
+ * 旧实现在预算到点就伪造一个「超时结果」并释放槽位，而执行器根本不看 `signal`（引擎那一侧没人转发），
+ * 于是同一任务可以有两轮同实在飞：一边继续跑、一边被记成失败，下一轮还照样开。槽位属于「工作」，
+ * 不属于「我们的等待」，所以只能跟着工作一起结束。
+ *
+ * 父 scope 是调度器自己的根：`SchedulerStore.stop()` 会连带中止所有在飞的执行。
+ *
+ * 但**根不是唯一的中止来源**：scope 属于「这一轮」而不属于「这一代调度器」，`SchedulerStore.running`
+ * 存的就是它，所以删任务（`remove()`）能单独 dispose 这一轮。没有这一条，引擎不认 abort 时删掉的
+ * 任务会留一个永久占着并发槽位的僵尸轮次（面板与健康快照都看不见它）。
  */
 import { Scope } from "../packages/keel/src/scope.js";
-import type { SchedulerExecutorResult } from "./scheduler-tasks.js";
 
 export interface SchedulerRunScope {
-	/** 执行器拿到的中止信号。 */
+	/** 执行器拿到的中止信号（预算到点、停机、任务被删都会触发）。 */
 	readonly signal: AbortSignal;
-	/** 执行 promise 与硬超时赛跑；没设超时就是原 promise。 */
-	race(work: Promise<SchedulerExecutorResult>): Promise<SchedulerExecutorResult>;
+	/** 执行期间是否已经花光预算（终态文案据此如实说「超时」）。 */
+	readonly budgetExceeded: boolean;
+	/** 等执行结束。预算到点只 abort + 回调一次，结果仍由执行器自己给。 */
+	wait<T>(work: Promise<T>, onBudget: () => void): Promise<T>;
 	/** 唯一收尾出口（幂等）。 */
 	dispose(reason: string): void;
 }
 
 export function createSchedulerRunScope(input: {
 	taskId: string;
-	/** 硬超时毫秒数；0 = 不限制。 */
+	/** 等待预算毫秒数；0 = 不设预算（画布这类自带 deadline 的执行）。 */
 	maxRunMs: number;
-	timeoutMessage: string;
 	/** 调度器根 scope（`stop()` 时连同中止）；缺省 = 独立 scope（单测直接 tick 的场景）。 */
 	parent?: Scope;
 }): SchedulerRunScope {
@@ -36,23 +43,40 @@ export function createSchedulerRunScope(input: {
 		? input.parent.derive(`scheduler:run:${input.taskId}`)
 		: new Scope(undefined, `scheduler:run:${input.taskId}`);
 	const ac = new AbortController();
-	// 先登记的 effect 后回滚：先清定时器，再 abort（顺序不影响语义，但保持一致）。
 	scope.effect(() => () => ac.abort());
-	let timeout: Promise<SchedulerExecutorResult> | null = null;
-	if (input.maxRunMs > 0) {
-		let handle: ReturnType<typeof setTimeout> | null = null;
-		timeout = new Promise<SchedulerExecutorResult>((resolve) => {
-			handle = setTimeout(() => resolve({ ok: false, error: input.timeoutMessage }), input.maxRunMs);
-			// 与旧实现一致：单次执行的兜底定时器不吊住进程退出。
-			handle.unref?.();
-		});
-		scope.effect(() => () => {
-			if (handle) clearTimeout(handle);
-		});
-	}
+	let budgetHit = false;
+	let budgetTimer: ReturnType<typeof setTimeout> | null = null;
+
+	const clearBudget = (): void => {
+		if (!budgetTimer) return;
+		clearTimeout(budgetTimer);
+		budgetTimer = null;
+	};
+
 	return {
 		signal: ac.signal,
-		race: (work) => (timeout ? Promise.race([work, timeout]) : work),
+		get budgetExceeded(): boolean {
+			return budgetHit;
+		},
+		async wait<T>(work: Promise<T>, onBudget: () => void): Promise<T> {
+			if (input.maxRunMs > 0 && !budgetHit) {
+				budgetTimer = setTimeout(() => {
+					budgetTimer = null;
+					budgetHit = true;
+					// 先请求停止再告警：文案说的是「已经在停」，不是「我们不要了」。
+					ac.abort();
+					onBudget();
+				}, input.maxRunMs);
+				// 与旧实现一致：预算定时器不吊住进程退出。
+				budgetTimer.unref?.();
+				scope.effect(() => clearBudget);
+			}
+			try {
+				return await work;
+			} finally {
+				clearBudget();
+			}
+		},
 		dispose: (reason) => scope.dispose(reason),
 	};
 }

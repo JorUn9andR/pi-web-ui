@@ -522,6 +522,15 @@ function LoadedSettingsModal({
 											tasks={chat.schedulerTasks}
 											cwd={chat.state?.cwd ?? ""}
 											models={settings.subagentModels}
+											// 只读视图 / 拿不到转录就不给改绑入口：没有持久身份的「绑定」只会造出新的串台。
+											activeConversation={
+												chat.state && !chat.state.readOnly && chat.state.sessionFile
+													? {
+															conversationId: chat.state.conversationId,
+															sessionFile: chat.state.sessionFile,
+														}
+													: undefined
+											}
 										/>
 									)}
 									{tab === "tools" && isPi && (

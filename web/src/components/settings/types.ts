@@ -81,7 +81,15 @@ export interface SettingsModalProps {
 			exitCode: number | null;
 			command?: CommandDef;
 		}[];
-		state?: { cwd: string; conversationId: string; delegateMode?: boolean } | null;
+		state?: {
+			cwd: string;
+			conversationId: string;
+			delegateMode?: boolean;
+			/** 当前对话的转录文件：设置面板的「绑定到当前对话」靠它（寻址只认持久身份）。 */
+			sessionFile?: string;
+			/** 只读视图（子代理转录等）：不给改绑入口。 */
+			readOnly?: boolean;
+		} | null;
 		activeConversationId?: string | null;
 		schedulerTasks: SchedulerTaskView[];
 		mcpOAuthResult?: Extract<ServerMessage, { type: "mcp_oauth_result" }> | null;
