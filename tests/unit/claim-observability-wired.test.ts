@@ -62,9 +62,19 @@ describe("并行认领的读侧接线（防「只写不读」复发）", () => {
 		const index = stripComments(read("server/index.ts"));
 		expect(index).toContain("claimReminder:");
 		expect(index).toContain("claimBriefingText({");
-		expect(index).toContain("claimStore.list(cwd)");
+		// 读侧只有一条路（`refreshClaimsForTurn`）：同一份表 + 顺带收掉本对话上一轮的遗留。
+		expect(index).toContain("refreshClaimsForTurn(claimStore");
 		// 简报与工具必须读同一个认领表实例：各建一份 = 并行互斥当场失效。
 		expect(index.match(/store: \(\) => claimStore/g)?.length ?? 0).toBeGreaterThan(0);
+	});
+
+	it("换轮收尾有实现：本对话上一轮的认领在下一轮开始时释放（不是「run end 自动释放」的空承诺）", () => {
+		const tool = stripComments(read("server/claim-files-tool.ts"));
+		const fn = tool.slice(tool.indexOf("export function refreshClaimsForTurn"));
+		expect(fn).toContain("store.release(cwd, convId)");
+		expect(fn).toContain("ownerConvId !== convId");
+		const universal = stripComments(read("server/universal/universal-session.ts"));
+		expect(universal).toContain("refreshClaimsForTurn(this.claimStore?.()");
 	});
 
 	it("内核把端口转成每轮提醒（engine-sessions → registry → 适配器扩展）", () => {

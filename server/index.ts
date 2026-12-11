@@ -176,7 +176,7 @@ import { makePhoneTool } from "./phone-tool.js";
 import { runWorkspaceCommand } from "./workspace-queue.js";
 import { makeBrowserScriptTool } from "./browser-script-tool.js";
 import { makeBrowserDesignTool } from "./browser-design-tool.js";
-import { claimBriefingText, makeClaimFilesTool } from "./claim-files-tool.js";
+import { claimBriefingText, makeClaimFilesTool, refreshClaimsForTurn } from "./claim-files-tool.js";
 import { extractTouches } from "./conversation-touches.js";
 import { makeEnginePluginTool } from "./engine-plugin-tool.js";
 import { makeObsRecallTool } from "./obs-recall-tool.js";
@@ -184,7 +184,7 @@ import { ClaimStore } from "./claim-store.js";
 import { makeCanvasTool } from "./canvas/canvas-agent-tool.js";
 import { buildCompactionInstructions, makeCompactContextTool } from "./compact-context-tool.js";
 import { discoverDiskSkills } from "./skill-discovery.js";
-import { SchedulerStore } from "./scheduler-tasks.js";
+import { schedulerHealth, SchedulerStore } from "./scheduler-tasks.js";
 import { createSchedulerExecutor, type SchedulerWakeEngine } from "./scheduler-executor.js";
 import { BackgroundExecutorRegistry } from "./background-executors.js";
 import { HeadlessBrowserFallback } from "./headless-browser.js";
@@ -221,7 +221,7 @@ import {
 } from "./web-build.js";
 import { storageIntegritySnapshot } from "./versioned-doc.js";
 import { backgroundTaskHost, disposeBackgroundTaskHost } from "./bg-tasks/host.js";
-import { JOB_TASK_PREFIX, outputSize, readFromOffset, readTailText } from "./bg-tasks/index.js";
+import { cleanJobId, outputSize, readFromOffset, readTailText } from "./bg-tasks/index.js";
 import { buildLangCookie, readLangCookie, renderUnauthorizedHtml, resolvePageLang } from "./unauthorized-page.js";
 import { formatStartupBannerLines } from "./startup-banner.js";
 import { getAppVersion, getPkgRoot } from "./pkg-info.js";
@@ -1175,10 +1175,24 @@ app.get("/api/file", async (req, res) => {
 	}
 });
 
+/**
+ * 面板的 job 日志 / stdin 两条 HTTP 路由的**隔离判据**：必须显式给 `clientId`。
+ *
+ * 为什么（issue 级现场）：这两条不走 WS 消息，拿不到「这条连接是谁」，于是以前直接查进程单例
+ * 注册表 —— 任何已认证客户端都能读别人任务的日志，还能往别人正在跑的进程 stdin 里写数据
+ * （`writeInput` 对 `sleep` / 等口令的进程就是命令注入面）。而 `ClientJobs` 早就写着
+ * 「别人的任务读/停一律当不存在」。这里补上同一套判据：走视图，无主一律 404。
+ *
+ * 用 `transientView`（不 memoize）：路由的 `clientId` 来自请求参数，按它建常驻视图会被乱传的 id 撑大。
+ */
 app.get("/api/bg-tasks/:id/log", (req, res) => {
-	const rawId = String(req.params.id ?? "").trim();
-	const id = rawId.startsWith(JOB_TASK_PREFIX) ? rawId.slice(JOB_TASK_PREFIX.length) : rawId;
-	const task = backgroundTaskHost(DATA_DIR).get(id);
+	const clientId = String(req.query.clientId ?? "").trim();
+	if (!clientId) {
+		res.status(400).json({ error: "Missing clientId" });
+		return;
+	}
+	const id = cleanJobId(String(req.params.id ?? ""));
+	const task = backgroundTasks.transientView(clientId).get(id);
 	if (!task) {
 		res.status(404).json({ error: "Background task not found" });
 		return;
@@ -1190,25 +1204,35 @@ app.get("/api/bg-tasks/:id/log", (req, res) => {
 			res.status(400).json({ error: "Invalid offset" });
 			return;
 		}
-		const { text, next } = readFromOffset(task.outputPath, Math.floor(offset));
-		res.json({ text, next, status: task.status, exitCode: task.exitCode ?? null });
+		// `pending > 0`：这一窗没读完，前端据此再拉一轮（终态也一样），别把尾巴丢掉。
+		const { text, next, pending } = readFromOffset(task.logPath, Math.floor(offset));
+		res.json({ text, next, pending, status: task.state, exitCode: task.exitCode ?? null });
 		return;
 	}
 	const tailLines = Math.max(1, Math.min(500, Number(req.query.tail) || 120));
-	const text = readTailText(task.outputPath, tailLines);
-	const next = outputSize(task.outputPath);
-	res.json({ text, next, status: task.status, exitCode: task.exitCode ?? null });
+	const text = readTailText(task.logPath, tailLines);
+	const next = outputSize(task.logPath);
+	res.json({ text, next, pending: 0, status: task.state, exitCode: task.exitCode ?? null });
 });
 
 app.post("/api/bg-tasks/:id/input", (req, res) => {
-	const rawId = String(req.params.id ?? "").trim();
-	const id = rawId.startsWith(JOB_TASK_PREFIX) ? rawId.slice(JOB_TASK_PREFIX.length) : rawId;
+	const clientId = String(req.query.clientId ?? "").trim();
+	if (!clientId) {
+		res.status(400).json({ error: "Missing clientId" });
+		return;
+	}
+	const id = cleanJobId(String(req.params.id ?? ""));
 	const input = typeof req.body?.input === "string" ? req.body.input : "";
 	if (!input) {
 		res.status(400).json({ error: "Missing input" });
 		return;
 	}
-	const result = backgroundTaskHost(DATA_DIR).writeInput(id, input);
+	const view = backgroundTasks.transientView(clientId);
+	if (!view.get(id)) {
+		res.status(404).json({ error: "Background task not found" });
+		return;
+	}
+	const result = view.writeInput(id, input);
 	if (!result.ok) {
 		res.status(400).json({ error: result.error ?? "Failed to write stdin" });
 		return;
@@ -2341,13 +2365,9 @@ function ensureEngine(engine: EngineId): EngineService {
 			// 模型运行时 / 凭证 / 提示词口径全归宿主；内核只转发并回一帧。
 			scmCommitMessage: (sinks) =>
 				createCoreScmCommitMessage({ agentDir: getAgentDir(), stateStore: sharedStateStore, ...sinks }),
-			// 后台任务面：端口/插件行归本引擎 tracker，job 注册表归宿主共享服务，切引擎不丢任务。
-			background: (sinks) =>
-				createCoreBackground({
-					dataDir: DATA_DIR,
-					...sinks,
-					jobs: backgroundTasks.registryFor(sinks.clientId, sinks.getClientId),
-				}),
+			// 后台任务面：面板（端口/插件/job 行）由 `createBackgroundPanel` 统一装配，
+			// 人操作（起脚本 / 重启 / 停 job）与工具面注册表都走宿主共享服务 —— 切引擎不丢任务。
+			background: (sinks) => createCoreBackground({ ...sinks, tasks: backgroundTasks }),
 			plugins: (sinks) =>
 				createCorePlugins({
 					...sinks,
@@ -2419,6 +2439,12 @@ function ensureEngine(engine: EngineId): EngineService {
 					sessionFile: conv.meta.sessionFile,
 				}),
 			}),
+			// 截断历史（编辑重问 / 重新生成）前，把被丢弃分支里真实创建过、还没启动的定时任务取消掉（#966）。
+			// 调度存储只有宿主这一份：`cancelUnstartedFromCalls` 自己负责「先落盘、后 commit」的顺序。
+			// 不接的后果：一条被用户编辑掉的 prompt 里建的 `schedule` 任务还会照旧触发。
+			cancelDiscardedSchedules: async (input) => {
+				await scheduler.cancelUnstartedFromCalls(input.sessionFile, input.toolCallIds, input.commit);
+			},
 			// LSP：客户端/语言服务器子进程全在宿主叶子 `server/lsp-tool.ts`（内核不 spawn）。
 			// `patch` 的实时诊断与 `lsp` 工具本体都从这里进去；没装语言服务器时诊断返回 null（老口径：尽力而为）。
 			lsp: {
@@ -2437,6 +2463,8 @@ function ensureEngine(engine: EngineId): EngineService {
 							cwd: () => cwd,
 							activeConversationId: () => conversationId,
 							...(botId ? { botId: () => botId } : {}),
+							// 标准引擎就是 pi：无头执行落回 pi（与工具桥接那边同一口径）。
+							engine: () => "pi",
 							// 转录里登记过的 schedule 调用要被历史截断/丢弃时能取消（老 #966 口径）。
 							executionSource: () => ({ cwd, conversationId, sessionFile: sessionFile?.() ?? "" }),
 						},
@@ -2467,7 +2495,8 @@ function ensureEngine(engine: EngineId): EngineService {
 						return claimBriefingText({
 							cwd,
 							self: { convId: conversationId, title },
-							claims: claimStore.list(cwd),
+							// 新一轮开始 = 本对话上一轮已结束：先放掉它留下的认领，再读表。
+							claims: refreshClaimsForTurn(claimStore, cwd, conversationId),
 							peers,
 							touches: () => extractTouches(input.messages as never),
 						});
@@ -3215,11 +3244,9 @@ backgroundExecutors.register({
 	start: () => {
 		scheduler.start();
 	},
-	health: () => {
-		const tasks = scheduler.list();
-		const enabled = tasks.filter((t) => t.enabled).length;
-		return { ok: true, detail: `${tasks.length} task(s), ${enabled} enabled`, stats: { tasks: tasks.length, enabled } };
-	},
+	// 判据（读盘失败 / 到期未触发 / 在跑数 / 最近失败）全在 `schedulerHealth()`：引导文件只转交一份视图
+	// 加一份运行时事实（在飞执行含孤儿、读盘错误）。
+	health: () => schedulerHealth(scheduler.list(), Date.now(), scheduler.runtimeState()),
 });
 backgroundExecutors.register({
 	id: "plugins:always-on",
@@ -4922,6 +4949,12 @@ const stopControl = startControlServer({
 });
 
 const SHUTDOWN_FORCE_EXIT_MS = 5000;
+/**
+ * 强制退出预算里留给「落盘之后」的收尾（服务 / 插件 / 子进程）：`scheduler.flush()` 的 drain
+ * 只能用剩余时间，不能把整个预算吃掉——那一来 force exit 就会抢在终态记录之前，
+ * 下次启动把一次我们自己中止的运行报成「结果未知」（正是 flush 要避免的那件事）。
+ */
+const SHUTDOWN_TEARDOWN_HEADROOM_MS = 1500;
 
 let shuttingDown = false;
 async function shutdown(signal: "SIGINT" | "SIGTERM" = "SIGINT"): Promise<void> {
@@ -4956,6 +4989,8 @@ async function shutdown(signal: "SIGINT" | "SIGTERM" = "SIGINT"): Promise<void> 
 		process.exit(1);
 	}, SHUTDOWN_FORCE_EXIT_MS);
 	forceExitTimer.unref();
+	// 与 forceExitTimer 同一时刻起算：flush 拿到的是「绝对截止时刻 − 后续收尾余量」。
+	const drainDeadline = Date.now() + SHUTDOWN_FORCE_EXIT_MS - SHUTDOWN_TEARDOWN_HEADROOM_MS;
 	let code = 0;
 	try {
 		clearInterval(heartbeatTimer);
@@ -4964,6 +4999,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM" = "SIGINT"): Promise<void> 
 		await headlessBrowser.close();
 		stopControl();
 		scheduler.stop();
+		await scheduler.flush(drainDeadline);
 		canvasTriggerPoller.stop();
 		await canvasTriggerStore.flush();
 		await pluginMgr.dispose();

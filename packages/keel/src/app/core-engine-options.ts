@@ -44,6 +44,13 @@ export interface CoreEngineOptions extends HostFaceFactories {
 		conversation: Conversation,
 	) => Partial<import("../domains/sessions/retain.js").DisplaceRetainFacts>;
 	/**
+	 * 截断历史（编辑重问 / 重新生成）前取消被丢弃分支里创建、还没启动的定时任务（#966）。
+	 *
+	 * 宿主实现固定是 `SchedulerStore.cancelUnstartedFromCalls`（它同时负责「先落盘、后 commit」的顺序）。
+	 * 缺省 = 不取消：那条被编辑掉的 `schedule` 工具调用会留下一个照样触发的任务，用户只会觉得「见鬼」。
+	 */
+	cancelDiscardedSchedules?: (input: import("../domains/turns/index.js").CancelDiscardedInput) => Promise<void>;
+	/**
 	 * LSP 面（宿主实现：宿主叶子 `server/lsp-tool.ts` 的 `getLiveLspDiagnostics` / `makeLspTool`）。
 	 * 语言客户端与语言服务器子进程全在宿主（内核不 spawn），这里只拿「一次诊断查询」与「工具定义」。
 	 * 缺省 = 能力未接：`patch` 不附带诊断、`lsp` 工具不注册（老口径本来就是尽力而为，不抛）。

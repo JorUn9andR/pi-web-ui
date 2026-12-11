@@ -1,6 +1,12 @@
 export { TurnRejectedError, TurnRunner, type TurnRunnerDeps } from "./turn-runner.js";
 export { prepareUserTurn, type PreparedUserTurn, type PrepareUserTurnInput } from "./attachments.js";
-export { createTurnsEditHandlers, type ReaskPort, type TurnsEditDeps, type TurnsEditHandlers } from "./edits.js";
+export {
+	createTurnsEditHandlers,
+	type CancelDiscardedInput,
+	type ReaskPort,
+	type TurnsEditDeps,
+	type TurnsEditHandlers,
+} from "./edits.js";
 export {
 	discardedScheduleCalls,
 	findTurnBaseEntryId,

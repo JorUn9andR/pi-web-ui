@@ -23,7 +23,7 @@ export interface NativeCliRuntime {
 	/** 推一帧 `conversations`（CLI 行与标题都从这一帧出去）。 */
 	readonly pushConversations: () => void;
 	/** CLI 转录落盘了：会话目录的根由它定（历史列表的重扫依据）。 */
-	noteSessionFile?(file: string): void;
+	noteSessionFile?(file: string, cwd?: string): void;
 	/** 重扫历史列表（新转录落盘后）。 */
 	refreshSessions?(): void;
 	/** 内核这份 CLI 账（由运行时持有：`conversations` 帧按同一份账投影状态）。 */
@@ -46,7 +46,9 @@ export function createNativeCliHandlersFor(runtime: NativeCliRuntime): NativeCli
 		cwd: () => runtime.cwd,
 		activeConversationId: () => runtime.activeConversationId(),
 		pushConversations: () => runtime.pushConversations(),
-		...(runtime.noteSessionFile ? { noteSessionFile: (file: string) => runtime.noteSessionFile?.(file) } : {}),
+		...(runtime.noteSessionFile
+			? { noteSessionFile: (file: string, cwd?: string) => runtime.noteSessionFile?.(file, cwd) }
+			: {}),
 		...(runtime.refreshSessions ? { refreshSessions: () => runtime.refreshSessions?.() } : {}),
 		...(runtime.nativeCliState ? { state: runtime.nativeCliState } : {}),
 		flushSnapshot: () => runtime.publisher.request(),

@@ -100,8 +100,12 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 			}));
 
 	const sendWarning = (text: string, textEn: string): void => {
-		if (runtime.options.transport.isClosed()) return;
-		runtime.options.transport.send({ type: "notice", level: "warning", text, textEn });
+		// 告警是 best-effort：传输层已经关了 / 不存在 / 发不出去，都不能反过来毒死调用方
+		// （错误路径里的二次抛错会变成 unhandled rejection）。
+		try {
+			if (runtime.options.transport.isClosed()) return;
+			runtime.options.transport.send({ type: "notice", level: "warning", text, textEn });
+		} catch {}
 	};
 
 	const ledgerFor = (owner: ClientRuntime) => {
@@ -151,8 +155,11 @@ export function createSubagentRuntime(options: SubagentRuntimeOptions): Subagent
 			return record?.notifiedAt !== undefined || record?.notifyError !== undefined;
 		},
 		warn: (text, textEn) => {
-			if (runtime.options.transport.isClosed()) return;
-			runtime.options.transport.send({ type: "notice", level: "warning", text, textEn });
+			// 与 `sendWarning` 同理：这条路径只会在「投递失败」时跑，它自己再抛就是同一次故障的第二次爆炸。
+			try {
+				if (runtime.options.transport.isClosed()) return;
+				runtime.options.transport.send({ type: "notice", level: "warning", text, textEn });
+			} catch {}
 		},
 	});
 

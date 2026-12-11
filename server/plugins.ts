@@ -71,6 +71,9 @@ import {
 	flushScheduleRecords,
 	type CronParts,
 } from "./plugin-schedule.js";
+// 槽位数学只有一份（`nextSlotFrom`）：插件定时任务和面板任务共用同一条「周期不漂」不变量，
+// 旧实现用「本次跑完 + 间隔」推进，慢一轮就把后续每次触发都往后拖一个执行时长。
+import { nextSlotFrom } from "./scheduler-model.js";
 import { PluginPermissionStore, type PermissionFamily } from "./plugin-permissions.js";
 import { getAppVersion } from "./pkg-info.js";
 import {
@@ -4633,6 +4636,8 @@ export class PluginManager {
 				let timer: NodeJS.Timeout | undefined;
 				let grace: NodeJS.Timeout | undefined;
 				let cancelled = false;
+				/** 上一轮还没结束：定时到达的新一轮直接跳过（不叠并发）。 */
+				let running = false;
 				const nextText = (): string | null => {
 					if (parts) {
 						try {
@@ -4646,7 +4651,8 @@ export class PluginManager {
 				};
 				const statusText = (): string => {
 					const next = nextText();
-					return next === null ? "不再触发（表达式在一年内不会命中）" : `下次 ${next}`;
+					const suffix = running ? "（上一轮仍在执行）" : "";
+					return next === null ? "不再触发（表达式在一年内不会命中）" : `下次 ${next}${suffix}`;
 				};
 				let bgRefresh: (() => void) | undefined;
 				let bgUnreg: (() => void) | undefined;
@@ -4682,6 +4688,12 @@ export class PluginManager {
 				}
 				const fire = (): void => {
 					if (cancelled) return;
+					// 重入保护：fn 比间隔慢时不能叠着跑（内置调度器的 `running` 是同一口径）。
+					// 没这一道，一个“每分钟检查一次”的慢任务会跑到 N 层并发，日志/内存/downstream 全乱。
+					if (running) {
+						console.warn(`[plugin:${info.id}] scheduled task ${sid} still running; skipped this tick`);
+						return;
+					}
 					if (persistent) {
 						const records = loadScheduleRecords(stateDir);
 						const rec = records[sid];
@@ -4690,48 +4702,63 @@ export class PluginManager {
 							saveScheduleRecords(stateDir, records);
 						}
 					}
+					const settle = (): void => {
+						running = false;
+						bgRefresh?.();
+					};
+					running = true;
+					bgRefresh?.();
 					try {
 						const r = (fn as () => unknown)();
 						if (r instanceof Promise) {
-							r.catch((err) => console.error(`[plugin:${info.id}] scheduled task failed:`, err));
+							r.then(settle, (err) => {
+								console.error(`[plugin:${info.id}] scheduled task failed:`, err);
+								settle();
+							});
+						} else {
+							settle();
 						}
 					} catch (err) {
 						console.error(`[plugin:${info.id}] scheduled task failed:`, err);
+						settle();
 					}
-					bgRefresh?.();
 				};
-				let dueAt = parts ? nextCronFire(parts, Date.now()) : null;
-				const armCron = (): void => {
-					if (cancelled || !parts || dueAt === null) return;
+				// 排期形状（与 `SchedulerStore` 同一份槽位数学）：这里没有任务行，只借 `nextSlotFrom` 的纯函数。
+				const scheduleShape: { kind: "cron" | "interval"; spec: string } = {
+					kind: parts ? "cron" : "interval",
+					spec: specText,
+				};
+				const nextSlot = (slot: number, at: number): number | null => nextSlotFrom(scheduleShape, slot, at);
+				let dueAt: number | null = nextSlot(Date.now(), Date.now());
+				const armNext = (): void => {
+					if (cancelled || dueAt === null) return;
 					timer = setTimeout(
 						() => {
 							if (cancelled || dueAt === null) return;
-							if (Date.now() >= dueAt) {
+							const now = Date.now();
+							if (now >= dueAt) {
+								const slot = dueAt;
+								// 下一格锁在**计划槽位**上（不是「本次跑完 + 间隔」）：慢一轮只跳过槽位，不把周期拖长。
+								dueAt = nextSlot(slot, now);
 								fire();
-								dueAt = nextCronFire(parts, Date.now());
 							}
-							armCron();
+							armNext();
 						},
 						armDelay(dueAt, Date.now()),
 					);
 					timer.unref?.();
 				};
-				if (parts) armCron();
-				else {
-					timer = setInterval(fire, ms);
-					timer.unref?.();
-				}
+				armNext();
 				if (persistent && catchUp === "once") {
 					const refTime =
 						loadScheduleRecords(stateDir)[sid]?.lastRun ?? loadScheduleRecords(stateDir)[sid]?.createdAt ?? Date.now();
-					const missed = parts
-						? (() => {
-								const at = nextCronFire(parts, refTime);
-								return at !== null && at <= Date.now();
-							})()
-						: refTime + ms <= Date.now();
+					// 「错过了一格」= 从上次记录往后推的第一格已经到点（cron / 间隔同一条口径）。
+					const firstSlotAfter = nextSlot(refTime, refTime);
+					const missed = firstSlotAfter !== null && firstSlotAfter <= Date.now();
 					if (missed) {
-						grace = setTimeout(() => fire(), 15_000);
+						grace = setTimeout(() => {
+							if (!cancelled) fire();
+						}, 15_000);
 						grace.unref?.();
 					}
 				}

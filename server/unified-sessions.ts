@@ -122,11 +122,23 @@ export class UnifiedSessionIndex {
 		await this.writeChain;
 	}
 
-	/** 同步某个引擎在指定项目下的历史列表（替换该引擎+项目原有的索引条目）。 */
-	syncEngineSessions(engine: EngineId, cwd: string | undefined, sessions: SessionSummary[]): void {
+	/**
+	 * 同步某个引擎在指定项目下的历史列表。
+	 *
+	 * `complete`（缺省 true）= 这一帧是**全集合**，不在帧里的条目标即失效；
+	 * `false` = 这一帧是被 `limit` 截过的**一页**，只能 upsert，不能删 — 分页的帧无法证明「其余不存在」。
+	 * 拿页当全集会把持久化索引（重启后的预热缓存 / 跨引擎搜索）永久削到一页大小。
+	 */
+	syncEngineSessions(
+		engine: EngineId,
+		cwd: string | undefined,
+		sessions: SessionSummary[],
+		options?: { complete?: boolean },
+	): void {
 		if (!cwd) return;
 		const cwdKey = normalizePathKey(cwd);
 		if (!cwdKey) return;
+		const complete = options?.complete !== false;
 		let changed = false;
 		const nextKeys = new Set<string>();
 
@@ -154,6 +166,7 @@ export class UnifiedSessionIndex {
 		}
 
 		for (const [k, existing] of this.entries) {
+			if (!complete) break;
 			if (existing.engine === engine && existing.cwdKey === cwdKey && !nextKeys.has(k)) {
 				this.deleteEntryByKey(k);
 				changed = true;

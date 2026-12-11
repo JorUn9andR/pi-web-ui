@@ -23,7 +23,7 @@ export const CLAIM_FILES_ACTIONS = ["claim", "release", "list"] as const;
 export const CLAIM_FILES_PROMPT_GUIDELINES = [
 	"Claim before your first edit once you know the paths: this table is how a parallel run sees you coming",
 	"Conflicting paths come back as conflicts (first-wins): steer around them or ask the user, never overwrite",
-	"Claims are advisory and short-lived (run end / TTL): a stale table is not permission to edit someone else's file",
+	"Claims are advisory and short-lived (this conversation's claims are released at its next turn start, and by TTL): a stale table is not permission to edit someone else's file",
 ];
 
 type ClaimFilesAction = (typeof CLAIM_FILES_ACTIONS)[number];
@@ -48,7 +48,8 @@ export function makeClaimFilesTool(host: ClaimFilesHost, lang?: () => ServerLang
 	return defineTool({
 		name: CLAIM_FILES_TOOL_NAME,
 		label: "Claim files to avoid parallel conflicts",
-		description: "Advisory file reservation for parallel runs (auto-releases on run end).",
+		description:
+			"Advisory file reservation for parallel runs: first-wins, released when this conversation starts its next turn (or by TTL).",
 		promptSnippet: "claim paths before your first edit when the project may run in parallel",
 		promptGuidelines: [...CLAIM_FILES_PROMPT_GUIDELINES],
 		parameters: Type.Object({
@@ -86,16 +87,36 @@ export function makeClaimFilesTool(host: ClaimFilesHost, lang?: () => ServerLang
 						{ cwd, total: 0, claims: [] },
 					);
 				}
-				const lines = rows.map(
-					(c) =>
-						`- ${c.path} · 「${c.ownerTitle}」${c.note ? ` · ${c.note}` : ""} · ${pick(
+				const lines = rows.map((c) => {
+					const own = c.ownerConvId === self.convId;
+					const ttl = fmtTtl(Math.max(0, c.expiresAt - Date.now()));
+					const who = pick(
+						L,
+						own ? "（本对话）" : "（其它对话）",
+						own ? "(this conversation)" : "(another conversation)",
+						own ? "claimfiles.list.own" : "claimfiles.list.other",
+					);
+					return `- ${c.path} · 「${c.ownerTitle}」${who}${c.note ? ` · ${c.note}` : ""} · ${pick(
+						L,
+						`剩约 ${ttl}`,
+						`~${ttl} left`,
+						"claimfiles.list.ttl",
+						{ ttl },
+					)}`;
+				});
+				// 本对话自己的（前几轮遗留）必须能认出来：否则读表的人会把它们当成并发会话——真这么误判过。
+				const ownCount = rows.filter((c) => c.ownerConvId === self.convId).length;
+				if (ownCount > 0) {
+					lines.push(
+						pick(
 							L,
-							`剩约 ${fmtTtl(Math.max(0, c.expiresAt - Date.now()))}`,
-							`~${fmtTtl(Math.max(0, c.expiresAt - Date.now()))} left`,
-							"claimfiles.list.ttl",
-							{ ttl: fmtTtl(Math.max(0, c.expiresAt - Date.now())) },
-						)}`,
-				);
+							`（其中 ${ownCount} 条是本对话留下的：下一轮开始时会自动释放；现在也能用 action="release" 清掉。）`,
+							`(${ownCount} of them are from this conversation: released automatically at its next turn; you can also clear them now with action="release".)`,
+							"claimfiles.list.own.tail",
+							{ count: ownCount },
+						),
+					);
+				}
 				return text(
 					`${pick(
 						L,
@@ -107,7 +128,12 @@ export function makeClaimFilesTool(host: ClaimFilesHost, lang?: () => ServerLang
 					{
 						cwd,
 						total: rows.length,
-						claims: rows.map((c) => ({ path: c.path, ownerTitle: c.ownerTitle, note: c.note })),
+						claims: rows.map((c) => ({
+							path: c.path,
+							ownerTitle: c.ownerTitle,
+							note: c.note,
+							own: c.ownerConvId === self.convId,
+						})),
 					},
 				);
 			}
@@ -233,6 +259,19 @@ export function makeClaimFilesTool(host: ClaimFilesHost, lang?: () => ServerLang
 export interface ParallelPeerView {
 	title: string;
 	isSubagent?: boolean;
+}
+
+/**
+ * 新一轮开始时的认领收尾：本对话上一轮已经结束，它留下的认领不再代表「正在开工」。
+ *
+ * 旧实现只靠 TTL，认领能活过好几十轮；下一条对话（甚至本对话的下一轮）看到它们，
+ * 会当成并发会话去绕行——真这么误判过。释放是异步的，所以读侧同步过滤掉自己的旧行，
+ * 不让「刚发起的释放还没落盘」变成一次假提示。
+ */
+export function refreshClaimsForTurn(store: ClaimStore | undefined, cwd: string, convId: string): Claim[] {
+	if (!store) return [];
+	void store.release(cwd, convId).catch(() => {});
+	return store.list(cwd).filter((c) => c.ownerConvId !== convId);
 }
 
 export interface ClaimBriefingInput {

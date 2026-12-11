@@ -4,6 +4,7 @@ import type { NativeCliConfig } from "../../protocol.js";
 import { mapSessionsConcurrent } from "../../session-scan.js";
 import { scanSessionListInfo, type SessionListInfo, type SessionListScanState } from "../../session-list-scan.js";
 import { compareText } from "./order.js";
+import { normalizePathKey } from "../../projects-schema.js";
 
 /** 磁盘历史条目：`SessionListInfo` 在域内的窄面，只留列表要用的字段。 */
 export interface HistoryEntry {
@@ -25,12 +26,20 @@ export interface ScanHistoryInput {
 	state?: ReadonlyMap<string, SessionListScanState>;
 	/** 最多返回多少条（按 `updatedAt` 降序取前 N）；不给就全量。 */
 	limit?: number;
+	/**
+	 * 只保留**属于这个 cwd** 的会话（按转录头里的 `cwd` 归属）。
+	 * 扁平会话根（`PI_CODING_AGENT_SESSION_DIR`）下所有项目共用一个目录，不传它就会把别的项目的历史
+	 * 当成这个项目的（更糟：按项目删除时会把别人的转录删了）。头里没写 cwd 的条目无法归属，一并丢弃。
+	 */
+	matchCwd?: string;
 }
 
 export interface ScanHistoryResult {
 	entries: HistoryEntry[];
 	/** 本轮每个文件的续扫状态，下次原样作为 `state` 传回来即可增量续扫。 */
 	states: Map<string, SessionListScanState>;
+	/** 归一化后、`limit` 截断前的条数（`hasMore` 只能拿它与 `entries.length` 比）。 */
+	total: number;
 	/** 目录不存在 / 不可读：调用方据此区分「真没有历史」与「这次没读到」。 */
 	skipped: boolean;
 }
@@ -75,7 +84,7 @@ export async function scanHistory(input: ScanHistoryInput): Promise<ScanHistoryR
 	try {
 		names = await fsPromises.readdir(input.root);
 	} catch {
-		return { entries: [], states, skipped: true };
+		return { entries: [], states, total: 0, skipped: true };
 	}
 	const files = names
 		.filter((name) => name.endsWith(".jsonl"))
@@ -89,9 +98,14 @@ export async function scanHistory(input: ScanHistoryInput): Promise<ScanHistoryR
 		// 续扫状态不受 limit 影响：这一轮没返回的文件下一轮照样能续扫。
 		states.set(item.entry.sessionFile, item.state);
 	}
-	entries.sort((a, b) =>
+	// 归属过滤在截断之前：扁平根里先挑出本项目的，`limit` 才是「本项目的前 N 条」。
+	const matchKey = input.matchCwd ? normalizePathKey(input.matchCwd) : "";
+	const owned = matchKey
+		? entries.filter((entry) => Boolean(entry.cwd) && normalizePathKey(entry.cwd) === matchKey)
+		: entries;
+	owned.sort((a, b) =>
 		a.updatedAt === b.updatedAt ? compareText(a.sessionFile, b.sessionFile) : b.updatedAt - a.updatedAt,
 	);
-	const cap = input.limit === undefined ? entries.length : Math.max(0, Math.floor(input.limit));
-	return { entries: entries.slice(0, cap), states, skipped: false };
+	const cap = input.limit === undefined ? owned.length : Math.max(0, Math.floor(input.limit));
+	return { entries: owned.slice(0, cap), states, total: owned.length, skipped: false };
 }

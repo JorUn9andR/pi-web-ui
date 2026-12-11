@@ -872,6 +872,9 @@ export function handleScheduleMessage(
 	switch (msg.type) {
 		case "schedule_list":
 			try {
+				// 读盘失败时列表必然是空的：先说清「不是没有任务」，否则用户会以为任务被删光了。
+				const failure = scheduler.loadFailure();
+				if (failure) send({ type: "notice", level: failure.level, text: failure.zh, textEn: failure.en });
 				send({ type: "scheduler_tasks", tasks: scheduler.list() });
 			} catch (err) {
 				send({
@@ -931,6 +934,48 @@ export function handleScheduleMessage(
 				})
 				.catch((err) => console.error("[scheduler] manual run failed:", err));
 			return true;
+		case "schedule_rebind": {
+			// 用户显式改绑（面板「绑定到当前对话」）：寻址只认持久身份，所以 sessionFile 必填。
+			const id = String(msg.id ?? "").trim();
+			const sessionFile = String(msg.sessionFile ?? "").trim();
+			if (!id || !sessionFile) {
+				send({
+					type: "notice",
+					level: "warning",
+					text: "重新绑定失败：缺少任务 id 或会话文件",
+					textEn: "Rebind failed: missing task id or session file",
+				});
+				return true;
+			}
+			void scheduler
+				.rebind(id, {
+					...(String(msg.conversationId ?? "").trim() ? { conversationId: String(msg.conversationId).trim() } : {}),
+					sessionFile,
+					// 用户指定的就是「用户的对话」：失败时绝不自动改绑（#959 不变式）。
+					ownConversation: false,
+				})
+				.then((changed) => {
+					send({
+						type: "notice",
+						level: changed ? "info" : "warning",
+						text: changed
+							? "定时任务已改绑到当前对话：之后它就在这里汇报。"
+							: `没有可改绑的任务：${id}（不存在、是画布任务，或地址未变）`,
+						textEn: changed
+							? "Scheduled task rebound to this conversation; it will report here from now on."
+							: `Nothing to rebind: ${id} (missing, a canvas task, or the address is unchanged)`,
+					});
+				})
+				.catch((err: unknown) => {
+					send({
+						type: "notice",
+						level: "error",
+						text: `重新绑定失败：${(err as Error).message}`,
+						textEn: `Rebind failed: ${(err as Error).message}`,
+					});
+				});
+			return true;
+		}
 		default:
 			return false;
 	}

@@ -228,6 +228,13 @@ export async function chatFromScheduler(
 		/** 每次运行新建一条对话（不用任务自己那条）。 */
 		newConversation?: boolean;
 	},
+	/**
+	 * `signal` = 预算到点 / 停机：收到就 abort 本轮。
+	 *
+	 * 只 abort 信号而不停轮次，等于「调度器自己不等了」——执行器那边却被记成失败，
+	 * 下一轮还照样开，同一任务就会两轮同实在飞。所以能停就得真停。
+	 */
+	opts: { signal?: AbortSignal } = {},
 ): Promise<{ ok: boolean; conversationId?: string; sessionFile?: string; error?: string }> {
 	const safe = String(task.id ?? "task").replace(/[^A-Za-z0-9_-]/g, "") || "task";
 	const clientId = `scheduler:${safe}`;
@@ -298,7 +305,22 @@ export async function chatFromScheduler(
 			// 正常对话的正常标题：走 `rename`（不是裸改 meta），跑完后写进转录，历史里就叫这个名字。
 			conv.rename(taskTitle, Date.now());
 		}
-		await cs.prompt(text);
+		const turn = cs.prompt(text);
+		const signal = opts.signal;
+		if (!signal) {
+			await turn;
+		} else {
+			const stopTurn = (): void => {
+				void Promise.resolve(cs.abort?.()).catch(() => {});
+			};
+			if (signal.aborted) stopTurn();
+			else signal.addEventListener("abort", stopTurn, { once: true });
+			try {
+				await turn;
+			} finally {
+				signal.removeEventListener("abort", stopTurn);
+			}
+		}
 		const sessionFile = conv?.meta.sessionFile;
 		if (sessionFile && taskTitle) {
 			try {
@@ -307,6 +329,7 @@ export async function chatFromScheduler(
 		}
 		return { ok: true, conversationId, sessionFile };
 	} catch (err) {
+		if (opts.signal?.aborted) return { ok: false, error: "本轮已被停止（超时 / 停机）" };
 		return { ok: false, error: (err as Error).message };
 	}
 }
@@ -347,6 +370,28 @@ export function getConversationInfo(
 	return undefined;
 }
 
+/**
+ * 同一个 cwd 查询，但按**持久身份**（转录文件）寻址。
+ *
+ * 为什么必须有这一份：运行时对话 id（`c-1` / `c-2`）只在**单个 runtime 内**唯一，每个客户端都从头数。
+ * 定时任务存的 `conversationId` 只是「当时那条对话在本进程里的编号」，多标签页同时开着时，
+ * 按 id 查会命中**另一个客户端的另一条对话**——材料就会被搬进别人项目的目录里，
+ * 而真正的投递（按转录寻址）落在原对话，两边对不上。
+ * 与 `wakeConversation` 同一口径：有转录就只认转录。
+ */
+export function getConversationInfoBySessionFile(
+	runtimes: ReadonlyMap<string, ClientRuntime>,
+	sessionFile: string,
+): { cwd?: string; conversationId?: string } | undefined {
+	const file = String(sessionFile ?? "").trim();
+	if (!file) return undefined;
+	for (const runtime of runtimes.values()) {
+		const conv = runtime.registry.bySessionFile(file);
+		if (conv) return { cwd: conv.meta.cwd, conversationId: conv.id };
+	}
+	return undefined;
+}
+
 export interface WakeReceipt {
 	ok: boolean;
 	conversationId?: string;
@@ -358,11 +403,13 @@ export interface WakeReceipt {
 /**
  * 把一段文字投回「原对话」（定时任务触发，#1046）。三步，不允许换成别的对话：
  *
- * 1. 有活着的持有者（按转录文件或对话 id 命中）→ `noteConversation`（轮次在跑就 steer，否则起一轮）；
+ * 1. 有活着的持有者（按转录文件或对话 id 命中）→ `deliverNote`（轮次在跑就 steer，否则起一轮）；
  * 2. 没有持有者但给了转录 → 用 `scheduler:wake-<taskId>` 这个合成客户端按转录恢复后再投；
  * 3. 都不行才回 `ok:false`，由上层照旧转无头执行（warning 提示保留）。
  *
- * 投递只等「受理」：一轮可能跑几分钟，不能让调度器的执行器一直卡着，所以只等一小段时间看有没有立刻的拒绝。
+ * 投递只等「受理」，**不等这一轮跑完**：回执直接取 `ClientRuntime.deliverNote()`（`TurnRunner.deliver()`
+ * 的 `started` / `delivered` / `queued` / `missed`），所以既不会把执行器挂在几分钟的回合上，
+ * 也不会把「投进去了但这一轮失败了」误报成「没投进去」（那会让上层同一轮再跑一遍）。
  */
 export async function wakeConversation(
 	deps: {
@@ -383,13 +430,13 @@ export async function wakeConversation(
 	if (!text.trim()) return { ok: false, error: "触发指令为空" };
 	if (deps.isQuiesced()) return { ok: false, error: "服务器正忙（quiesced），请稍后重试" };
 	const settle = async (runtime: ClientRuntime, conv: Conversation, resumed: boolean): Promise<WakeReceipt> => {
-		const pending = runtime.noteConversation(conv.id, text);
-		pending.catch(() => {});
-		try {
-			await Promise.race([pending, new Promise<void>((done) => setTimeout(done, 1500))]);
-		} catch (error) {
-			return { ok: false, error: error instanceof Error ? error.message : String(error) };
-		}
+		// 投递回执来自**投递口本身**（`deliverNote` → `TurnRunner.deliver()`）：
+		// 它回答「消息进去了吗」，不回答「这一轮跑完了吗」。旧实现在这里 race 一个**等整轮**的
+		// `noteConversation` 1.5s：那一轮若在 1.5s 内失败（模型 401 / 引擎秒退 / SDK 拒收），
+		// 这里回 `ok:false`，上层（`scheduler-delivery`）就会把同一轮**再跑一遍**（副作用翻倍，
+		// 自有对话的任务还会被改绑到新建的那条）。「投递成功 ≠ 这一轮跑过」——收尾只由 `onTurnSettled` 报。
+		const receipt = await runtime.deliverNote(conv.id, text);
+		if (!receipt.ok) return { ok: false, error: receipt.error ?? "投递被拒绝" };
 		return {
 			ok: true,
 			conversationId: conv.id,

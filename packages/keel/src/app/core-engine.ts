@@ -62,6 +62,7 @@ import {
 	releaseSchedulerClient,
 	wakeConversation,
 	getConversationInfo,
+	getConversationInfoBySessionFile,
 } from "./engine-coordination.js";
 import {
 	armOfflineRowExpiry,
@@ -560,12 +561,14 @@ export class CoreEngine implements EngineService {
 			ownsSessionFile: (file) => isInsideSessionsDir(this.options.agentDir ?? this.cwd, file),
 		};
 	}
-	chatFromScheduler = (task: Parameters<typeof chatFromScheduler>[1]) =>
-		chatFromScheduler(buildCoordination(this.coordinationHost), task);
+	chatFromScheduler = (task: Parameters<typeof chatFromScheduler>[1], opts?: Parameters<typeof chatFromScheduler>[2]) =>
+		chatFromScheduler(buildCoordination(this.coordinationHost), task, opts);
 	/** 定时任务唤醒原对话（#1046）。 */
 	wakeConversation = (id: string, text: string, opts?: Parameters<typeof wakeConversation>[3]) =>
 		wakeConversation(buildCoordination(this.coordinationHost), id, text, opts);
 	getConversation = (id: string) => getConversationInfo(this.runtimes, id);
+	/** 同一个 cwd 查询，按**持久身份**（转录文件）寻址：运行时 id 只在单个 runtime 内唯一，多客户端同时开着时按 id 查会命中别人的对话。 */
+	getConversationBySessionFile = (sessionFile: string) => getConversationInfoBySessionFile(this.runtimes, sessionFile);
 	releaseSchedulerClient = (taskId: string): void =>
 		releaseSchedulerClient(buildCoordination(this.coordinationHost), taskId);
 	scheduledConversationFile = (ownerId: string, convId: string) =>

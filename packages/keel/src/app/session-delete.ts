@@ -12,8 +12,11 @@ import { normalizePathKey } from "../projects-schema.js";
 export interface DeleteSessionDeps {
 	registry: ConversationRegistry<Conversation>;
 	transport(): TransportPort;
-	/** 列表根（`scanHistory` 的 `root`）：宿主拼的会话目录。 */
-	historyRoot(): string | undefined;
+	/**
+	 * 这个项目的历史扫描面（根 + 扁平根时的归属过滤）：`targetCwd` 缺省 = 当前项目。
+	 * 只给 root 不够：扁平会话根下所有项目共用一个目录，不过滤就会把别的项目的转录当成本项目的。
+	 */
+	historyScanFor(targetCwd?: string): { root?: string; matchCwd?: string };
 	/** 上一轮扫盘的内存态（与 `list_sessions` / 历史帧共用同一份缓存）。 */
 	historyState(): Parameters<typeof scanHistory>[0]["state"];
 	/** 被删的是当前对话时，先把活动对话挪到次新会话（缺省：新建空白对话）。 */
@@ -41,10 +44,10 @@ function samefile(a: string, b: string): boolean {
  * 扫盘失败也当「没有」：宁肯开新空白对话，也不把半熟路径交给重绑。
  */
 async function nextSessionAfterDeleting(deps: DeleteSessionDeps, deleted: string): Promise<string | undefined> {
-	const root = deps.historyRoot();
+	const { root, matchCwd } = deps.historyScanFor();
 	if (!root) return undefined;
 	try {
-		const scanned = await scanHistory({ root, state: deps.historyState() });
+		const scanned = await scanHistory({ root, state: deps.historyState(), ...(matchCwd ? { matchCwd } : {}) });
 		return scanned.entries
 			.filter((entry) => !samefile(entry.sessionFile, deleted))
 			.sort((a, b) => b.updatedAt - a.updatedAt)[0]?.sessionFile;
@@ -171,9 +174,7 @@ export async function deleteSession(deps: DeleteSessionDeps, path: string): Prom
 	await deps.refreshSessions(targetCwd);
 }
 
-export interface DeleteProjectSessionsDeps extends Omit<DeleteSessionDeps, "historyRoot" | "switchSessionTo"> {
-	historyRootFor(cwd: string): string | undefined;
-}
+export interface DeleteProjectSessionsDeps extends Omit<DeleteSessionDeps, "switchSessionTo"> {}
 
 /**
  * 批量删除指定项目下的全部历史对话记录（跳过仍在后台运行的会话转录）。
@@ -227,11 +228,12 @@ export async function deleteProjectSessions(deps: DeleteProjectSessionsDeps, pro
 		}
 	}
 
-	const root = deps.historyRootFor(projectCwd);
+	const { root, matchCwd } = deps.historyScanFor(projectCwd);
 	let deletedCount = 0;
 	if (root) {
 		try {
-			const scanned = await scanHistory({ root, state: deps.historyState() });
+			// **必须带归属过滤**：扁平根下这是「删整个项目」，不过滤就是删所有人的历史。
+			const scanned = await scanHistory({ root, state: deps.historyState(), ...(matchCwd ? { matchCwd } : {}) });
 			for (const entry of scanned.entries) {
 				if (protectedFiles.has(normalizePathKey(entry.sessionFile))) continue;
 				const result = await deleteSessionFile({

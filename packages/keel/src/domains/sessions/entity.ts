@@ -32,8 +32,12 @@ export interface SessionEntityOptions {
 	isAllowedPath?(path: string): boolean;
 	/** 已开会话的 `sessionId`（客户端可以只给 id 不给路径）。 */
 	openSessionIdOf?(conversationId: string): string | undefined;
-	/** 打开成功后把「历史根 = 这份转录所在目录」交给出帧层。 */
-	noteSessionFile?(file: string | undefined): void;
+	/**
+	 * 打开成功后把「历史根 = 这份转录所在目录」交给出帧层。
+	 * **必须带转录自己归属的 cwd**（不是「当前打开的项目」）：历史根是按项目 key 存的一次写入就永久生效，
+	 * 拿当前 cwd 记账等于「在 A 项目里打开一份 B 的转录」，A 的历史根从此被改写成 B 的目录。
+	 */
+	noteSessionFile?(file: string | undefined, cwd?: string): void;
 	notice(level: "info" | "warning" | "error", text: string, textEn: string): void;
 	/** 跨客户端会话占用查询：避免双写或误判 */
 	/** 占用者身份 + 状态：`clientId` / `conversationId` 是用来发起自动过户的（issue #567）。 */
@@ -93,7 +97,7 @@ export function createSessionEntityHandlers(options: SessionEntityOptions): Sess
 		// 老 `switchSession` 打开历史会话时记的 `conv.listed = true`：用户是明确回来看它的。
 		options.markListed?.(conversation.id);
 		options.markPrompted?.(conversation.id);
-		options.noteSessionFile?.(target);
+		options.noteSessionFile?.(target, conversation.meta.cwd);
 		options.frames.flush(true);
 		void options.frames.pushSessions?.();
 		options.frames.pushConversations?.();
@@ -158,7 +162,9 @@ export function createSessionEntityHandlers(options: SessionEntityOptions): Sess
 					// 老 `switchSession` 同一处的 `conv.promptedSinceActive = true`：从历史里明确打开过 = 用户用过它，
 					// 换对话时要保留（否则切回来只能从盘上重开，已展开的历史窗口丢了）。
 					options.markPrompted?.(result.conversation.id);
-					options.noteSessionFile?.(target);
+					// 根按**这份转录自己的 cwd**记（`ownerCwdOf` 刚从转录头解析出来的那个），
+					// 不是 `options.cwd()`（当前打开的项目）。两者的区别就是「串目录」的根因。
+					options.noteSessionFile?.(target, cwd);
 					// 重绑末尾那一帧是「已列出」之前的，再推一次运行列表，客户端手上的那一行才不会凭空消失。
 					options.frames.pushConversations?.();
 					progress?.("session", target, "done", "会话加载完成", "Session loaded");

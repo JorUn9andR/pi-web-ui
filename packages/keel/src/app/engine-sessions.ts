@@ -354,7 +354,7 @@ export function createEngineSessionRegistry(deps: EngineSessionDeps): SessionReg
 							guard: deps.toolGuard,
 							askApproval: askApprovalFor(conv),
 						}),
-						makeBgTaskTool({ background: () => deps.getFaces().background }),
+						makeBgTaskTool({ background: () => deps.getFaces().background, conversation: () => conv.id }),
 						/**
 						 * `patch` 是宿主工具（SDK 没内置它）：不注册就永远不能在活跃集里出现，
 						 * 而它又是按需加载的典型样例（名单里最常被加载的一个）。

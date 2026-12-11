@@ -22,7 +22,7 @@ import { createBackgroundHandlers } from "../domains/background/index.js";
 import { createScmHandlers } from "../domains/scm/index.js";
 import { createPluginsHandlers } from "../domains/plugins/index.js";
 import { bindProjectKeyPins, createModelSwitchers } from "../domains/models/index.js";
-import { createTurnsEditHandlers } from "../domains/turns/index.js";
+import { createTurnsEditHandlers, type CancelDiscardedInput } from "../domains/turns/index.js";
 import { createTerminalHandlers } from "../domains/terminals/index.js";
 import { createGoalHandlersFor } from "./goal-handlers.js";
 import { createNativeCliHandlersFor } from "./native-cli-handlers.js";
@@ -265,7 +265,14 @@ export function createDispatchHandlers(runtime: DispatchRuntime): DispatchAssemb
 			if (opened) await opened.session.setModel?.(model);
 			runtime.options.onSessionModelChanged?.(id);
 		},
-		// `cancelDiscarded`（#966）未接：`SchedulerStore` 只由宿主 legacy 服务持有，没有端口。
+		// 截断历史（编辑重问 / 重新生成）前取消被丢弃分支里建好的定时任务（#966）：
+		// 实现单源是宿主 `SchedulerStore.cancelUnstartedFromCalls`（它负责「先落盘、后 commit」的顺序）。
+		// 没接端口就**不能**给一个空实现：域的判据是「有这个口没」，空实现会让 commit 永不执行（截断丢失）。
+		...(runtime.options.cancelDiscardedSchedules
+			? {
+					cancelDiscarded: (input: CancelDiscardedInput) => runtime.options.cancelDiscardedSchedules!(input),
+				}
+			: {}),
 	});
 
 	/** 目标 / 计划 / 委派：计划落 `plans.json`、偏好落 `client-state.json`，运行面归宿主端口（未注入即抛）。 */
@@ -391,6 +398,8 @@ export function createDispatchHandlers(runtime: DispatchRuntime): DispatchAssemb
 		registry: runtime.registry,
 		transport: () => runtime.options.transport,
 		historyState: () => runtime.historyState(),
+		// 根与归属过滤同一个出口（扁平根靠 `matchCwd`）：删项目时不会把别的项目的转录删了。
+		historyScanFor: (cwd?: string) => runtime.historyScanFor(cwd),
 		createBlankConversation: () => {
 			runtime.createConversation();
 			runtime.pushConversations();
@@ -536,13 +545,11 @@ export function createDispatchHandlers(runtime: DispatchRuntime): DispatchAssemb
 			deleteSession(
 				{
 					...sessionDeleteBase,
-					historyRoot: () => runtime.historyRoot(),
 					switchSessionTo: (t) => surface.entity().switchSession(t),
 				},
 				path,
 			),
-		deleteProjectSessions: (path: string) =>
-			deleteProjectSessions({ ...sessionDeleteBase, historyRootFor: (cwd) => runtime.historyRootFor(cwd) }, path),
+		deleteProjectSessions: (path: string) => deleteProjectSessions({ ...sessionDeleteBase }, path),
 		// 对话级派发（切对话 / 终端归属 / 脚本 / 计数 / 消息 / 历史行与对话改名 / 关闭 / 中止）。
 		...conversationDispatch,
 	};

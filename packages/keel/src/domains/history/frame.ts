@@ -18,8 +18,10 @@ export interface SessionsFrameInput {
 }
 
 export interface RefreshSessionsInput {
-	/** 某个项目的会话目录（`scanHistory` 的 `root`）。 */
+	/** 扫哪个目录（`HistoryRoots.resolveFor().root`）。 */
 	root: string;
+	/** 扁平根时按 cwd 归属过滤（`HistoryRoots.resolveFor().matchCwd`）；缺省 = 这个目录只属于这个项目。 */
+	matchCwd?: string;
 	cwd: string;
 	transport: TransportPort;
 	/** 上一轮的续扫状态：给了就只读各文件新增部分。 */
@@ -27,12 +29,25 @@ export interface RefreshSessionsInput {
 	limit?: number;
 	/** 钉子查询（`client-state` 按会话归属 cwd 记账）；缺省 = 帧里不带 `pinned`。 */
 	isPinned?(cwd: string, sessionFile: string): boolean;
+	/**
+	 * 出帧前最后一次裁决（缺省 = 总是发）：同一项目并发扫盘时，新扫描已经把答案发出去，
+	 * 旧扫描后到的帧就不能再覆盖（否则行集合/标题/条数会跟着后到的早晚抖）。
+	 */
+	isCurrent?(): boolean;
 }
 
 export interface RefreshSessionsResult {
 	entries: HistoryEntry[];
 	/** 本轮的状态，下轮原样传回即可增量续扫。 */
 	states: ReadonlyMap<string, SessionListScanState>;
+	/**
+	 * 这一轮**没读到**目录（权限 / 挂载抖动 / 目录被删 / 解析出的根不对）：`entries` 是「未知」，
+	 * 不是「这个项目没有历史」。空帧是**权威答案**（客户端收到会整片清掉已渲染的行），所以这种轮次
+	 * 一个字都不能发 —— 那条判断只能由这里做，别让每个调用点自己记得（`list.ts` 的 `skipped` 单源）。
+	 */
+	skipped: boolean;
+	/** 真把帧发出去了（调用方据此决定要不要记账 / 哪些结果还算数）。 */
+	sent: boolean;
 }
 
 /**
@@ -69,10 +84,18 @@ export function buildSessionsFrame(input: SessionsFrameInput): ServerMessage {
 
 /** 扫一遍项目会话目录就推一帧 `sessions`：通道已关时不发，但照样把状态交回去。 */
 export async function refreshSessions(input: RefreshSessionsInput): Promise<RefreshSessionsResult> {
-	const scanned = await scanHistory({ root: input.root, state: input.state, limit: input.limit });
-	if (!input.transport.isClosed()) {
-		// 被 limit 截掉的条数只能这样判：states 覆盖本轮扫到的全部会话，与返回条数一比就知道还有没有。
-		const hasMore = scanned.entries.length < scanned.states.size;
+	const scanned = await scanHistory({
+		root: input.root,
+		state: input.state,
+		limit: input.limit,
+		...(input.matchCwd ? { matchCwd: input.matchCwd } : {}),
+	});
+	// 读不到 ≠ 没有：`skipped` 轮次不发帧，让客户端按「超时 / 重试」处理（未知状态必须能重来）。
+	// `isCurrent`：并发扫盘的旧帧不能覆盖新帧（缺省总是发）。
+	const sent = !scanned.skipped && !input.transport.isClosed() && (input.isCurrent?.() ?? true);
+	if (sent) {
+		// `hasMore` 只能用「过滤后、截断前」的总数：`states` 也含不属于本项目的条目。
+		const hasMore = scanned.entries.length < scanned.total;
 		input.transport.send(
 			buildSessionsFrame({
 				cwd: input.cwd,
@@ -82,7 +105,7 @@ export async function refreshSessions(input: RefreshSessionsInput): Promise<Refr
 			}),
 		);
 	}
-	return { entries: scanned.entries, states: scanned.states };
+	return { entries: scanned.entries, states: scanned.states, skipped: scanned.skipped, sent };
 }
 
 /** 本进程一个对话的行事实（`ConversationMeta` + 已开会的会话统计）：帧只读这些，不碰 SDK。 */

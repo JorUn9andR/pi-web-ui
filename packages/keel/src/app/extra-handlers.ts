@@ -33,8 +33,8 @@ export interface ExtraHandlerRuntime {
 	};
 	/** 工作区根（`list_sessions` 的缺省 cwd、检索结果的项目归属都看它）。 */
 	readonly cwd: string;
-	/** 本项目的会话目录（没开过会话就是 `undefined`：这时没有历史可检索）。 */
-	historyRoot(): string | undefined;
+	/** 本项目的历史扫描面（根 + 扁平根时的归属过滤）；缺省 cwd = 当前项目。 */
+	historyScanFor(targetCwd?: string): { root?: string; matchCwd?: string };
 	/** 续扫状态：与 `sessions` 帧共读一份（`ClientRuntime.historyState()`）。 */
 	historyState(): ReadonlyMap<string, SessionListScanState>;
 	/** 每项目会话列表条数表：`sessions` 帧出口读同一份（`ClientRuntime.sessionLimits`）。 */
@@ -158,12 +158,17 @@ export function createExtraHandlers(runtime: ExtraHandlerRuntime, frames: () => 
 			send({ type: "session_search_results", reqId, query, ok, results });
 		};
 		try {
-			const root = runtime.historyRoot();
+			// 根 + 归属过滤同一个出口：扁平会话根下搜索也要限定在本项目（否则会把别的项目的命中当成本项目的）。
+			const { root, matchCwd } = runtime.historyScanFor();
 			if (!q || !root) {
 				reply(true, []);
 				return;
 			}
-			const scanned = await scanHistory({ root, state: runtime.historyState() });
+			const scanned = await scanHistory({
+				root,
+				state: runtime.historyState(),
+				...(matchCwd ? { matchCwd } : {}),
+			});
 			controller.signal.throwIfAborted();
 			const matched = await searchSessions(scanned.entries.map(searchableOf), q, { signal: controller.signal });
 			const byFile = new Map(scanned.entries.map((entry) => [entry.sessionFile, entry]));

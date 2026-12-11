@@ -165,6 +165,11 @@ export interface ClientRuntimeOptions extends GoalHostPorts {
 		{ title: string; isStreaming: boolean; connected?: boolean; clientId: string; conversationId: string } | undefined;
 	/** 换活动对话时的保留证据（宿主扫描的几份账）；缺省 = 只按内核自己认得的判。 */
 	retainEvidence?(conversation: Conversation): Partial<import("../domains/sessions/retain.js").DisplaceRetainFacts>;
+	/**
+	 * 截断历史前取消被丢弃分支里的未启动定时任务（#966）：宿主 `SchedulerStore.cancelUnstartedFromCalls`
+	 * 是唯一实现，`dispatch-handlers` 只把它转成 `TurnsEditDeps.cancelDiscarded`。
+	 */
+	cancelDiscardedSchedules?(input: import("../domains/turns/index.js").CancelDiscardedInput): Promise<void>;
 	/** 别处开着且没在跑 → 把那条对话过户到本客户端（跨客户端单一写者）。 */
 	takeOverElsewhere?(owner: { clientId: string; conversationId: string }): Promise<boolean>;
 	findRuntime?: (clientId: string) => ClientRuntime | undefined;
@@ -204,6 +209,8 @@ export interface DispatchRuntime {
 	activeConversationId(): string | undefined;
 	historyRoot(): string | undefined;
 	historyRootFor(cwd: string): string | undefined;
+	/** 历史扫描面（根 + 扁平根时的归属过滤）：`targetCwd` 缺省 = 当前项目。 */
+	historyScanFor(targetCwd?: string): { root?: string; matchCwd?: string };
 	historyState(): ReadonlyMap<string, SessionListScanState>;
 	/** 重绑 / 钉住 / 编辑面共用的帧出口：全量刷一帧 + 会话帧 + 项目帧。 */
 	rebindFrames(): {

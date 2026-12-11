@@ -169,7 +169,11 @@ export function createSubagentNotices(options: SubagentNoticeOptions): SubagentN
 				)
 					outboxes.delete(parentId);
 			}
-		})();
+		})().catch(() => {
+			// 投递、记账、告警都是 best-effort 收尾；定时器里的这个 async 块再抛就是 unhandled rejection
+			// （#1180 回归：告警自己的 `transport` 没了→整个进程被一条提示拖死）。
+			// 义务已在 `finally` 里结清，吞掉不会留下「永远欠着」的 outbox。
+		});
 	};
 
 	return {

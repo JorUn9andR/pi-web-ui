@@ -394,6 +394,10 @@ export function assembleClient(ctx: ClientAssemblyContext): {
 		getQueuedQuestions: () => collectQueuedQuestions(ctx.runtimes, ctx.askWaiters, runtime.clientId),
 		findRuntime: (cid) => ctx.runtimes.get(cid),
 		...(ctx.retainEvidence ? { retainEvidence: (conv) => ctx.retainEvidence!(runtime.clientId, conv) } : {}),
+		// 截断历史的定时任务取消口：宿主 `SchedulerStore.cancelUnstartedFromCalls`（#966）经这一支进域层。
+		...(options.cancelDiscardedSchedules
+			? { cancelDiscardedSchedules: (input) => options.cancelDiscardedSchedules!(input) }
+			: {}),
 		findSessionOwner: (target) => ctx.findSessionOwner?.(target, runtime.clientId),
 		...(ctx.takeOverElsewhere ? { takeOverElsewhere: (owner) => ctx.takeOverElsewhere!(clientId, owner) } : {}),
 		checkParallelWork: (conv) => ctx.checkParallelWork?.(runtime.clientId, conv),

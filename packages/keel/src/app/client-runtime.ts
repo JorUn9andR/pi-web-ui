@@ -33,10 +33,11 @@ import { join } from "node:path";
 import { CoreEngineNotReadyError } from "../contracts/core-engine-errors.js";
 import { ClientTurnLifecycle } from "./turn-lifecycle.js";
 import { HistoryRoots } from "./history-roots.js";
+import { normalizePathKey } from "../projects-schema.js";
 import { projectConversationView } from "./conversation-view.js";
-import { deliverStructuredNote, type NoteStructured } from "./note-delivery.js";
+import { deliverStructuredNote, type NoteDeliveryReceipt, type NoteStructured } from "./note-delivery.js";
 import { TurnSubmission } from "./turn-submission.js";
-export type { NoteStructured };
+export type { NoteDeliveryReceipt, NoteStructured };
 
 /**
  * 一个客户端（浏览器标签）的全部运行态：对话注册表 + 出帧 + 分发表。
@@ -60,6 +61,8 @@ export class ClientRuntime {
 	private worktreeInfo: WorktreeInfo | null = null; // 工作树全貌：工作树域的发布口写它，刷新/删除都从这里读「当前是哪个」。
 	/** 沙盒全貌：`null` = 不是沙盒（宿主写）。 */ private sandboxInfo: SandboxInfo | null = null;
 	/** 会话列表条数：`sessions` 帧与 `setSessionListLimit` 共读。 */ readonly sessionLimits = new Map<string, number>();
+	/** 历史列表扫盘代次：同一项目并发扫盘时，旧帧不能覆盖已经发出的新帧。 */
+	private readonly sessionScanGen = new Map<string, { started: number; delivered: number }>();
 	private readonly turnLifecycle: ClientTurnLifecycle;
 	private readonly turnSubmission: TurnSubmission;
 	/** 输入框草稿：不传就按 `dataDir/composer-drafts.json` 建（拿不到 dataDir 才退回 workspace；构造不读盘，首次访问才读）。 */ readonly drafts: ComposerDraftsStore;
@@ -285,9 +288,30 @@ export class ClientRuntime {
 	historyRootFor(targetCwd: string): string | undefined {
 		return this.historyRoots.rootFor(targetCwd);
 	}
+	/** 历史扫描面（根 + 扁平根时的归属过滤）；`targetCwd` 缺省 = 当前项目。 */
+	historyScanFor(targetCwd?: string): { root?: string; matchCwd?: string } {
+		return this.historyRoots.resolveFor(targetCwd ?? this.workspaceCwd);
+	}
 	historyState(): Map<string, SessionListScanState> {
 		return (this.scanState ??= new Map());
 	}
+	/** 开始一次扫盘：返回这一轮的代次（同一项目单调递增）。 */
+	beginSessionScan = (cwd: string): number => {
+		const key = normalizePathKey(cwd);
+		const slot = this.sessionScanGen.get(key) ?? { started: 0, delivered: 0 };
+		slot.started += 1;
+		this.sessionScanGen.set(key, slot);
+		return slot.started;
+	};
+	/** 这一轮结果还能不能发：更新的那一轮已经把帧发出去之后，旧的就要丢（后到不能覆盖）。 */
+	shouldDeliverSessionFrame = (cwd: string, generation: number): boolean => {
+		const slot = this.sessionScanGen.get(normalizePathKey(cwd));
+		return !slot || generation >= slot.delivered;
+	};
+	noteSessionFrameDelivered = (cwd: string, generation: number): void => {
+		const slot = this.sessionScanGen.get(normalizePathKey(cwd));
+		if (slot) slot.delivered = Math.max(slot.delivered, generation);
+	};
 	/** 连接期那条活动对话该续哪份转录（判据在 `app/leading-session.ts`，这里只给事实）。 */
 	leadingSessionFile(): Promise<string | undefined> {
 		if (this.disposed) return Promise.resolve(undefined);
@@ -492,6 +516,45 @@ export class ClientRuntime {
 		}
 		if (conv.phase === "running") await this.turns.steer(conv, opened.session, text);
 		else await this.turns.start(conv, opened.session, text);
+	}
+
+	/**
+	 * 只等「受理」的投递回执（定时任务唤醒原对话，`wakeConversation` 用）。
+	 *
+	 * 与 `noteConversation` 的区别只有一处，但很关键：**它不等整轮**。回执来自
+	 * `TurnRunner.deliver()`——那一层知道消息到底有没有进去（`started` / `delivered` / `queued` / `missed`），
+	 * 而「这一轮跑成什么样」是这条对话自己的事（`onTurnSettled` 报、转录里可见）。
+	 *
+	 * 旧实现让唤醒方 `Promise.race` 一个**等整轮**的 `noteConversation` 1.5s：这一轮若在 1.5s 内失败
+	 * （模型 401 / 引擎秒退 / SDK 拒收），唤醒方拿到的是「投递失败」，上层据此**再跑一遍**——
+	 * 同一轮跑两遍（副作用翻倍），自有对话的任务还会被顺手改绑到新建的那条。
+	 */
+	async deliverNote(conversationId: string, text: string): Promise<NoteDeliveryReceipt> {
+		if (this.disposed) return { ok: false, state: "missed", error: "core: client runtime is disposed" };
+		const conv = this.registry.get(conversationId);
+		if (!conv)
+			return { ok: false, state: "missed", error: `core: conversation ${conversationId} is no longer available` };
+		// 不可接输入（退役窗口）不是「投递失败」的同义词，但对唤醒方来说结论一样：这一轮进不去。
+		if (!conv.acceptsTurns)
+			return { ok: false, state: "missed", error: `core: note rejected: ${conversationId} is ${conv.phase}` };
+		const sessions = this.options.sessions;
+		if (!sessions) return { ok: false, state: "missed", error: "core: session registry is not wired" };
+		let opened;
+		try {
+			opened = await sessions.ensure(conv);
+		} catch (error) {
+			// 打不开会话 = 消息真的没进去（这里没有「已经喂进去」的可能）。
+			return { ok: false, state: "missed", error: String((error as Error)?.message ?? error) };
+		}
+		let receipt;
+		try {
+			receipt = await this.turns.deliver(conv, opened.session, text);
+		} catch (error) {
+			return { ok: false, state: "missed", error: String((error as Error)?.message ?? error) };
+		}
+		if (receipt.state === "missed")
+			return { ok: false, state: "missed", error: `core: note rejected: ${conversationId} is ${conv.phase}` };
+		return { ok: true, state: receipt.state };
 	}
 
 	dispose(): void {

@@ -80,6 +80,29 @@ describe("UnifiedSessionIndex", () => {
 		expect(reloaded.listSessions("/proj/b").sessions).toHaveLength(1);
 	});
 
+	it("分页帧不得删索引：`complete: false` 只能 upsert", async () => {
+		// 25 条先以**全集合**建立索引，然后项目被展开时服务端只发回前 20 条（`hasMore: true`）：
+		// 拿这一页当全集会把后 5 条从持久化索引里永久删掉（重启后预热缓存 / 跨引擎搜索都少行）。
+		const idx = new UnifiedSessionIndex(dir);
+		const rows = Array.from({ length: 25 }, (_, i) => ({
+			path: `/pi/${i}.jsonl`,
+			sessionId: `pi-${i}`,
+			cwd: "/proj/page",
+			firstMessage: `msg ${i}`,
+			modified: i,
+			messageCount: 1,
+		}));
+		idx.syncEngineSessions("pi", "/proj/page", rows);
+		expect(idx.listSessions("/proj/page").sessions).toHaveLength(25);
+
+		idx.syncEngineSessions("pi", "/proj/page", rows.slice(0, 20), { complete: false });
+		expect(idx.listSessions("/proj/page").sessions).toHaveLength(25);
+
+		// 真·全集（没有 hasMore）才能删：这一帧没出现的条目失效。
+		idx.syncEngineSessions("pi", "/proj/page", rows.slice(0, 3));
+		expect(idx.listSessions("/proj/page").sessions).toHaveLength(3);
+	});
+
 	it("routes delete_session / rename_session via UnifiedSessionIndex even before background attach", async () => {
 		const idx = new UnifiedSessionIndex(dir);
 		idx.syncEngineSessions("claude", "/work", [

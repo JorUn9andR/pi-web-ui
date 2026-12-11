@@ -23,6 +23,21 @@ const MANUAL_RETRY_TEXT =
 
 export type ReaskPort = (conv: Conversation, text: string, attachments?: readonly PromptAttachment[]) => Promise<void>;
 
+/**
+ * 「截断前取消未启动的定时任务」的宿主输入（#966）。
+ *
+ * 形状单独抽出来是因为它要跨层透传：宿主（`SchedulerStore.cancelUnstartedFromCalls` 是唯一实现）
+ * 经 `CoreEngineOptions.cancelDiscardedSchedules` → `ClientRuntimeOptions` → 本域的 `cancelDiscarded`。
+ * 三层各写一遍同形状，漏一层就没有任何测试能看出来（本端口的上一版就是这么丢的）。
+ *
+ * 顺序是契约的一部分：宿主**先**落盘取消、**再**调 `commit()` 截断转录；落盘失败就不许 `commit()`。
+ */
+export interface CancelDiscardedInput {
+	sessionFile: string;
+	toolCallIds: ReadonlySet<string>;
+	commit(): void;
+}
+
 export interface TurnsEditDeps {
 	registry: ConversationRegistry<Conversation>;
 	transport: TransportPort;
@@ -39,7 +54,7 @@ export interface TurnsEditDeps {
 	/** 消息删除后的会话列表失效（删除不改写会话文件，只改上下文）。 */
 	sessionsChanged?(conversationId: ConversationId): void;
 	/** 截断前取消未启动的定时任务：宿主必须先落盘成功，再执行 `commit()`（老实现 #966）。 */
-	cancelDiscarded?(input: { sessionFile: string; toolCallIds: ReadonlySet<string>; commit(): void }): Promise<void>;
+	cancelDiscarded?(input: CancelDiscardedInput): Promise<void>;
 	/** 恢复编辑前的模型（宿主：换 key + `applySessionModel`）；失败由本域吞掉（老口径）。 */
 	restoreModel?(conversationId: ConversationId, model: unknown): Promise<void>;
 }

@@ -71,6 +71,37 @@ describe("claim_files", () => {
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
+	it("list 区分「本对话 / 其它对话」：前几轮自己的认领不会被读成并发会话", async () => {
+		const dir = mkdtempSync(join(tmpdir(), "claimtool-own-"));
+		try {
+			const store = new ClaimStore(join(dir, "claims.json"));
+			const mk = (self: { convId: string; title: string }) => {
+				const tool = makeClaimFilesTool({ cwd: () => CWD, self: () => self, store: () => store }, () => "zh");
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any
+				const ctx = {} as any;
+				return async (params: Record<string, unknown>) => {
+					const r = (await tool.execute("t1", params, undefined, undefined, ctx)) as {
+						content: { type: string; text: string }[];
+						details: unknown;
+					};
+					return { text: r.content[0].text, details: r.details as { claims?: { own?: boolean }[] } };
+				};
+			};
+			const runA = mk({ convId: "cA", title: "新对话" });
+			const runB = mk({ convId: "cB", title: "另一条" });
+			await runA({ action: "claim", paths: ["a.ts"] });
+			const own = await runA({ action: "list" });
+			expect(own.text).toContain("（本对话）");
+			expect(own.text).toContain("条是本对话留下的");
+			expect(own.details.claims?.[0]?.own).toBe(true);
+			const other = await runB({ action: "list" });
+			expect(other.text).toContain("（其它对话）");
+			expect(other.text).not.toContain("条是本对话留下的");
+			expect(other.details.claims?.[0]?.own).toBe(false);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
 	it("逃逸路径拒绝；坏 action 报错；store 未接线降级", async () => {
 		const { dir, run } = setup();
 		try {

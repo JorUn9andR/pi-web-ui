@@ -29,8 +29,15 @@ const SESSION = join(ROOT, "server", "universal", "universal-session.ts");
  * 统计本体在 acp-subagent-runtime.ts。
  * 2026-12-09：ACP 压缩生命周期映射到现有横幅/摘要卡（+127），5525 → 5652。
  * 压缩卡与横幅本来就是本会话的回合 UI 投影，和流式消息/工具卡同一层；没有新存储。
+ * 2026-12-10：`schedule` 端口多给一个 `engine`（+1），5652 → 5653。
+ * 工具桥接建的定时任务必须记住创建它的引擎，否则无头执行会悄悄换成 pi 跑。
+ * 2026-12-10：历史行出口与「已发记账」同源（+3），5653 → 5656。
+ * 映射与记账本体已拆到 `server/universal/history-rows.ts`（不在本文件里涨行）；
+ * 本文件只多一行字段与几行调用点。不修的话，超出当前页的对话在左栏两行都不出。
+ * 2026-12-10：面板装配搬到 `server/background-panel.ts`（-6），5656 → 5647。
+ * 端口行 + job 行 + 插件行只在一个地方装；本文件只剩「给哪个 sink」。
  */
-const BUDGET = 5652;
+const BUDGET = 5647;
 
 function lines(path: string): number {
 	// 与 `wc -l` 同口径（只数换行），文档里的基线数字才对得上。

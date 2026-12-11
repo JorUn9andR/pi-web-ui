@@ -224,15 +224,24 @@ export abstract class EngineSeatService implements EngineService {
 	 *
 	 * 与 pi 的 `chatFromScheduler` 同契约：返回落点（`conversationId` / `sessionFile`），
 	 * 由调度执行器决定要不要记住地址。差别只有一处：通用引擎的持久地址就是对话 id。
+	 *
+	 * **无头执行一律新建对话**（这就是本引擎的语义，不是漏实现的 `newConversation`）：
+	 * 通用引擎没有「按转录恢复一条已关闭对话」这条路，任务自有对话的「有就复用」只发生在
+	 * `wakeConversation` 里（引擎重启后按 cwd 载入 store 续上）。所以这里忽略
+	 * `newConversation` / `botId`（通用引擎没有 Bot 私聊）：两者都不改变落点。
 	 */
-	async chatFromScheduler(task: {
-		id: string;
-		name?: string;
-		cwd: string;
-		prompt: string;
-		model?: string;
-		thinkingLevel?: string;
-	}): Promise<{ ok: boolean; conversationId?: string; sessionFile?: string; error?: string }> {
+	async chatFromScheduler(
+		task: {
+			id: string;
+			name?: string;
+			cwd: string;
+			prompt: string;
+			model?: string;
+			thinkingLevel?: string;
+		},
+		/** `signal` = 预算到点 / 停机：收到就 abort 本轮（与 pi 同口径，别再「只放弃等待」）。 */
+		opts: { signal?: AbortSignal } = {},
+	): Promise<{ ok: boolean; conversationId?: string; sessionFile?: string; error?: string }> {
 		const text = String(task.prompt ?? "");
 		if (!text.trim()) return { ok: false, error: "触发指令为空" };
 		if (this.quiesced) return { ok: false, error: "服务器正忙（quiesced），请稍后重试" };
@@ -264,11 +273,28 @@ export abstract class EngineSeatService implements EngineService {
 				}
 			}
 			// 每次都开一条新的正常对话：通用引擎的会话就是它自己的 id，没有「按转录恢复」这回事。
+			// 任务自有对话的复用只走 `wakeConversation`（契约见本方法注释与 `scheduler-executor.ts`）。
 			await cs.newChat(undefined, false);
 			const conversationId = this.sessions.get(clientId)?.activeConversationId() ?? "";
-			await cs.prompt(text);
+			const turn = cs.prompt(text);
+			const signal = opts.signal;
+			if (!signal) {
+				await turn;
+			} else {
+				const stopTurn = (): void => {
+					void Promise.resolve(cs.abort?.()).catch(() => {});
+				};
+				if (signal.aborted) stopTurn();
+				else signal.addEventListener("abort", stopTurn, { once: true });
+				try {
+					await turn;
+				} finally {
+					signal.removeEventListener("abort", stopTurn);
+				}
+			}
 			return { ok: true, conversationId, sessionFile: conversationId };
 		} catch (error) {
+			if (opts.signal?.aborted) return { ok: false, error: "本轮已被停止（超时 / 停机）" };
 			return { ok: false, error: error instanceof Error ? error.message : String(error) };
 		}
 	}

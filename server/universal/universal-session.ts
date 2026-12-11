@@ -21,7 +21,6 @@ import type {
 	ModelInfo,
 	PromptAttachment,
 	ServerMessage,
-	SessionSummary,
 	SessionSearchResult,
 	UiMessage,
 	UiState,
@@ -48,10 +47,12 @@ import { PlanStore } from "../../packages/keel/src/domains/goals/plan-store.js";
 import { FilesService } from "../files-service.js";
 import { uploadLimitBytes } from "../payload-limits.js";
 import { TerminalManager, makePersistentTerminalTools } from "../terminals.js";
+import { backgroundToolFace } from "../bg-tasks/index.js";
 import { TERMINAL_TOOL_NAMES } from "../tool-manager.js";
 import { unattendedApprovalTimeoutMs } from "../tool-approval.js";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { BG_CLEANUP_FALLBACK_MIN, BgServerTracker } from "../bg-servers.js";
+import { createBackgroundPanel, type BackgroundPanel } from "../background-panel.js";
+import { EMPTY_PANEL_TASKS } from "../background-task-service.js";
 import type { BackgroundTaskService } from "../background-task-service.js";
 import { ModelAdminService } from "../model-admin.js";
 import { WebUIContext } from "../webui-context.js";
@@ -157,9 +158,10 @@ import { SlashCommandsService, parseSlash } from "../slash-commands.js";
 import { parseSubagentSlash } from "./subagent-slash.js";
 import { discoverDiskSkills, readSkillInstruction, type DiscoveredSkill } from "../skill-discovery.js";
 import type { SkillCatalogEntry } from "../skill-tool.js";
+import { historyRowsPage, SentHistoryRows, type HistoryRowSource, type HistoryRowsPage } from "./history-rows.js";
 import type { SchedulerStore } from "../scheduler-tasks.js";
 import type { ClaimStore } from "../claim-store.js";
-import { claimBriefingText, type ParallelPeerView } from "../claim-files-tool.js";
+import { claimBriefingText, refreshClaimsForTurn, type ParallelPeerView } from "../claim-files-tool.js";
 import { extractTouches } from "../conversation-touches.js";
 import {
 	scanAtMentions,
@@ -253,7 +255,7 @@ export class UniversalSession implements DispatchSession {
 
 	private readonly files: FilesService;
 	private readonly terminals: TerminalManager;
-	private readonly bg: BgServerTracker;
+	private readonly bg: BackgroundPanel;
 	private readonly modelAdmin: ModelAdminService;
 	private readonly agentDir: string;
 
@@ -716,21 +718,18 @@ export class UniversalSession implements DispatchSession {
 			"client",
 		);
 
-		this.bg = new BgServerTracker({
+		// 面板装配单源（`server/background-panel.ts`）：端口行 + job 行 + 插件行一次装好、定时器随构造起跳。
+		// 没有任务服务时（独立测试）用空行替身：端口行照旧，job 行这一支为空。
+		this.bg = createBackgroundPanel({
+			clientId: this.clientId,
+			tasks: this.backgroundTasks ?? EMPTY_PANEL_TASKS,
 			emit: (msg) => this.send(msg),
 			flushSnapshot: () => this.flushSnapshot(),
 			isDisposed: () => this.disposed,
 			pluginTasks: () => [],
-			jobs: () => this.backgroundTasks?.rows(this.clientId) ?? [],
-			killAllJobs: () => this.backgroundTasks?.killAllJobs(this.clientId) ?? [],
-			// 「自动清理」的 job 行那一半：与端口行同一个阈值、同一份客户端设置（曾经这里硬编码 0，整条自动清理形同关闭）。
-			pruneFinishedJobs: (thresholdMs) => this.backgroundTasks?.pruneFinishedJobs(this.clientId, thresholdMs) ?? [],
 			cleanupMinutes: () => this.stateStore?.getSettings(this.clientId)?.bgAutoCleanupMin ?? 0,
 			workspaceCwd: () => this.cwd,
 		});
-		// 30s 定时器（端口存活刷新 + 自动清理）由 tracker 自己起：此路径以前从没 start 过，
-		// 于是「自动清理」只对手动「立即清理」生效，面板上的死行永远不刷新。
-		this.bg.start();
 
 		const existing = this.store.listConversations(this.cwd);
 		if (existing.length > 0) {
@@ -1894,7 +1893,7 @@ export class UniversalSession implements DispatchSession {
 				const claimBriefing = claimBriefingText({
 					cwd: turn.cwd,
 					self: { convId: conv.id, title: conv.title },
-					claims: this.claimStore?.()?.list(turn.cwd) ?? [],
+					claims: refreshClaimsForTurn(this.claimStore?.(), turn.cwd, conv.id),
 					peers,
 					touches: () => extractTouches(conv.messages as never),
 				});
@@ -3081,7 +3080,10 @@ export class UniversalSession implements DispatchSession {
 				parentId: c.subagentParentId,
 				pinned: c.pinned,
 				isEphemeral: c.isEphemeral,
-				hasHistoryRow: UniversalSession.hasHistoryRow(c),
+				hasQuestion: questionsByConversation.has(c.id),
+				// 「已发出去的」而不是「该发的」：`hasHistoryRow` 的判据不看 `limit`，拿它收口会让
+				// 超出当前页的对话在左栏两行都不出（历史行被截断、运行行又被判为 history）。
+				hasHistoryRow: this.sentHistory.sentFor(normalizePathKey(this.cwd)).has(c.id),
 				forceOpen: subagentParentIds.has(c.id),
 			}),
 			...(c.isEphemeral ? { isEphemeral: true as const } : {}),
@@ -3107,11 +3109,17 @@ export class UniversalSession implements DispatchSession {
 	}
 
 	async refreshSessions(): Promise<void> {
-		const allList = this.emitConversations();
-		this.sendSessionList(this.cwd, allList);
+		// 顺序不能反：先算出「这一帧真正会发出去的历史行」并记账，再出 `conversations` 帧。
+		// 反过来就会出现「裁决为 history，但历史行没发」—— 超出当前页的对话两行都不画。
+		const frame = this.historyRowsFor(this.cwd, this.sessionConversations(this.cwd));
+		this.sentHistory.note(normalizePathKey(this.cwd), frame.rows);
+		this.emitConversations();
+		this.sendSessionList(this.cwd, frame);
 	}
 
 	private readonly sessionCwdById = new Map<string, string>();
+	/** 「上一帧真正发出去的历史行」：`rowKind` 只读它（已发 ≠ 该发）。 */
+	private readonly sentHistory = new SentHistoryRows();
 	private readonly sessionListLimits = new Map<string, number>();
 	setSessionListLimit(cwd: string, limit?: number): number {
 		const key = normalizePathKey(cwd);
@@ -3122,7 +3130,9 @@ export class UniversalSession implements DispatchSession {
 
 	async pushSessionsForCwd(targetCwd: string): Promise<void> {
 		try {
-			this.sendSessionList(targetCwd, this.sessionConversations(targetCwd));
+			const frame = this.historyRowsFor(targetCwd, this.sessionConversations(targetCwd));
+			this.sentHistory.note(normalizePathKey(targetCwd), frame.rows);
+			this.sendSessionList(targetCwd, frame);
 		} catch {
 			this.emitNotice(
 				"error",
@@ -3132,40 +3142,32 @@ export class UniversalSession implements DispatchSession {
 		}
 	}
 
-	private sendSessionList(targetCwd: string, allList: UniversalConversation[]) {
-		for (const c of allList) {
-			this.sessionCwdById.set(c.id, targetCwd);
-		}
-		const sessionSummaries: SessionSummary[] = allList
+	private sendSessionList(targetCwd: string, frame: HistoryRowsPage) {
+		this.send({ type: "sessions", sessions: frame.rows, cwd: targetCwd, hasMore: frame.hasMore });
+	}
+
+	/** 这一轮历史行：返回的就是会发出去的那一页（截断 + `hasMore` 与记账同源）。 */
+	private historyRowsFor(targetCwd: string, allList: UniversalConversation[]): HistoryRowsPage {
+		for (const c of allList) this.sessionCwdById.set(c.id, targetCwd);
+		const sources: HistoryRowSource[] = allList
 			.filter((c) => UniversalSession.hasHistoryRow(c))
 			.map((c) => {
-				const firstUser = c.messages.find((m) => m.role === "user");
-				const firstText = firstUser?.content.find((b) => b.type === "text");
+				const firstText = c.messages.find((m) => m.role === "user")?.content.find((b) => b.type === "text");
 				const firstMsg =
 					firstText && "text" in firstText && typeof (firstText as UiTextBlock).text === "string"
 						? (firstText as UiTextBlock).text
 						: c.title;
-				const displayName = this.resolveSessionDisplayName(c, firstMsg);
 				return {
-					path: c.id,
-					sessionId: c.id,
-					// Ids carry no project slug; without cwd the left panel attaches them to every project.
-					cwd: targetCwd,
-					name: c.title,
-					displayName,
+					id: c.id,
+					title: c.title,
+					updatedAt: c.updatedAt,
+					pinned: c.pinned,
 					firstMessage: firstMsg,
 					messageCount: c.messages.length,
-					modified: c.updatedAt,
-					pinned: Boolean(c.pinned),
+					displayName: this.resolveSessionDisplayName(c, firstMsg),
 				};
 			});
-		const limit = this.setSessionListLimit(targetCwd);
-		this.send({
-			type: "sessions",
-			sessions: sessionSummaries.slice(0, limit),
-			cwd: targetCwd,
-			hasMore: sessionSummaries.length > limit,
-		});
+		return historyRowsPage(sources, targetCwd, this.setSessionListLimit(targetCwd));
 	}
 
 	resolveSessionDisplayName(conv: UniversalConversation, firstMsg: string): string {
@@ -3369,12 +3371,8 @@ export class UniversalSession implements DispatchSession {
 	}
 
 	async cleanBackgroundLeftovers(minutesOverride?: number): Promise<number[]> {
-		// 阈值解析只有一处（入参 > 设置项 > 兜底），与 core 适配器同口径；端口行与已结束的 job 行共用它。
-		const override = Number(minutesOverride);
-		const policy = Number(this.stateStore?.getSettings(this.clientId)?.bgAutoCleanupMin ?? 0);
-		const minutes = Number.isFinite(override) && override > 0 ? override : policy;
-		const thresholdMs = (minutes > 0 ? minutes : BG_CLEANUP_FALLBACK_MIN) * 60_000;
-		return this.bg.cleanup(thresholdMs, { manual: true });
+		// 阈值解析单源在 `bg-servers.resolveCleanupThresholdMs`（入参 > 设置项 > 兜底），与 core 适配器同口径。
+		return this.bg.clean(minutesOverride);
 	}
 
 	private isModelCompatible(modelId: string): boolean {
@@ -3682,22 +3680,19 @@ export class UniversalSession implements DispatchSession {
 			getLang: () => this.lang as ServerLang,
 			pageCall: (req, signal, convId) => this.pageCall(req, signal, convId ?? conversationId),
 			terminals: this.terminals,
-			background: () =>
-				this.backgroundTasks
-					? ({
-							listJobs: () =>
-								this.backgroundTasks!.rows(this.clientId).map((r) => ({
-									id: r.taskId ?? String(r.pid ?? 0),
-									pid: r.pid ?? 0,
-									command: r.command ?? r.name ?? r.taskId ?? "",
-									since: r.since,
-									logPath: r.logPath ?? "",
-								})),
-							killJob: (id: string) => ({ ok: Boolean(this.backgroundTasks!.killJob(this.clientId, id)) }),
-						} as unknown as import("../../packages/keel/src/contracts/background.js").BackgroundPort)
-					: undefined,
+			// 后台任务的工具面：**不在这里手写投影**。list/status/send_input/kill 的单源在
+			// `server/bg-tasks/tool-face.ts`，这里只把「本客户端的注册表视图」交给它 —— 与标准引擎
+			// 同一套隔离判据（`ClientJobs`），同一个工具在两种引擎下语义一致。
+			// 以前这里是 `as unknown as BackgroundPort` 的假实现：`Boolean(promise)` 恒报成功、
+			// 面板行（含端口行）被冒充成任务列表、status / send_input 压根没实现。
+			background: () => {
+				const tasks = this.backgroundTasks;
+				if (!tasks) return undefined;
+				return backgroundToolFace(tasks.registryFor(this.clientId));
+			},
 			// 定时任务：调度器只有一个，list/cancel 与标准引擎看到的是同一批任务。
-			...(this.schedulerStore ? { schedule: { store: () => this.schedulerStore?.() } } : {}),
+			// `engine` 是本会话的引擎 id：任务要记住「谁建的」，否则无头时会被悄悄当成 pi。
+			...(this.schedulerStore ? { schedule: { store: () => this.schedulerStore?.(), engine: () => this.engine } } : {}),
 			// 并行认领表同理：一份表给所有引擎共用，跨引擎互斥才成立。
 			...(this.claimStore
 				? {

@@ -22,8 +22,11 @@ export interface NativeCliHandlersOptions {
 	activeConversationId(): string | undefined;
 	/** 推一帧 `conversations`：CLI 行与它的标题从这一帧出去。 */
 	pushConversations(): void;
-	/** CLI 转录落盘了：会话目录的根由它定（历史列表从这重扫）。 */
-	noteSessionFile?(file: string): void;
+	/**
+	 * CLI 转录落盘了：会话目录的根由它定（历史列表从这重扫）。
+	 * 第二个参数是**这份转录归属的 cwd**（= CLI 进程的 cwd），不是「当前打开的项目」。
+	 */
+	noteSessionFile?(file: string, cwd?: string): void;
 	/** 重扫历史列表（新转录落盘后） */
 	refreshSessions?(): void;
 	/** 出一帧快照（状态/标题/归属变了都要）。 */
@@ -147,7 +150,7 @@ export function createNativeCliHandlers(options: NativeCliHandlersOptions): Nati
 				// 转录是宿主落的：挂到对话实体上，历史行与重启后的打开才认得它。
 				...(started.sessionFile ? { sessionFile: started.sessionFile } : {}),
 			});
-			if (started.sessionFile) options.noteSessionFile?.(started.sessionFile);
+			if (started.sessionFile) options.noteSessionFile?.(started.sessionFile, started.cwd);
 			state.bind(conv.id, checked, started.terminalId);
 			options.pushConversations();
 			options.flushSnapshot();

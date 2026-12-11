@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { CoreEngineNotReadyError } from "../../packages/keel/src/contracts/core-engine-errors.js";
 import type { ClockPort } from "../../packages/keel/src/contracts/ports.js";
@@ -513,5 +515,27 @@ describe("端口未注入：同步抛", () => {
 
 		expect(() => handlers.editMessage("u-1-0", "改")).toThrow(CoreEngineNotReadyError);
 		expect(notices(h.transport.sent)).toEqual([]);
+	});
+});
+
+describe("cancelDiscarded 的跨层接线（漏一层 = 被编辑掉的任务照样触发）", () => {
+	/**
+	 * 这条链有四段：宿主存储 `cancelUnstartedFromCalls` → `CoreEngineOptions.cancelDiscardedSchedules`
+	 * → `ClientRuntimeOptions` → 本域的 `cancelDiscarded`。每一段都是**可选**字段，所以任何一段漏接
+	 * 都只是「功能静默消失」，没有任何测试会红——上一版就是这样丢了（legacy 服务删掉后没人接手）。
+	 */
+	it("四段都真的接上了（源码守护：只许改实现，不许留未接）", () => {
+		const root = join(__dirname, "../..");
+		const read = (relative: string): string => readFileSync(join(root, relative), "utf8");
+		// 运行态：运行选项 → 域端口（没接端口时不许给空实现：空实现会让 commit 永不执行、截断丢失）。
+		const dispatch = read("packages/keel/src/app/dispatch-handlers.ts");
+		expect(dispatch).toContain("cancelDiscardedSchedules");
+		expect(dispatch).not.toContain("cancelDiscarded`（#966）未接");
+		// 装配：引擎选项 → 客户端运行态选项。
+		expect(read("packages/keel/src/app/client-assembly.ts")).toContain("cancelDiscardedSchedules");
+		// 组合根：端口真的接到调度存储上（同一份 `SchedulerStore`）。
+		const host = read("server/index.ts");
+		expect(host).toContain("cancelDiscardedSchedules");
+		expect(host).toContain("cancelUnstartedFromCalls");
 	});
 });

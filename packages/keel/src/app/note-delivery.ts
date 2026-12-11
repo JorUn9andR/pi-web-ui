@@ -14,6 +14,18 @@ import type { NoteStructured } from "../contracts/session.js";
 
 export type { NoteStructured };
 
+/**
+ * 「这句旁述进去了吗」的回执（`ClientRuntime.deliverNote`）。
+ *
+ * `state` 直接取 `TurnRunner` 的投递回执语言：`started`（空闲态开了一轮）/ `delivered`（插进正在跑的一轮）/
+ * `queued`（压缩门关着，意图已排队）/ `missed`（进不去）。唤醒方只读它，**不要**再从「整轮等多久」猜。
+ */
+export interface NoteDeliveryReceipt {
+	ok: boolean;
+	state: "started" | "delivered" | "queued" | "missed";
+	error?: string;
+}
+
 /** 只要能追加 custom 消息的会话窄面（`TurnCapableSession.sendCustomMessage`）。 */
 interface CustomMessageCapable {
 	sendCustomMessage?(

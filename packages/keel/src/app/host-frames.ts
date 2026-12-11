@@ -1,4 +1,3 @@
-import { resolve as resolveFsPath } from "node:path";
 import type { TransportPort } from "../contracts/ports.js";
 import type { SettingsStorePort } from "../contracts/settings-store.js";
 import type { ProjectSource } from "../adapters/state/index.js";
@@ -24,28 +23,37 @@ export function buildClientFrames(opts: {
 }): ClientFrames {
 	const { transport, stateStore, clientId, runtime, projectSource, modelPusher } = opts;
 	let settingsFramePush: (() => void) | undefined;
-	const pushSessionsFor = async (targetCwd: string, root: string | undefined): Promise<void> => {
+	const pushSessionsFor = async (targetCwd: string): Promise<void> => {
 		// 客户端请求过这个项目后，回合收尾才知道该自动补推哪一份历史列表。
 		runtime.noteSessionsRequested(targetCwd);
 		// 「解析不出会话目录」= 这次没有答案，不是「这个项目没有历史」（#1132）：
 		// 空帧是**权威答案**，客户端收到就会把已渲染的历史行清掉。真没有历史的项目走的是
 		// `scanHistory` 的空目录分支（`entries: []`），两种语义不能共用一条出口。
+		const { root, matchCwd } = runtime.historyScanFor(targetCwd);
 		if (!root) return;
 		const pinned = { isPinned: (owner: string, file: string) => stateStore.isSessionPinned(owner, file) };
 		// 条数是前端 `list_sessions.limit` 按项目设的（`setSessionListLimit`）：帧出口只按它截断，`hasMore` 跟着算。
 		const limit = sessionListLimitOf(runtime.sessionLimits, targetCwd);
+		// 同一项目可能同时有两轮扫盘（回合收尾的补推 + 用户展开触发的 list_sessions）：
+		// 取一个代次，出帧前由帧层自己判「还有没有更新的答案已经发出去了」。
+		const generation = runtime.beginSessionScan(targetCwd);
 		const result = await refreshSessions({
 			root,
+			...(matchCwd ? { matchCwd } : {}),
 			cwd: targetCwd,
 			transport,
 			state: runtime.historyState(),
 			limit,
+			isCurrent: () => runtime.shouldDeliverSessionFrame(targetCwd, generation),
 			...pinned,
 		});
 		const scanState = runtime.historyState();
 		for (const [file, state] of result.states) scanState.set(file, state);
+		// `skipped` = 读不到目录；`!sent` = 通道关了 / 被更新的扫描顶掉。两种都没帧：
+		// 这里也不能把「已下发」记忆清空 —— 否则 `hasSentHistoryRow` 会把已落盘的对话判回 `open`。
+		if (!result.sent) return;
+		runtime.noteSessionFrameDelivered(targetCwd, generation);
 		if (
-			!transport.isClosed() &&
 			runtime.noteSentHistoryFiles(
 				targetCwd,
 				result.entries.map((entry) => entry.sessionFile),
@@ -65,15 +73,13 @@ export function buildClientFrames(opts: {
 		},
 		refreshSessions: async () => {
 			if (!runtime.cwd) return;
-			await pushSessionsFor(runtime.cwd, runtime.historyRoot());
+			await pushSessionsFor(runtime.cwd);
 		},
 		// 侧栏展开非当前项目或钉子落在目标项目时，按 targetCwd 扫对应的会话目录并推帧。
 		refreshSessionsFor: async (targetCwd: string) => {
-			if (runtime.cwd && resolveFsPath(targetCwd) === resolveFsPath(runtime.cwd)) {
-				await frames.refreshSessions();
-				return;
-			}
-			await pushSessionsFor(targetCwd, runtime.historyRootFor(targetCwd));
+			// 两个分支的根与归属过滤都由 `historyScanFor(targetCwd)` 定：不再分「当前项目走 historyRoot、
+			// 其他项目走 historyRootFor」（两份解析就有两套口径）。
+			await pushSessionsFor(targetCwd);
 		},
 		patchSession: (patch: { cwd: string; path: string; name?: string; pinned?: boolean; session?: SessionSummary }) => {
 			if (!transport.isClosed()) transport.send({ type: "session_patched", ...patch });

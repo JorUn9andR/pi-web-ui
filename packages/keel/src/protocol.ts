@@ -1834,6 +1834,11 @@ export type ClientMessage =
 	| { type: "schedule_delete"; id: string }
 	| { type: "schedule_run"; id: string }
 	| { type: "schedule_toggle"; id: string; enabled: boolean }
+	/**
+	 * 用户显式改绑：把报告改投到「此刻打开的这条对话」。
+	 * `sessionFile` 必填（寻址只认持久身份）；`conversationId` 只在运行时还知道时带上。
+	 */
+	| { type: "schedule_rebind"; id: string; conversationId?: string; sessionFile: string }
 	| { type: "get_compacted_messages"; compactionMessageId: string; conversationId?: string }
 	| {
 			type: "remote_ssh_probe";
