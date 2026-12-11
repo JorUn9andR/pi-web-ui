@@ -23,6 +23,7 @@ import { AcpSessionSlot, type AcpSessionOrigin } from "./acp-session-slot.js";
 import {
 	acpCompactionSummaryText,
 	acpElicitationContent,
+	acpUserNote,
 	askAcpElicitationQuestions,
 	buildAcpPromptContent,
 	extractAcpToolArgs,
@@ -471,6 +472,22 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		return toAcpMcpServers(servers);
 	}
 
+	/**
+	 * 丢弃适配器明确广告「不支持」的传输形态的 MCP 服务器。
+	 *
+	 * ACP 的 `agentCapabilities.mcpCapabilities` 是**唯一**的运行时事实：广告双 `false` 的适配器会把
+	 * `mcpServers` 整份丢掉（`pi-acp` 就是这样），那我们的内部工具桥就是「看起来配好了、其实不存在」。
+	 * 广告缺省不算拒绝 —— 多数适配器今天根本不报这一项，按原样传。
+	 */
+	protected mcpServersForAgent(servers: AcpMcpServer[], initResult: AcpInitializeResult): AcpMcpServer[] {
+		const caps = initResult.agentCapabilities?.mcpCapabilities;
+		if (!caps) return servers;
+		const httpOk = caps.http === true;
+		const sseOk = caps.sse === true;
+		if (httpOk || sseOk) return servers;
+		return [];
+	}
+
 	/** Override to attach extra fields (e.g. `_meta`) to `session/new` / `session/load` params. */
 	protected getSessionParams(cwd: string, mcpServers: AcpMcpServer[]): Record<string, unknown> {
 		return { cwd, mcpServers };
@@ -609,7 +626,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			const caps = initResult.agentCapabilities;
 			const sessionCaps = caps?.sessionCapabilities ?? caps?.session_capabilities;
 			if (!sessionCaps?.fork) return "";
-			const mcpServers = this.getMcpServers(cwd);
+			const mcpServers = this.mcpServersForAgent(this.getMcpServers(cwd), initResult);
 			const sessionParams = this.getSessionParams(cwd, mcpServers);
 			const forked = await connection.request<{ sessionId?: string }>(
 				"session/fork",
@@ -1006,7 +1023,9 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 				pendingAsyncElicitations.add(pending);
 				try {
 					const { questions, schema, result } = await askAcpElicitationQuestions(request.params, sink, controller);
-					if (result === null || (typeof result === "object" && !Array.isArray(result))) {
+					// 带附言的驳回不是「取消」：ACP 只在 accept 上读 content，走 cancel 就等于把附言丢掉。
+					// 无附言的取消 / 超时 / abort 保持原样。
+					if (!acpUserNote(result) && (result === null || (typeof result === "object" && !Array.isArray(result)))) {
 						resolveOutcome({ replyText: null });
 						return { action: "cancel" };
 					}
@@ -1060,7 +1079,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			const initResult = await connection.initialize(this.getInitializeOptions());
 			this.noteSteeringSupport(initResult);
 			await this.beforeSessionOpen(connection, initResult);
-			const mcpServers = this.getMcpServers(cwd);
+			const mcpServers = this.mcpServersForAgent(this.getMcpServers(cwd), initResult);
 			const sessionParams = this.getSessionParams(cwd, mcpServers);
 			const caps = initResult.agentCapabilities;
 			const sessionCaps = caps?.sessionCapabilities ?? caps?.session_capabilities;
@@ -1613,7 +1632,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			await connection.request(
 				"session/load",
 				{
-					...this.getSessionParams(cwd, this.getMcpServers(cwd)),
+					...this.getSessionParams(cwd, this.mcpServersForAgent(this.getMcpServers(cwd), initResult)),
 					sessionId,
 				},
 				SESSION_LOAD_TIMEOUT_MS,

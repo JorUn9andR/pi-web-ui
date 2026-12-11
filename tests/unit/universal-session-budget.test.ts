@@ -40,12 +40,13 @@ const SESSION = join(ROOT, "server", "universal", "universal-session.ts");
  * ACP 没有 `updatedInput` 通道，「编辑后执行」只能按原参数跑：帧与快照投影各带一个布尔，
  * 对话框据此收掉编辑器。字段本身属于审批投影，拆到别的域文件得反向往回导出驱动能力，更差。
  *
- * 2026-12-10：claude 引擎缺 CLI/适配器的启动提示（+8），5641 → 5649。
+ * 2026-12-10：claude 引擎缺 CLI/适配器的启动提示（+9）与引擎身份改由驱动声明（+5）→ 5664
+ * （同一棵树上还并行落了「进程内工具源」的一条分支，+14；两者都属于会话装配，拆出去得反向往回导出驱动能力）。
  * 判据从 `instanceof ClaudeCodeDriver` 改成引擎身份（claude 现在跑 ACP 驱动，那个 instanceof 永不命中，
  * 整条提示是死分支），并补一条「首次发消息会静默 npm i -g 适配器」的说明。提示属于会话装配，
  * 拆出去得把 emitNotice 与 disposed 判据一起搬，收益不抵成本。
  */
-const BUDGET = 5649;
+const BUDGET = 5664;
 
 function lines(path: string): number {
 	// 与 `wc -l` 同口径（只数换行），文档里的基线数字才对得上。

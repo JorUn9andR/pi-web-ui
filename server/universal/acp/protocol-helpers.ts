@@ -208,12 +208,37 @@ export function questionsFromAcpElicitation(schema: Record<string, any>, message
 	return questions;
 }
 
+/**
+ * 用户「驳回并附言」的附言。
+ *
+ * ACP elicitation **只有 `accept` 会读 `content`**（协议原文："It is only meaningful for `accept`.
+ * Receivers ignore it for `decline` and `cancel`."），也没有 `reason` 字段 —— 把带附言的驳回映射成
+ * `cancel` 就等于把附言丢掉，模型只看到「问卷被取消」。所以这一种驳回必须伪装成「已提交的自由文本
+ * 答案」（与 CLI-stdio 路径 #1143 的 `allow` + `answers` 同一语义）。
+ *
+ * 无附言的取消 / 超时 / abort 不在此列，仍走 `cancel`。
+ */
+export function acpUserNote(result: QuestionResult): string {
+	if (!result || typeof result !== "object" || Array.isArray(result)) return "";
+	if (!("cancelled" in result) || result.userNote !== true) return "";
+	const reason = typeof result.reason === "string" ? result.reason.trim() : "";
+	return reason ? `[User dismissed with note] ${reason}` : "";
+}
+
 /** Maps a Keel `QuestionResult` back into an ACP `elicitation/create` `content` object. */
 export function acpElicitationContent(
 	questions: readonly UiQuestion[],
 	schema: Record<string, any>,
 	result: QuestionResult,
 ): Record<string, unknown> {
+	const note = acpUserNote(result);
+	if (note) {
+		const first = questions[0];
+		// 没有解析出问题就等于没有地方落笔：宁可让调用方回 cancel，也不要一个空的 accept。
+		if (!first) return {};
+		const properties = (schema?.properties ?? {}) as Record<string, any>;
+		return { [findCompanionNoteKey(first.id, properties) ?? first.id]: note };
+	}
 	if (result === null || (typeof result === "object" && !Array.isArray(result))) return {};
 	const content: Record<string, unknown> = {};
 	const properties = (schema?.properties ?? {}) as Record<string, any>;
@@ -255,6 +280,11 @@ export function acpElicitationContent(
 
 /** Formats Keel questionnaire answers as a plain-text follow-up reply for async elicitations. */
 export function formatAcpQuestionAnswersText(questions: readonly UiQuestion[], result: QuestionResult): string {
+	const note = acpUserNote(result);
+	if (note) {
+		const first = questions[0];
+		return first ? `> ${first.question}\n\n${note}` : note;
+	}
 	if (result === null || (typeof result === "object" && !Array.isArray(result))) return "";
 	const blocks: string[] = [];
 	for (const question of questions) {
@@ -299,7 +329,8 @@ export async function handleAcpElicitationRequest(
 ): Promise<AcpElicitationResult> {
 	const { questions, schema, result } = await askAcpElicitationQuestions(params, sink, controller);
 	if (result === null || (typeof result === "object" && !Array.isArray(result))) {
-		return { action: "cancel" };
+		const content = acpElicitationContent(questions, schema, result);
+		return Object.keys(content).length > 0 ? { action: "accept", content } : { action: "cancel" };
 	}
 	return { action: "accept", content: acpElicitationContent(questions, schema, result) };
 }

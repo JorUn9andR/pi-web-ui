@@ -74,7 +74,7 @@ import {
 	subagentSpawnSpecOf,
 	type UniversalSubagentSpawnSpec,
 } from "./subagent-spawn-plan.js";
-import { CLAUDE_CODE_MODELS, normalizeClaudeModelId, probeClaudeCode } from "./drivers/claude-code.js";
+import { probeClaudeCode } from "./drivers/claude-code.js";
 import { hasClaudeAcpAdapter } from "./drivers/claude-acp-driver.js";
 import { CodexDriver, probeCodex } from "./drivers/codex.js";
 import type { UniversalSessionStore } from "./session-store.js";
@@ -422,7 +422,7 @@ export class UniversalSession implements DispatchSession {
 		this.cwd = opts.cwd;
 		this.dataDir = opts.dataDir ?? (opts.stateStore as any)?.dataDir ?? "";
 		this.agentDir = opts.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? "";
-		const engine = opts.engine ?? (opts.driver.id === "claude-code" ? "claude" : opts.driver.id);
+		const engine = opts.engine ?? opts.driver.engineId ?? opts.driver.id;
 		this.engine = isToolBridgeEngineId(engine) ? engine : "claude";
 		this.backgroundTasks = opts.backgroundTasks;
 		this.schedulerStore = opts.schedulerStore;
@@ -656,9 +656,10 @@ export class UniversalSession implements DispatchSession {
 			// 这条路径有 actionSuggestions overlay（`getActionSuggestions`），action/suggest 可以执行。
 			capabilities: () => ({ actions: true }),
 		});
-		if (opts.driver.id === "claude-code") {
+		if (this.engine === "claude") {
 			this.currentModel = "default";
-			this.seedDefaultClaudeModels();
+			// 模型表的预填是驱动声明的事实；不声明（测试替身 / 别的引擎）就只复位到默认。
+			if (opts.driver.builtinModels?.length) this.seedBuiltinModels(opts.driver.builtinModels);
 		} else if (opts.driver.id === "codex") {
 			this.currentModel = "default";
 			this.thinkingLevel = "medium";
@@ -670,7 +671,7 @@ export class UniversalSession implements DispatchSession {
 			opts.stateStore?.getDefaultModel(this.engine);
 		if (savedModel) {
 			// Retired Claude 3.x ids saved by older builds make every turn fail; fall back to the CLI default.
-			this.currentModel = opts.driver.id === "claude-code" ? normalizeClaudeModelId(savedModel) : savedModel;
+			this.currentModel = opts.driver.normalizeModelId?.(savedModel) ?? savedModel;
 		}
 		// The driver must run the model the UI shows, not its own construction-time default.
 		void Promise.resolve(this.driver.setModel?.(this.currentModel)).catch(() => {});
@@ -768,7 +769,7 @@ export class UniversalSession implements DispatchSession {
 
 		// 判据是**引擎身份**（claude-code），不是类：claude 引擎现在跑 ACP 驱动，instanceof
 		// ClaudeCodeDriver 永不命中，这条提示就成了死分支。CLI 是两条传输共同的前提，缺了要当场说。
-		if (this.driver.id === "claude-code") {
+		if (this.engine === "claude") {
 			void probeClaudeCode().then((probe) => {
 				if (this.disposed) return;
 				if (!probe.installed) {
@@ -791,8 +792,8 @@ export class UniversalSession implements DispatchSession {
 		}
 	}
 
-	private seedDefaultClaudeModels(): void {
-		for (const d of CLAUDE_CODE_MODELS) {
+	private seedBuiltinModels(models: ReadonlyArray<{ id: string; name: string }>): void {
+		for (const d of models) {
 			const canonicalId = `${this.driver.id}/${d.id}`;
 			const entry = { id: d.id, name: d.name, provider: this.driver.id, vision: true };
 			this.modelsMap.set(canonicalId, entry);
@@ -1859,6 +1860,7 @@ export class UniversalSession implements DispatchSession {
 			};
 
 			let internalMcpToken: string | null = null;
+			let releaseInternalTools: (() => void) | null = null;
 			try {
 				// Must return: async sink methods (onApprovalRequest wiring, future ones) rely on
 				// the value/promise; the original form swallowed it, so callers waited forever.
@@ -1866,7 +1868,16 @@ export class UniversalSession implements DispatchSession {
 				driver.setSystemPromptAppendix?.(this.markerSvc.buildGuidance().trim());
 				const mcpUrl = this.internalMcpUrl?.();
 				const bridgeConfig = resolveToolBridgeConfig(this.stateStore?.getSettingsSnapshot(this.clientId), this.engine);
-				if (bridgeConfig.enabled && mcpUrl && driver.capabilities.mcpTransport === "http") {
+				// 宿主工具进引擎只有一条判据（能不能进程内收），两条运输方式，同一份 `buildInternalMcpTools()`：
+				// 进程内 ToolSource 优先（原生引擎直接装进自己的工具表），否则才走内部 MCP 端点。
+				if (driver.setInternalTools) {
+					if (bridgeConfig.enabled) {
+						driver.setInternalTools(this.buildInternalMcpTools(conv.id));
+						releaseInternalTools = () => driver.setInternalTools?.(null);
+					} else {
+						driver.setInternalTools(null);
+					}
+				} else if (bridgeConfig.enabled && mcpUrl && driver.capabilities.mcpTransport === "http") {
 					internalMcpToken = internalMcpRegistry.register({
 						clientId: this.clientId,
 						conversationId: conv.id,
@@ -1923,6 +1934,10 @@ export class UniversalSession implements DispatchSession {
 					if (!this.disposed && (!active || active === turn)) {
 						driver.setInternalMcp?.(null);
 					}
+				}
+				if (releaseInternalTools) {
+					const active = this.activeTurns.get(conv.id);
+					if (!this.disposed && (!active || active === turn)) releaseInternalTools();
 				}
 			}
 		} catch (err) {
@@ -3466,7 +3481,7 @@ export class UniversalSession implements DispatchSession {
 	}
 
 	async setModel(modelId: string): Promise<void> {
-		if (this.driver.id === "claude-code") modelId = normalizeClaudeModelId(modelId);
+		modelId = this.driver.normalizeModelId?.(modelId) ?? modelId;
 		this.currentModel = modelId;
 		if (this.stateStore) {
 			this.stateStore.saveProjectModel(this.clientId, this.cwd, modelId, this.engine);

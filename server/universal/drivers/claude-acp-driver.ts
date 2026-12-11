@@ -19,6 +19,7 @@ import {
 	currentClaudePermissionMode,
 	discoverClaudeSkills,
 	listClaudeModels,
+	normalizeClaudeModelId,
 	resolveClaudeAgentDir,
 	resolveClaudeModelId,
 	setClaudePermissionMode,
@@ -62,6 +63,10 @@ export function hasClaudeAcpAdapter(options: { executablePath?: string; cwd?: st
 export class ClaudeAcpDriver extends AcpAgentDriver {
 	readonly id = "claude-code";
 	readonly name = "Claude Code";
+	// 引擎目录 id 与驱动 id 不同：`claude-code/` 是已落盘模型 id 的命名空间，不能跟着改。
+	readonly engineId = "claude";
+	readonly builtinModels = CLAUDE_CODE_MODELS;
+	readonly normalizeModelId = normalizeClaudeModelId;
 	readonly maxInlineImageBytes = CLAUDE_MAX_INLINE_IMAGE_BYTES;
 	readonly capabilities: AgentCapabilities = {
 		supportsTreeFork: true,

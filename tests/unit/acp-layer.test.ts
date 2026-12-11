@@ -16,7 +16,9 @@ import {
 	AcpConnection,
 	AcpRpcError,
 	acpElicitationContent,
+	acpUserNote,
 	buildAcpPromptContent,
+	formatAcpQuestionAnswersText,
 	extractAcpToolArgs,
 	extractAcpToolName,
 	extractAcpToolOutput,
@@ -1631,6 +1633,114 @@ describe("AcpAgentDriver", () => {
 	 * 「这个二进制没有 load」是二进制级事实：一旦运行期证伪，实时回合与历史重放读同一份记忆，
 	 * 不许各自再推一遍，也不许再为它白起一次进程。
 	 */
+	/**
+	 * `agentCapabilities.mcpCapabilities` 是唯一的运行时事实：广告双 false 的适配器会把整份
+	 * `mcpServers` 丢掉（`pi-acp` 就是这样），那就变成「看起来配好了、其实不存在」的内部工具桥。
+	 * 广告缺省不算拒绝（多数适配器今天不报这一项），按原样传。
+	 */
+	it("适配器明确广告不支持 MCP 传输时，不往 session/new 塞服务器", async () => {
+		const makeChild = (caps?: Record<string, boolean>) =>
+			makeFakeChild((msg) => {
+				if (msg.method === "initialize")
+					return {
+						protocolVersion: 1,
+						agentCapabilities: { loadSession: true, ...(caps ? { mcpCapabilities: caps } : {}) },
+					};
+				if (msg.method === "session/new") return { sessionId: "acp-mcp" };
+				if (msg.method === "session/prompt") return { stopReason: "end_turn" };
+				return undefined;
+			});
+		class McpDriver extends TestAcpDriver {
+			protected override getMcpServers() {
+				return [{ name: "internal", type: "http" as const, url: "http://127.0.0.1:9/mcp", headers: [] }];
+			}
+		}
+		const sessionParamsOf = (child: ReturnType<typeof makeChild>) =>
+			child.messages.find((m) => m.method === "session/new")?.params;
+
+		const denied = makeChild({ http: false, sse: false });
+		spawnMock.mockReturnValueOnce(denied);
+		await new McpDriver(process.cwd()).sendPrompt("x", undefined, makeSink() as unknown as AgentEventSink);
+		expect(sessionParamsOf(denied)?.mcpServers).toEqual([]);
+
+		const silent = makeChild(undefined);
+		spawnMock.mockReturnValueOnce(silent);
+		await new McpDriver(process.cwd()).sendPrompt("x", undefined, makeSink() as unknown as AgentEventSink);
+		expect(sessionParamsOf(silent)?.mcpServers).toHaveLength(1);
+	});
+
+	/**
+	 * ACP 只在 accept 上读 content，也没有 reason 字段：带附言的驳回走 cancel 就等于把附言丢掉，
+	 * 模型只看到「问卷被取消」，连用户是拒绝还是放弃都分不清（#1178）。与 CLI-stdio 路径（#1143）对齐：
+	 * 带附言 → accept + 自由文本答案；无附言 → 仍然是 cancel。
+	 */
+	it("带附言的驳回走 accept + 自由文本答案，无附言仍是 cancel", async () => {
+		const schema = {
+			properties: {
+				q1: {
+					type: "string",
+					title: "继续吗？",
+					oneOf: [
+						{ const: "yes", title: "是" },
+						{ const: "no", title: "否" },
+					],
+				},
+				q1_custom: { type: "string" },
+			},
+		};
+		const answers: any[] = [
+			{ cancelled: true, reason: "先别删这个文件", userNote: true },
+			{ cancelled: true, reason: "用户关掉了问卷" },
+		];
+		spawnMock.mockImplementation(() =>
+			makeFakeChild((msg) => {
+				if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+				if (msg.method === "session/new") return { sessionId: "acp-note" };
+				// session/prompt 先不返回：等这一轮里的 elicitation 答完再收场。
+				return undefined;
+			}),
+		);
+
+		const run = async (questionId: number) => {
+			const spawnsBefore = spawnMock.mock.results.length;
+			const sink = makeSink({ onAskUserQuestions: vi.fn(async () => answers.shift()) });
+			const driver = new TestAcpDriver(process.cwd());
+			const done = driver.sendPrompt("run", undefined, sink as unknown as AgentEventSink);
+			await vi.waitFor(() => expect(spawnMock.mock.results.length).toBe(spawnsBefore + 1));
+			const child = spawnMock.mock.results.at(-1)!.value as ReturnType<typeof makeFakeChild>;
+			await vi.waitFor(() => expect(child.messages.some((m) => m.method === "session/prompt")).toBe(true));
+			child.emitJson({
+				id: questionId,
+				method: "elicitation/create",
+				params: { message: "继续吗？", requestedSchema: schema },
+			});
+			await vi.waitFor(() => expect(child.messages.some((m) => m.id === questionId && m.result)).toBe(true));
+			const reply = child.messages.find((m) => m.id === questionId)!.result;
+			child.emitJson({
+				id: child.messages.find((m) => m.method === "session/prompt")?.id,
+				result: { stopReason: "end_turn" },
+			});
+			await done;
+			return reply;
+		};
+
+		// 有附言：accept，附言落在自由文本字段（适配器会把它折叠回 answers，模型可见）。
+		expect(await run(7001)).toEqual({
+			action: "accept",
+			content: { q1_custom: "[User dismissed with note] 先别删这个文件" },
+		});
+		// 没有附言：一个字都不该假装成答案。
+		expect(await run(7002)).toEqual({ action: "cancel" });
+
+		// 异步 elicitation 走的是跟进 prompt，文案同源。
+		const [question] = questionsFromAcpElicitation(schema, "继续吗？");
+		expect(acpUserNote({ cancelled: true, reason: "x", userNote: true })).toBe("[User dismissed with note] x");
+		expect(acpUserNote({ cancelled: true, reason: "x" })).toBe("");
+		expect(
+			formatAcpQuestionAnswersText([question], { cancelled: true, reason: "先别删这个文件", userNote: true }),
+		).toBe("> 继续吗？\n\n[User dismissed with note] 先别删这个文件");
+	});
+
 	it("宿主自管的斜杠命令由单源名单裁定：适配器广告的 /plan 也不能绕过", async () => {
 		// 名单曾分两份抄写，`plan` 只在 CLI 那份里 → ACP 这边会把 plan 模式当成一句 prompt 转给引擎。
 		class SlashDriver extends TestAcpDriver {

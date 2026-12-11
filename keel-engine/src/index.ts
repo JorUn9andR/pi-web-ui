@@ -102,6 +102,11 @@ export { LocalExecutionBackend, createLocalBackendPlugin } from "./backends/loca
 export type { DirEntry, ExecOptions, ExecResult, ExecutionBackend } from "./backends/types.js";
 
 export { createFsToolsPlugin } from "./plugins/fs-tools.js";
+export {
+	createHostToolSource,
+	type HostToolEntry,
+	type HostToolSource,
+} from "./plugins/host-tools.js";
 export { createShellToolPlugin } from "./plugins/shell-tool.js";
 export { createApprovalPlugin, type ApprovalDecision, type ApprovalPluginOptions } from "./plugins/approval.js";
 export { createToolSearchPlugin, type ToolSearchPluginOptions } from "./plugins/tool-search.js";

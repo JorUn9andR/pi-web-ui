@@ -9,6 +9,7 @@ import {
 	createAskUserPlugin,
 	createCodemodePlugin,
 	createDefaultKeelPlugins,
+	createHostToolSource,
 	createSubagentPlugin,
 	createToolSearchPlugin,
 	discoverPromptContextFiles,
@@ -16,6 +17,8 @@ import {
 	textResult,
 	type ApprovalDecision,
 	type CoreContentBlock,
+	type HostToolEntry,
+	type HostToolSource,
 	type ModelRef,
 	type ModelTransport,
 	type PluginDef,
@@ -32,6 +35,7 @@ import {
 	resolveSectionTexts,
 } from "../prompt-composer.js";
 import type { PromptAttachment, SlashCommandInfo, UiQuestion } from "../protocol.js";
+import type { InternalMcpToolDef } from "../universal/internal-mcp.js";
 import {
 	BaseAgentDriver,
 	type AgentCapabilities,
@@ -98,56 +102,55 @@ function mapExternalExposure(exp?: KeelExternalTool["exposure"]): ToolExposure {
 	return "codemode";
 }
 
-function createHostExternalToolsPlugin(getTools: () => readonly KeelExternalTool[]): PluginDef {
+/** 插件 / 项目 MCP 工具 → 宿主工具源条目（行为与旧手写桥一致：内容块拍平成文本）。 */
+function externalToolEntry(ext: KeelExternalTool): HostToolEntry {
+	// 旧逻辑的两个分支只在「默认值」上不同：MCP 命名空间下的工具默认进 codemode，其余直接声明。
+	const absentExposure: ToolExposure = ext.namespace?.name?.startsWith("mcp__") ? "codemode" : "direct";
 	return {
-		id: "plugin-host-external-tools",
-		description: "Bridge host MCP servers (mcp.json) and WebUI plugin tools into ToolRegistry",
-		requires: ["tools"],
-		apply(ctx) {
-			const registry = ctx.get("tools");
-			const list = getTools();
-			for (const ext of list) {
-				if (!ext?.name || registry.get(ext.name)) continue;
-				const defaultExposure = ext.namespace?.name?.startsWith("mcp__")
-					? mapExternalExposure(ext.exposure)
-					: ext.exposure
-						? mapExternalExposure(ext.exposure)
-						: "direct";
-				ctx.effect(
-					registry.register({
-						name: ext.name,
-						namespace: ext.namespace?.name ?? (ext.pluginId ? `plugin__${ext.pluginId}` : "host"),
-						description: ext.description || ext.label || ext.name,
-						parameters: ext.parameters ?? { type: "object", properties: {} },
-						defaultExposure,
-						promptGuideline: ext.promptGuidelines?.join(" "),
-						async execute(args, execCtx) {
-							try {
-								const raw = await ext.execute(execCtx.callId, args, execCtx.signal);
-								if (typeof raw === "string") return textResult(raw);
-								if (raw && typeof raw === "object" && "content" in raw) {
-									const content = (raw as { content?: unknown }).content;
-									if (Array.isArray(content)) {
-										const text = content
-											.map((c) =>
-												c && typeof c === "object" && "text" in c && typeof (c as { text?: unknown }).text === "string"
-													? (c as { text: string }).text
-													: "",
-											)
-											.filter(Boolean)
-											.join("\n");
-										return textResult(text || JSON.stringify(raw), Boolean((raw as { isError?: boolean }).isError));
-									}
-								}
-								return textResult(JSON.stringify(raw ?? "ok"));
-							} catch (error) {
-								const msg = error instanceof Error ? error.message : String(error);
-								return textResult(`External tool "${ext.name}" failed: ${msg}`, true);
-							}
-						},
-					}),
-				);
+		name: ext.name,
+		description: ext.description || ext.label || ext.name,
+		parameters: ext.parameters ?? { type: "object", properties: {} },
+		namespace: ext.namespace?.name ?? (ext.pluginId ? `plugin__${ext.pluginId}` : "host"),
+		exposure: ext.exposure ? mapExternalExposure(ext.exposure) : absentExposure,
+		...(ext.promptGuidelines?.length ? { promptGuideline: ext.promptGuidelines.join(" ") } : {}),
+		async run(args, execCtx) {
+			try {
+				const raw = await ext.execute(execCtx.callId, args, execCtx.signal);
+				if (typeof raw === "string") return textResult(raw);
+				if (raw && typeof raw === "object" && "content" in raw) {
+					const content = (raw as { content?: unknown }).content;
+					if (Array.isArray(content)) {
+						const text = content
+							.map((c) =>
+								c && typeof c === "object" && "text" in c && typeof (c as { text?: unknown }).text === "string"
+									? (c as { text: string }).text
+									: "",
+							)
+							.filter(Boolean)
+							.join("\n");
+						return textResult(text || JSON.stringify(raw), Boolean((raw as { isError?: boolean }).isError));
+					}
+				}
+				return textResult(JSON.stringify(raw ?? "ok"));
+			} catch (error) {
+				const msg = error instanceof Error ? error.message : String(error);
+				return textResult(`External tool "${ext.name}" failed: ${msg}`, true);
 			}
+		},
+	};
+}
+
+/** 宿主内置工具（经进程内 ToolSource 下发）→ 宿主工具源条目。 */
+function internalToolEntry(tool: InternalMcpToolDef): HostToolEntry {
+	return {
+		name: tool.name,
+		description: tool.description || tool.name,
+		parameters: tool.inputSchema,
+		// 与内部 MCP 通道同形：宿主内置工具在模型眼里就是 `host` 命名空间下的原生工具。
+		namespace: "host",
+		async run(args, execCtx) {
+			const res = await tool.execute(args, execCtx.signal);
+			return textResult(res.error ?? res.output ?? "", Boolean(res.error));
 		},
 	};
 }
@@ -235,6 +238,9 @@ export class KeelAgentDriver extends BaseAgentDriver {
 	private systemAppendix = "";
 	private appendixCleanup: (() => void) | null = null;
 	private liveSettingsOverride: KeelRuntimeSettings | null = null;
+	/** 宿主经进程内 ToolSource 下发的内置工具（每轮由 `UniversalSession` 投递，`null` = 未开桥接）。 */
+	private internalHostTools: readonly InternalMcpToolDef[] = [];
+	private hostToolSource: HostToolSource | null = null;
 
 	constructor(cwd: string, options: KeelDriverOptions = {}) {
 		super(cwd);
@@ -247,11 +253,36 @@ export class KeelAgentDriver extends BaseAgentDriver {
 		// 工作区切换后释放旧 PluginHost，下一轮自动按新 cwd 重建执行载体、项目上下文与 MCP 工具。
 		const prevHost = this.host;
 		this.host = null;
+		this.hostToolSource = null;
 		this.appendixCleanup?.();
 		this.appendixCleanup = null;
 		if (prevHost) {
 			void prevHost.dispose().catch(() => {});
 		}
+	}
+
+	/**
+	 * 宿主内置工具通道（进程内 `ToolSource`）：keel 不跑 MCP，宿主工具直接装进自己的 ToolRegistry。
+	 * 清单已在宿主侧按工具桥配置筛过，这里只管装/撤，不再二次判定能不能给。
+	 */
+	override setInternalTools(tools: readonly InternalMcpToolDef[] | null): void {
+		this.internalHostTools = tools ?? [];
+		// host 尚未启动时是空操作：启动时 ToolSource 会按 `collectHostTools()` 重读一次。
+		this.hostToolSource?.sync(this.collectHostTools());
+	}
+
+	/** 宿主工具源条目：插件/项目 MCP 优先（更具体），宿主内置工具重复名不再盖掉前者。 */
+	private collectHostTools(): HostToolEntry[] {
+		const entries: HostToolEntry[] = [];
+		for (const ext of this.options.getExternalTools?.(this.cwd) ?? []) {
+			if (!ext?.name) continue;
+			entries.push(externalToolEntry(ext));
+		}
+		for (const tool of this.internalHostTools) {
+			if (!tool?.name) continue;
+			entries.push(internalToolEntry(tool));
+		}
+		return entries;
 	}
 
 	override applySettingsSnapshot(settings: Record<string, unknown>): void {
@@ -275,6 +306,7 @@ export class KeelAgentDriver extends BaseAgentDriver {
 			cwd: this.cwd,
 			transport: { agentDir: this.options.agentDir },
 		});
+		const hostToolSource = createHostToolSource(() => this.collectHostTools());
 		const patches = [
 			{
 				source: "keel-driver",
@@ -286,9 +318,7 @@ export class KeelAgentDriver extends BaseAgentDriver {
 						},
 					}),
 					createCodemodePlugin(),
-					...(this.options.getExternalTools
-						? [createHostExternalToolsPlugin(() => this.options.getExternalTools?.(this.cwd) ?? [])]
-						: []),
+					hostToolSource.plugin,
 					createSubagentPlugin({
 						getHost: () => this.host!,
 						getModel: () => this.modelRef ?? { provider: "pending", id: "default" },
@@ -402,6 +432,7 @@ export class KeelAgentDriver extends BaseAgentDriver {
 		}
 		await host.start();
 		this.host = host;
+		this.hostToolSource = hostToolSource;
 
 		// 动态系统提示词槽位：与设置页「系统提示词」编辑器共用同一份模板与槽位单源。
 		const composer = host.get("promptComposer");
@@ -422,13 +453,7 @@ export class KeelAgentDriver extends BaseAgentDriver {
 	} {
 		const s = this.readSettings();
 		const cwd = this.cwd.replace(/\\/g, "/");
-		const disabled = [
-			...new Set([
-				...(s.disabledAgentTools ?? []),
-				...(s.disabledPluginTools ?? []),
-				...(this.options.getDisabledTools?.() ?? []),
-			]),
-		];
+		const disabled = this.disabledToolNames(s);
 		const onDemand = s.toolLazyLoading ? [...(s.toolOnDemandTools ?? [])] : [];
 		const codemodeOnly = s.codemodeMode === "only";
 
@@ -556,15 +581,26 @@ export class KeelAgentDriver extends BaseAgentDriver {
 		return this.modelRef;
 	}
 
-	private syncSessionPolicy(session: AgentSession): void {
-		const s = this.readSettings();
-		const disabled = [
+	/**
+	 * 引擎侧禁用名单：只对**引擎原生工具**成立。
+	 *
+	 * 宿主工具的上游（`UniversalSession` 的工具桥选单）已经按同一份配置筛过一次；这里再筛就是第二道门——
+	 * `toolBridgeByEngine.keel` 一旦与全局设置分叉，就会出现「设置页开着、引擎里关掉」的谎。
+	 */
+	private disabledToolNames(s: KeelRuntimeSettings): string[] {
+		const hostNames = new Set(this.internalHostTools.map((tool) => tool.name));
+		return [
 			...new Set([
 				...(s.disabledAgentTools ?? []),
 				...(s.disabledPluginTools ?? []),
 				...(this.options.getDisabledTools?.() ?? []),
 			]),
-		];
+		].filter((name) => !hostNames.has(name));
+	}
+
+	private syncSessionPolicy(session: AgentSession): void {
+		const s = this.readSettings();
+		const disabled = this.disabledToolNames(s);
 		const onDemand = s.toolLazyLoading ? [...(s.toolOnDemandTools ?? [])] : [];
 		const codemodeOnly = s.codemodeMode === "only";
 		session.setPolicy({

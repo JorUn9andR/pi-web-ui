@@ -230,13 +230,18 @@ Windows 用 `taskkill /T` 杀整棵树（没有进程组，`process.kill(-pid)` 
 
 ## 文档约定：AGENTS.md 只做索引
 
-`AGENTS.md` 是「关键功能 → 事实源文件 → 文档」的映射表，**不承载细则**（细则写进对应 `docs/`）；`docs/README.md` 是文档总索引（每份文档的主题、权重 ★★★/★★/★/○ 与「按场景阅读路线」）。新增做法：
+`AGENTS.md` 是「关键功能 → 单源 → 文档」的映射表，**不承载细则**（细则写进对应 `docs/`）；`docs/README.md` 是文档总索引（每份文档的主题、权重 ★★★/★★/★/○ 与「按场景阅读路线」）。它分两层，别把冷层内容搬回热层：
+
+- **热层（`AGENTS.md`，每个会话都读）**：只留路由。每行一个功能、**一个入口**（★ = 唯一单源）、一两篇文档；§3 只留五组一句话红线索引；工程流压成一行链接。
+- **冷层（`docs/`，按需打开）**：其余源文件见 [`directory-reference.md`](directory-reference.md)；红线细则与「禁令 → 守卫测试」对照表见 [`agent-rules.md`](agent-rules.md) §九；工程流（命令 / 测试规范 / 发布 / 部署 / 环境变量）见 [`development.md`](development.md) / [`release.md`](release.md) / [`deployment.md`](deployment.md) / [`env-vars.md`](env-vars.md)。
+
+新增做法：
 
 1. 细则写进 `docs/agent-rules.md`（协议/工具提示词/UI 样式/运行态红线）或对应主题文档；
-2. 在 `docs/README.md` 对应权重组补一行，并在 `AGENTS.md` 的映射表补一行（功能 / 事实源文件 / 文档链接），必要时在 §3 红线表补一行 + 守卫测试名；
+2. 在 `docs/README.md` 对应权重组补一行，在 `AGENTS.md` 映射表补一行（功能 / 单源 / 文档），并在 `agent-rules.md` §九补一行禁令 + 守卫测试名（必要时 `AGENTS.md` §3 的组归也补一句）；
 3. 跑 `npx vitest run tests/unit/agents-md.test.ts tests/unit/docs-index.test.ts`：前者守卫 `AGENTS.md` 体量（≤150 行 / ≤20KB）、`docs/` 链接与锚点存活、关键文档仍在索引中、§3 点名的守卫测试文件存在、映射里点名的源文件存在；后者守卫 `docs/README.md` 覆盖全部 `docs/*.md`、链接与锚点存活、每份文档都登记在带权重的分组里。
 
-历史上它曾因把设备中心/群组、画布、环境变量全表、UI 红线抄成正文而胀到 51KB / 281 行，每个会话都在为细则付费且细节逐渐与 `docs/` 走样，故改为索引形态（全文备份 `AGENTS.md.bak`）。
+历史上它曾因把设备中心/群组、画布、环境变量全表、UI 红线抄成正文而胀到 51KB / 281 行；第一次收成索引后仍有 20KB，因为映射表里每行抄了 3–5 个源文件、§2 抄了全套命令、§3 抄了 27 行守卫表。现在按热/冷两层拆：次要源文件回 `directory-reference.md`、命令回 `development.md`、守卫表回 `agent-rules.md` §九，热层降到 10KB 量级。
 
 ## 斜杠命令目录
 

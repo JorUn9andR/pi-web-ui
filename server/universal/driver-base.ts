@@ -1,6 +1,7 @@
 import type { PromptAttachment, AgentEngineCapabilities, SlashCommandInfo } from "../protocol.js";
 import { DEFAULT_UNIVERSAL_CAPABILITIES } from "../engine-capabilities.js";
 import { turnCostOf, type CostBasis, type TurnCostInput, type TurnCostResult } from "./turn-cost.js";
+import type { InternalMcpToolDef } from "./internal-mcp.js";
 import { THINKING_LEVELS } from "../../packages/keel/src/thinking-levels.js";
 
 export interface AgentCapabilities {
@@ -258,6 +259,15 @@ export abstract class BaseAgentDriver {
 	 * 命令、引擎却按原参数执行，是最不能容忍的谎。
 	 */
 	readonly supportsApprovalEdit?: boolean;
+	/**
+	 * 引擎身份。驱动 id 与引擎目录 id 不一致时才声明（claude 驱动叫 `claude-code`：那个前缀同时也是
+	 * 已落盘的模型 id 命名空间，改不得）。宿主一律读这里，不再按字面量猜。
+	 */
+	readonly engineId?: string;
+	/** 存量模型 id 的归一化（旧版本写进设置的值）；返回原值表示无需改动。 */
+	normalizeModelId?(modelId: string): string;
+	/** 引擎内置的模型行：宿主据此预填模型表（canonical `<driverId>/<id>` + 裸 id 两个键）。 */
+	readonly builtinModels?: ReadonlyArray<{ id: string; name: string }>;
 
 	protected cwd: string;
 
@@ -328,6 +338,16 @@ export abstract class BaseAgentDriver {
 	setSystemPromptAppendix?(_appendix: string): void {}
 
 	setInternalMcp?(_endpoint: InternalMcpEndpoint | null): void {}
+
+	/**
+	 * 进程内宿主工具通道（`setInternalMcp` 之外的同一种投递，换的是运输方式）：
+	 * 引擎把宿主工具直接注册进自己的工具表，不经 HTTP MCP。支持它的引擎**不应**再申明
+	 * `mcpTransport: "http"`——两条通道同时开会在模型上下文里出现两份同名工具。
+	 *
+	 * 契约：每轮投递前调用一次，`null` = 这一轮桥接关掉了，引擎必须撤下上一轮的工具（不得留旧值）。
+	 * 清单本身与 HTTP 通道同源（`UniversalSession.buildInternalMcpTools()`），引擎只管装不管筛。
+	 */
+	setInternalTools?(_tools: readonly InternalMcpToolDef[] | null): void {}
 
 	getSupportedThinkingLevels?(_modelId?: string): string[] {
 		return [...THINKING_LEVELS];

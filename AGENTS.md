@@ -1,110 +1,78 @@
 <!-- prettier-ignore-start -->
-# AGENTS.md — keel 关键功能 → 事实源 → 文档
+# AGENTS.md — keel 关键功能 → 单源 → 文档
 
-> **本文件只做映射与索引，不写细则**：怎么改、有哪些禁令，按下表去读 `docs/` 对应文档；新规则写进对应 `docs/`（红线细则见 [`agent-rules.md`](docs/agent-rules.md)），**别再往这里堆段落**——体积与死链由 `tests/unit/agents-md.test.ts` 守卫。改完在 pi 里 `/reload`。
+> **本文件是热层，只做路由**：改什么、去哪读。**细则、禁令、守卫对照表全在 `docs/`**（红线细则与「禁令 → 守卫测试」对照表见 [`agent-rules.md`](docs/agent-rules.md)），别再往这里堆段落——体积与死链由 `tests/unit/agents-md.test.ts` 守卫。改完在 pi 里 `/reload`。
 
 ## 0. 是什么
 
 pi 编码智能体（`@earendil-works/pi-coding-agent` SDK）的 Web 聊天界面：浏览器对话、文件树、附件、内置终端、模型管理、插件市场、设备中心/群组、画布工作流、桌面壳。
-技术栈：Node（>= 22.19.0）+ Express + `ws` 后端 · React 19 + Vite 前端 · xterm.js + node-pty 终端 · 单文件 `web/src/styles.css` 主题基线。版本号 `package.json` 与 `package-lock.json` 两处同步。
+技术栈：Node（>= 22.19.0）+ Express + `ws` · React 19 + Vite · xterm.js + node-pty · 单文件 `web/src/styles.css`。版本号在 `package.json` 与 `package-lock.json` 两处同步。
 
-## 1. 关键功能 → 事实源文件 → 文档
+## 1. 关键功能 → 单源 → 文档
 
-| 功能 | 事实源文件（★=唯一单源） | 文档 |
+> 每行只留**一个入口**（★ = 该能力的唯一单源）；其余实现文件按 [`directory-reference.md`](docs/directory-reference.md) 的目录树查，或从单源的 import 关系追（该文档未逐文件覆盖到的，以源码为准）；文档主题、权重与阅读路线在 [`docs/README.md`](docs/README.md)。
+
+| 功能 | 单源 | 文档 |
 | --- | --- | --- |
-| *每格只留入口（★ 必留，其余取 1-2 个）；全量文件清单见 [`directory-reference.md`](docs/directory-reference.md)* | | |
-| **文档总索引**（主题 / 权重 / 按场景阅读路线） | — | [`docs/README.md`](docs/README.md) |
-| **CLI 短命令 / 服务生命周期 / 自升级** | `bin/keel.mjs`★ · `bin/lib/cli-upgrade.mjs`★ | [`deployment.md`](docs/deployment.md#cli) |
-| 快照驱动 / 出帧闸 / 协议单源 / 多对话并发 | `server/snapshot-channel.ts`★ · `packages/keel/src/protocol.ts`★ · `packages/keel/src/engine-service.ts`★ · `web/src/app-globals.ts` | [`architecture-core.md`](docs/architecture-core.md) |
-| 侧栏排序 / 置顶 / 行归属与身份 | `web/src/conversation-order.ts`★ · `packages/keel/src/conversation-rows.ts`★ · `web/src/session-identity.ts`★ · `web/src/path-key.ts`★ · `web/src/features/sidebar/row-status.ts`★ | [`architecture-ui.md`](docs/architecture-ui.md#侧栏历史会话加载) |
-| 安全边界（loopback/Origin/Cookie/appUrl/口令落盘与限速） | `server/index.ts` · `server/auth-cookie.ts` · `server/server-config.ts` · `server/auth-throttle.ts`★ | [`architecture-core.md`](docs/architecture-core.md) · [`agent-rules.md`](docs/agent-rules.md#一通信协议与数据安全) |
-| 单源判定（路径/回包/投影/错误/转录所有权） | `packages/keel/src/path-boundary.ts`★ · `server/ws-refusal.ts`★ · `packages/keel/src/session-projection.ts`★ · `packages/keel/src/model-error.ts`★ · `packages/keel/src/app/transcript-claims.ts`★ | [`agent-rules.md`](docs/agent-rules.md#四架构与运行态约束) |
-| 前端 HTTP 请求（URL + 口令 + 失败回执） | `web/src/api-client.ts`★ · `web/src/base-url.ts` · `web/src/auth-token.ts` | [`architecture-ui.md`](docs/architecture-ui.md#http-请求websrcapi-clientts-单源) |
-| 安静模式（只显示每轮最终回复 / 折叠与零痕迹） | `web/src/quiet-fold.ts`★ · `web/src/quiet-mode.ts`★ · `web/src/components/MessageList.tsx` · `web/src/components/SettingsModal.tsx` | [`architecture-ui.md`](docs/architecture-ui.md#安静模式issue-956) |
-| 随手问 / 选中文字解释 | `server/quick-ask.ts` · `web/src/quick-ask.ts` · `web/src/components/QuickAskPopover.tsx` | [`architecture-ui.md`](docs/architecture-ui.md#随手问独立小窗) |
-| 系统提示词组装 / 设置保存回执 | `server/prompt-composer.ts`★ · `server/prompt-base-store.ts`★ · `server/global-prompt-files.ts` · `web/src/settings-sync.ts`★ | [`architecture-system-prompt.md`](docs/architecture-system-prompt.md) |
-| **mermaid 图表** | `web/src/mermaid-render.ts`★ · `web/src/components/MermaidBlock.tsx`★ | [`architecture-plugin-ui.md`](docs/architecture-plugin-ui.md#fenced-code-渲染插件renderer-plugins) |
-| **ACP 引擎层 / 适配器安装 / 原生子会话** | `server/universal/acp/`★（`acp-driver.ts` · `acp-session-slot.ts` · `connection.ts`）· `server/universal/drivers/claude-catalog.ts`★（Claude 目录单源）· `server/universal/host-slash-commands.ts`★ | [`architecture-runtime.md`](docs/architecture-runtime.md) · [`architecture-pi-acp-engine.md`](docs/architecture-pi-acp-engine.md) |
-| 工具开关 / 工具提示词 / 内置工具覆盖 | `server/tool-manager.ts`★ · `server/tool-prompts.ts`★ · `packages/keel/src/adapters/tools/bash-prompt.ts`（bash 可见面单源）· `packages/keel/src/tool-overrides.ts` · `packages/keel/src/adapters/tools/bash-timeout.ts`（默认超时单源） | [`agent-rules.md`](docs/agent-rules.md#二工具定义与提示词规范) · [`tool-context-budget.md`](docs/tool-context-budget.md) |
-| 上下文预算 / 延迟加载 / 证据外置 | `server/soft-cap.ts` · `server/request-context.ts` · `server/evidence-tool-hooks.ts` · `server/context-recovery.ts` | [`tool-context-budget.md`](docs/tool-context-budget.md) |
-| **完整性单源** | `packages/keel/src/versioned-doc.ts`★ · `server/web-build.ts`★ | [`agent-rules.md`](docs/agent-rules.md#四架构与运行态约束) · [`architecture-kernel.md`](docs/architecture-kernel.md#31-界面资源缺失) |
-| **会话退役 / 唯一喂轮出口** | `packages/keel/src/session-turns.ts`★ · `server/patch-extension-runner.ts`★ · `server/extension-guards.ts`★ | [`architecture-core.md`](docs/architecture-core.md#会话退役与扩展运行态958) |
-| **入站投递**（压缩门 / 流式插队） | `server/conversation-delivery.ts`★ · `server/universal/live-delivery.ts`★ · `server/universal/driver-base.ts` | [`architecture-runtime.md`](docs/architecture-runtime.md#压缩期的入站投递一个门一个队列一个排空点issues929) · [轮中注入](docs/architecture-runtime.md#流式期的轮中注入一种新的投递形态1138) |
+| **CLI 短命令 / 服务生命周期 / 自升级** | `bin/keel.mjs`★ | [`deployment.md`](docs/deployment.md#cli) |
+| 快照驱动 / 出帧闸 / 协议单源 / 多对话并发 | `server/snapshot-channel.ts`★ | [`architecture-core.md`](docs/architecture-core.md) |
+| 侧栏排序 / 置顶 / 行归属与身份 | `web/src/conversation-order.ts`★ | [`architecture-ui.md`](docs/architecture-ui.md#侧栏历史会话加载) |
+| 安全边界（loopback/Origin/Cookie/appUrl/口令） | `server/auth-throttle.ts`★ | [`architecture-core.md`](docs/architecture-core.md) · [`agent-rules.md`](docs/agent-rules.md#一通信协议与数据安全) |
+| 单源判定（路径/回包/投影/错误/转录所有权） | `packages/keel/src/path-boundary.ts`★ | [`agent-rules.md`](docs/agent-rules.md#四架构与运行态约束) |
+| 前端 HTTP 请求（URL + 口令 + 失败回执） | `web/src/api-client.ts`★ | [`architecture-ui.md`](docs/architecture-ui.md#http-请求websrcapi-clientts-单源) |
+| 安静模式（只显示每轮最终回复 / 零痕迹） | `web/src/quiet-fold.ts`★ | [`architecture-ui.md`](docs/architecture-ui.md#安静模式issue-956) |
+| 随手问 / 选中文字解释 | `server/quick-ask.ts` | [`architecture-ui.md`](docs/architecture-ui.md#随手问独立小窗) |
+| 系统提示词组装 / 设置保存回执 | `server/prompt-composer.ts`★ | [`architecture-system-prompt.md`](docs/architecture-system-prompt.md) |
+| **mermaid 图表** | `web/src/mermaid-render.ts`★ | [`architecture-plugin-ui.md`](docs/architecture-plugin-ui.md#fenced-code-渲染插件renderer-plugins) |
+| **ACP 引擎层 / 适配器安装 / 原生子会话** | `server/universal/acp/`★ | [`architecture-runtime.md`](docs/architecture-runtime.md) · [`architecture-pi-acp-engine.md`](docs/architecture-pi-acp-engine.md) |
+| 工具开关 / 工具提示词 / 内置工具覆盖 | `server/tool-manager.ts`★ | [`agent-rules.md`](docs/agent-rules.md#二工具定义与提示词规范) · [`tool-context-budget.md`](docs/tool-context-budget.md) |
+| 上下文预算 / 延迟加载 / 证据外置 | `server/soft-cap.ts` | [`tool-context-budget.md`](docs/tool-context-budget.md) |
+| **完整性单源** | `packages/keel/src/versioned-doc.ts`★ | [`agent-rules.md`](docs/agent-rules.md#四架构与运行态约束) · [`architecture-kernel.md`](docs/architecture-kernel.md#31-界面资源缺失) |
+| **会话退役 / 唯一喂轮出口** | `packages/keel/src/session-turns.ts`★ | [`architecture-core.md`](docs/architecture-core.md#会话退役与扩展运行态958) |
+| **入站投递**（压缩门 / 流式插队） | `server/conversation-delivery.ts`★ | [`architecture-runtime.md`](docs/architecture-runtime.md#压缩期的入站投递一个门一个队列一个排空点issues929) · [轮中注入](docs/architecture-runtime.md#流式期的轮中注入一种新的投递形态1138) |
 | 工具审批门禁与规则库 | `packages/keel/src/tool-approval.ts` | [`architecture-runtime.md`](docs/architecture-runtime.md#审批队列与共享展示) |
-| 桌面更新（状态机 / 单源结论） | `desktop/updater.ts`★ · `web/src/update-verdict.ts`★ · `web/src/desktop-updater.ts` | [`architecture-desktop-update.md`](docs/architecture-desktop-update.md) |
-| 桌面更新演进（壳/运行时双层 · 自有密钥 · 回滚） | 设计稿（未落地），落点同上 | [`architecture-desktop-runtime.md`](docs/architecture-desktop-runtime.md) |
-| Windows 系统集成（默认浏览器 / 文件关联） | `desktop/system-integration.ts`★ · `desktop/preload.cts` · `plugins/office/index.mjs` | [`architecture-system-integration.md`](docs/architecture-system-integration.md) |
-| 内置浏览器 / 桌面三模式 / Web 原生桥 / 窗口级快捷键 | `browser/` · `desktop/browser-host.ts` · `desktop/window-shortcuts.ts`★ · `web/src/browser-control.ts` | [`architecture-browser.md`](docs/architecture-browser.md#窗口级快捷键与窗口状态只有一个真相) |
-| 凭据保险库（密码/TOTP/Passkey/扫码） | `browser/renderer/vault.ts`★ · `browser/runtime/totp.ts`★ · `browser/runtime/credentials-csv.ts`★ · `browser/runtime/passkeys.ts`★ · `browser/renderer/autofill.js`★ | [`architecture-browser.md`](docs/architecture-browser.md#凭据保险库密码--totp) |
-| 页面脚本注入（`browser_script`） | `browser/runtime/scripts.ts` · `browser/automation/scripts.ts` · `server/browser-script-tool.ts` | [`architecture-browser.md`](docs/architecture-browser.md) |
-| 自定义新标签页 / 主题覆盖（`browser_design`） | `browser/runtime/customize.ts`★ · `browser/runtime/manager.ts` · `desktop/browser-host.ts` · `server/browser-design-tool.ts` | [`architecture-browser.md`](docs/architecture-browser.md#自定义新标签页与主题覆盖用户改--agent-设计) |
-| 左上角设备浮层（列表 / 手机抽屉） | `web/src/components/DevicePanel.tsx`★ · `BrandDeviceMenu.tsx` · `DeviceDirectory.tsx` · `use-coarse-pointer.ts` | [`device-center.md`](docs/device-center.md#左上角设备浮层桌面浮层--手机抽屉) |
-| 手机 App / 多设备切换 / 原生通知 | `mobile/` · `web/src/mobile-runtime.ts` · `server/mobile-push.ts` · `server/device-center/hub-mobile.ts` | [`mobile.md`](docs/mobile.md) |
-| 终端 PTY / 原生 CLI / bash 接管 / SCM | `server/terminals.ts` · `server/terminal-query.ts`★ · `server/native-cli.ts` · `packages/keel/src/engine-catalog.ts`★ · `web/src/components/NativeCliPanel.tsx` | [`architecture-terminal.md`](docs/architecture-terminal.md) |
-| 终端右键引用（终端 / 输出文字） | `web/src/terminal-quote.ts`★ · `web/src/components/TerminalPanel.tsx`（标签/输出两处右键） | [`architecture-terminal.md`](docs/architecture-terminal.md#终端右键引用终端对象与引用输出文字) |
-| 命令防卡死 / 硬超时 / 后台托管 / Windows shim 解析 | `server/bg-tasks/`★ · `scripts/safe-exec.mjs` · `server/process-utils.ts` · `server/command-spawn.ts` | [`development.md`](docs/development.md#命令执行防卡死) · [`agent-rules.md`](docs/agent-rules.md#七终端命令执行防卡死) |
-| 附件 / 图片预览 / OCR / 标注 / 系统截图 | `server/file-save.ts` · `web/src/components/ImageLightbox.tsx` · `plugins/image-ocr/` | [`architecture-attachments.md`](docs/architecture-attachments.md) |
-| 插件体系 / UI 插槽 / MCP 项目运行态 | `server/plugins.ts` · `server/plugin-facade.ts`★ · `web/src/ui-slots.ts`★ | [`architecture-plugins.md`](docs/architecture-plugins.md) · [`architecture-plugin-ui.md`](docs/architecture-plugin-ui.md) |
-| 插件物化 / 状态目录 | `server/plugin-paths.ts`★ · `server/plugin-materialize.ts`★ · `server/fs-copy.ts`★ | [`architecture-plugins.md`](docs/architecture-plugins.md#插件目录代码是纯缓存状态独立存放plugin-pathsts--plugin-materializets) |
-| 引擎自带插件行（DSH profile） | `server/dsh-plugin-overlay.ts`★ · `server/engine-plugin-tool.ts` · `dsh-acp-driver.ts` | [`architecture-plugins.md`](docs/architecture-plugins.md#引擎自带插件行dsh-profile) |
-| **独立 keel 引擎**（目标形态设计稿） | `keel-engine/src/index.ts`★ · `server/keel-engine/keel-driver.ts` | [`architecture-keel-engine-target.md`](docs/architecture-keel-engine-target.md) |
-| 统一 TTS / 系统语音 / 插件音色 / QQ 语音回复 | `server/tts-service.ts`★ · `web/src/tts-client.ts` · `plugins/qq/voice.mjs` | [`architecture-tts.md`](docs/architecture-tts.md) |
-| 子代理 / 通信 / 工作树 / 过户 | `packages/keel/src/subagents.ts` · `app/subagent-settlement.ts`★（终态收口） · `subagent-notices.ts`★ · `#take_over_conversation` | [`architecture-runtime.md`](docs/architecture-runtime.md) · [`architecture-core.md`](docs/architecture-core.md) · [`root-cause-boundaries.md`](docs/root-cause-boundaries.md) |
-| 目标模式 2.0 / 委派 / 计划模式 | `server/goal-run-rounds.ts` · `packages/keel/src/delegate-mode.ts` · `packages/keel/src/plan-mode.ts` | [`goal-conversation-design.md`](docs/goal-conversation-design.md) · [`agent-rules.md`](docs/agent-rules.md#四架构与运行态约束) |
-| 无人值守 / 常驻执行者 / `alwaysOn` 插件 | `server/background-executors.ts`★ · `server/plugins.ts` · `manifest.alwaysOn` | [`unattended-operation.md`](docs/unattended-operation.md) |
+| 桌面更新（状态机 / 单源结论 / 演进设计稿） | `desktop/updater.ts`★ | [`architecture-desktop-update.md`](docs/architecture-desktop-update.md) · [`architecture-desktop-runtime.md`](docs/architecture-desktop-runtime.md) |
+| Windows 系统集成（默认浏览器 / 文件关联） | `desktop/system-integration.ts`★ | [`architecture-system-integration.md`](docs/architecture-system-integration.md) |
+| 内置浏览器 / 桌面三模式 / Web 原生桥 / 快捷键 | `desktop/window-shortcuts.ts`★ | [`architecture-browser.md`](docs/architecture-browser.md#窗口级快捷键与窗口状态只有一个真相) |
+| 凭据保险库（密码/TOTP/Passkey/扫码） | `browser/renderer/vault.ts`★ | [`architecture-browser.md`](docs/architecture-browser.md#凭据保险库密码--totp) |
+| 页面脚本注入（`browser_script`） | `server/browser-script-tool.ts` | [`architecture-browser.md`](docs/architecture-browser.md) |
+| 自定义新标签页 / 主题覆盖（`browser_design`） | `browser/runtime/customize.ts`★ | [`architecture-browser.md`](docs/architecture-browser.md#自定义新标签页与主题覆盖用户改--agent-设计) |
+| 左上角设备浮层（列表 / 手机抽屉） | `web/src/components/DevicePanel.tsx`★ | [`device-center.md`](docs/device-center.md#左上角设备浮层桌面浮层--手机抽屉) |
+| 手机 App / 多设备切换 / 原生通知 | `mobile/` | [`mobile.md`](docs/mobile.md) |
+| 终端 PTY / 原生 CLI / bash 接管 / SCM | `server/terminal-query.ts`★ | [`architecture-terminal.md`](docs/architecture-terminal.md) |
+| 终端右键引用（终端 / 输出文字） | `web/src/terminal-quote.ts`★ | [`architecture-terminal.md`](docs/architecture-terminal.md#终端右键引用终端对象与引用输出文字) |
+| 命令防卡死 / 硬超时 / 后台托管 / shim 解析 | `server/bg-tasks/`★ | [`development.md`](docs/development.md#命令执行防卡死) · [`agent-rules.md`](docs/agent-rules.md#七终端命令执行防卡死) |
+| 附件 / 图片预览 / OCR / 标注 / 系统截图 | `server/file-save.ts` | [`architecture-attachments.md`](docs/architecture-attachments.md) |
+| 插件体系 / UI 插槽 / MCP 项目运行态 | `server/plugin-facade.ts`★ | [`architecture-plugins.md`](docs/architecture-plugins.md) · [`architecture-plugin-ui.md`](docs/architecture-plugin-ui.md) |
+| 插件物化 / 状态目录 | `server/plugin-paths.ts`★ | [`architecture-plugins.md`](docs/architecture-plugins.md#插件目录代码是纯缓存状态独立存放plugin-pathsts--plugin-materializets) |
+| 引擎自带插件行（DSH profile） | `server/dsh-plugin-overlay.ts`★ | [`architecture-plugins.md`](docs/architecture-plugins.md#引擎自带插件行dsh-profile) |
+| **独立 keel 引擎**（目标形态设计稿） | `keel-engine/src/index.ts`★ | [`architecture-keel-engine-target.md`](docs/architecture-keel-engine-target.md) |
+| 统一 TTS / 系统语音 / 插件音色 / QQ 语音 | `server/tts-service.ts`★ | [`architecture-tts.md`](docs/architecture-tts.md) |
+| 子代理 / 通信 / 工作树 / 过户 | `packages/keel/src/app/subagent-settlement.ts`★ | [`architecture-runtime.md`](docs/architecture-runtime.md) · [`root-cause-boundaries.md`](docs/root-cause-boundaries.md) |
+| 目标模式 2.0 / 委派 / 计划模式 | `server/goal-run-rounds.ts` | [`goal-conversation-design.md`](docs/goal-conversation-design.md) |
+| 无人值守 / 常驻执行者 / `alwaysOn` 插件 | `server/background-executors.ts`★ | [`unattended-operation.md`](docs/unattended-operation.md) |
 | 沙盒工作区 | — | [`architecture-sandbox.md`](docs/architecture-sandbox.md) |
-| 设备中心 / 群组 Bot / 远程桌面 / 文件同步 | `server/device-center/`（`hub-conversations.ts` · `task-recovery.ts` · `desktop*.ts`） | [`device-center.md`](docs/device-center.md) · [`device-collaboration.md`](docs/device-collaboration.md) · [`device-desktop.md`](docs/device-desktop.md) |
-| **Bot 独立化 / 私聊** | `server/device-center/bot-chat.ts`★ · `server/device-center/local.ts`★ · `server/device-center/bots.ts`★ · `server/device-center/local-task-bridge.ts`★ · `server/device-center/bot-memory.ts`★ | [`agent-bot-design.md`](docs/agent-bot-design.md) |
-| Hub 在线升级 / 发布包验收 | `bin/hub-upgrade.mjs`★ · `server/device-center/hub-upgrade.ts` · `tests/hub-upgrade-release-test.mjs` | [`device-center.md`](docs/device-center.md#hub-在线升级) · [`release.md`](docs/release.md#hub-发布包升级验收) |
-| 画布协同 / 语音 / 自动触发 | `server/canvas/canvas-triggers.ts`★ · `server/stt-service.ts`★ · `server/workspace-handle.ts` | [`architecture-canvas.md`](docs/architecture-canvas.md) |
-| 导入其他引擎对话 | `server/conversation-import/`★ · `web/src/components/ImportConversationsModal.tsx` | [`architecture-ui.md`](docs/architecture-ui.md#导入其他引擎对话1053) |
-| 预设导入导出 / 社区分享 | `server/preset-share.ts` · `server/preset-fields.ts` | [`preset-sharing.md`](docs/preset-sharing.md) |
-| 本地化 / 模块字典 / 语言包同步 | `web/src/i18n/catalog.ts`★ · `web/src/i18n/messages/` · `scripts/lib/i18n-catalog.mjs` | [`i18n.md`](docs/i18n.md) |
-| UI 布局 / 主题 / 样式红线 | `web/src/styles.css` · `themes/` · `web/src/ui-scale.ts`★ | [`agent-rules.md`](docs/agent-rules.md#三ui-布局与样式规范) |
-| 目录结构与全量文件清单 | — | [`directory-reference.md`](docs/directory-reference.md) |
-| 文件落位 / 临时产物（根目录白名单、脚本落点） | `.gitignore` · `scripts/` | [`agent-rules.md`](docs/agent-rules.md#八文件落位与临时产物) |
+| 设备中心 / 群组 Bot / 远程桌面 / 文件同步 | `server/device-center/` | [`device-center.md`](docs/device-center.md) · [`device-collaboration.md`](docs/device-collaboration.md) · [`device-desktop.md`](docs/device-desktop.md) |
+| **Bot 独立化 / 私聊** | `server/device-center/bot-chat.ts`★ | [`agent-bot-design.md`](docs/agent-bot-design.md) |
+| Hub 在线升级 / 发布包验收 | `bin/hub-upgrade.mjs`★ | [`device-center.md`](docs/device-center.md#hub-在线升级) · [`release.md`](docs/release.md#hub-发布包升级验收) |
+| 画布协同 / 语音 / 自动触发 | `server/canvas/canvas-triggers.ts`★ | [`architecture-canvas.md`](docs/architecture-canvas.md) |
+| 导入其他引擎对话 | `server/conversation-import/`★ | [`architecture-ui.md`](docs/architecture-ui.md#导入其他引擎对话1053) |
+| 预设导入导出 / 社区分享 | `server/preset-share.ts` | [`preset-sharing.md`](docs/preset-sharing.md) |
+| 本地化 / 模块字典 / 语言包同步 | `web/src/i18n/catalog.ts`★ | [`i18n.md`](docs/i18n.md) |
+| UI 布局 / 主题 / 样式红线 | `web/src/ui-scale.ts`★ | [`agent-rules.md`](docs/agent-rules.md#三ui-布局与样式规范) |
+| 文件落位 / 临时产物（根白名单、脚本落点） | `.gitignore` | [`agent-rules.md`](docs/agent-rules.md#八文件落位与临时产物) |
 
 ## 2. 工程流
 
-| 主题 | 文档 | 常用入口 |
-| --- | --- | --- |
-| 开发工作流 / CI | [`development.md`](docs/development.md) | `npm run dev` · `npm run typecheck` · `npm run lint` · `npm test` · `npm run test:smoke` · `npm run ci:local`（本地复刻 CI 门禁） |
-| 测试规范 | [`development.md`](docs/development.md) | 端口 ≥8900、data-dir `mkdtemp`、禁 `pkill -f`、测试不自行重建 `dist` |
-| 发布 | [`release.md`](docs/release.md) | `npm run changelog:i18n` → commit → tag `vX.Y.Z`（自动出说明/桌面/扩展/手机 APK）→ `npm run release:npm` → `npm run release:check` |
-| 部署 | [`deployment.md`](docs/deployment.md) | `keel server install` · `docker compose up -d` |
-| 环境变量全表 | [`env-vars.md`](docs/env-vars.md) | `KEEL_PORT` · `KEEL_HOST` · `KEEL_DATA_DIR` · `KEEL_TOKEN` · `KEEL_SDK` |
+开发 / CI / 测试规范：[`development.md`](docs/development.md)（`npm run dev` · `typecheck` · `test` · `ci:local`） · 发布：[`release.md`](docs/release.md) · 部署：[`deployment.md`](docs/deployment.md) · 环境变量：[`env-vars.md`](docs/env-vars.md)。
 
-## 3. 红线（细则见 `docs/agent-rules.md`，守卫均对应 `tests/unit/<守卫>.test.ts`）
+## 3. 红线（一句话索引；每条禁令的细则与守卫测试见 [`agent-rules.md`](docs/agent-rules.md#九红线与守卫对照表)）
 
-| 域 | 一句话禁令 | 守卫 |
-| --- | --- | --- |
-| **安全/协议** | `details` ≤64KB；服务端 URL 必包 `appUrl()`；Cookie 校验前先解码；未登录页口令表单必须原生 `POST /__pi/auth`（禁 JS 拼 `?token=`） | `auth-login` |
-| **安全/协议** | 画布 Hook 仅精确路径自验；触发器走版本化存储与单一入口 | canvas-hooks-route · canvas-trigger-store · canvas-triggers-run |
-| **提示词/工具** | 工具提示词三处职责分离、纯英文精简；schema 只留字段名/类型；提示词只走结构化槽位（禁解析渲染文本）；soul/base 归属 session 的 loader | `tool-prompt-hygiene` · `tool-schema-slim` · `core-domain-tools-lazy-state` · `prompt-render-parse-guard` · `subagent-template-soul` · `prompt-base-scope` |
-| **提示词/工具** | 新增可开关工具三处联动（catalog / customTools / 注册单测） | `tool-registration` |
-| **服务端/运行态** | 压缩软上限双层监控；换模型只走 `applySessionModel` | — |
-| **服务端/运行态** | 出帧只走 `snapshot-channel`；禁在 emit 处手判全量/增量、禁把基线挂回会话级；`flushSnapshot(true)` 只留给「客户端没状态」 | `snapshot-channel` |
-| **内核/客户端** | 权威链只由 `desktop/kernel-authority.ts` 决定（npm-global → userData runtime → 包内自带）；壳是否自拉内核只走 `desktop/kernel-mode.ts`（`planKernelBoot`：打包版服务优先、不拉 sidecar）；内核身份/形态只由 `server/kernel-identity.ts` 推导（`/api/health.kernel` 不带 pid/路径）；一个数据目录只允许一个内核（锁只住 `shared/instance-lock.ts`） | `kernel-single-source` |
-| **服务端/运行态** | Bot 私聊按“一对一”执行：固定指令走 chat 分支、工具授权按**执行会话**解析；同一 Bot 不并发；禁把私聊当群任务 | `bot-lease-wait` |
-| **服务端/运行态** | 入站投递只由 `deliveryMode()` 判定、门关入意图队列、门开排空；禁直连 `sendUserMessage`/`session.steer`，禁新增 `isCompacting` 直读 | `delivery-gate-single-source` |
-| **服务端/运行态** | 会话过户必须事务性回滚；跨 await 用稳定身份，禁读 active | `takeover-rollback` |
-| **服务端/运行态** | 工作区命令（set_cwd/new_chat/switch_*/沙盒）一律走 `server/workspace-queue.ts` 队列；`new_chat.cwd` 切不过去就不建会话 | `workspace-queue` · `pending-workspace` |
-| **服务端/运行态** | 服务端禁同步子进程（`spawnSync`/`execSync`/`execFileSync`），热路径改异步 spawn 或静态推导 | `sync-child-process-guard` |
-| **服务端/运行态** | 版本化存储读写只走 `packages/keel/src/versioned-doc.ts`（认不出就拒写、不写回） | `versioned-doc-single-source` |
-| **服务端/运行态** | 远期定时器 >6h 必须 `armDelay` 分片；预设分享必须白名单净化 + dryRun | `plugin-schedule` · `preset-share` |
-| **前端/样式** | 强调色/语义色实底文字走 `--accent-contrast` / `--on-*`；主题文字令牌有对比度下限 | `accent-contrast` · `semantic-contrast` · `theme-text-contrast` |
-| **前端/样式** | 长文本/路径防溢出三件套；独立浮层才可 `overscroll-behavior: contain`；卡头只放自身复制键；图标只走 `host-icon.tsx` 词表（禁 emoji） | `text-wrap` · `messages-behind-composer` · `no-emoji-icon` |
-| **前端/样式** | 叠栈浮层禁写死 z-index，一律 `useOverlayZIndex()`；输入框上带子单源 `--composer-strip`，禁把短语行改回 `absolute` | `overlay-stack` · `messages-behind-composer` |
-| **服务端/运行态** | 喂一轮只有 `packages/keel/src/session-turns.ts` 一个出口：禁直连 `sendUserMessage` / `session.steer` / `session.prompt`；退役会话必须 fail-closed | `session-turn-single-source` |
-| **前端/状态** | 左栏「运行中对话 / 历史会话」行归属只由 `packages/keel/src/conversation-rows.ts`（`rowKind`）裁定、身份只走 `web/src/session-identity.ts`，禁在组件里另写临时键 | `session-identity` · `conversation-row-declared` |
-| **插件/依赖** | 失效插件的门面**拒而不抛**：出站/会话/UI 类返回同形状拒绝值，登记交副作用栈收口；新增出站成员必须进 `STALE_REFUSALS` | `plugin-stale-facade` |
-| **插件/依赖** | 宿主提供的包只进 `peerDependencies`（子进程副本进 `optionalDependencies`） | `extension-host-packages` |
-| **插件/依赖** | 复制黑名单只走 `server/fs-copy.ts` 按相对路径判定；插件代码目录可重建、状态只住 `plugin-data/<id>/` | `plugin-copy-single-source` · `plugin-bundled` |
-| **插件/依赖** | 插件市场 builtin 清单 `plugins/catalog.json` 只收本仓库 `plugins/<id>` 自带的插件；第三方插件登记到社区清单仓库 | `plugin-catalog-builtin-scope` |
-| **插件/依赖** | 改内置插件必递增 `manifest.json` 版本号并同步数据目录；插件 `arrange.label` 改名必落到渲染层 | `plugin-version-bump-guard` · `bar-item-unified` |
-| **终端/执行** | 长驻服务走 `bash({background:true})`（面板可停）；源码仓库/CI 死命令走 `safe-exec`（硬超时 + 杀进程树 + 日志先落盘）；禁前台 watch/pager/等 stdin，禁手写 `timeout`/`nohup` 前缀 | `safe-exec` |
-| **文档/语言** | 除 `README` 外的 markdown 与 `docs/*.html` 只留中文单版本：禁新增 `*.en.md` / `*.zh-TW.md` 译本，也禁文档顶部的语言切换行 | `repo-hygiene` |
-| **发布/产物** | npm 只发归一化后的 tarball（`npm run release:npm`）：bin 可执行位要写进产物头，禁裸 `npm publish` 目录 | `npm-tarball-modes` |
+- **安全/协议**：`details` ≤64KB · 服务端 URL 必包 `appUrl()` · 口令表单必须原生 `POST /__pi/auth`
+- **提示词/工具**：三处职责分离、纯英文精简 · schema 只留字段名/类型 · 只走结构化槽位
+- **运行态**：出帧只走 `snapshot-channel.ts` · 喂一轮只走 `session-turns.ts` · 服务端禁同步子进程
+- **前端/插件**：实底文字走 `--accent-contrast` · 叠栈浮层走 `useOverlayZIndex()` · 失效门面拒而不抛
+- **终端/文档**：长驻走 `bash({background:true})`、死命令走 `safe-exec` · 文档中文单版本
 
 ## 4. 提交前三连验（CI 硬门禁）
 

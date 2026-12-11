@@ -26,7 +26,7 @@
 | [`architecture-runtime.md`](architecture-runtime.md) | 运行态：压缩期入站投递、子代理结算与派发预算、运行账本、问卷队列、引擎检测与 Codex/Claude 接入、工具/审批/后台任务桥接                                                   | 动投递、子代理、审批与工具桥接     |
 | [`architecture-plugins.md`](architecture-plugins.md) | 插件内核：形态、协议、manifest、宿主扩展点、能力模型、内置插件与生命周期、MCP 项目运行态                                                                                 | 动插件内核、权限与能力声明         |
 | [`architecture-tts.md`](architecture-tts.md)         | 统一 TTS 引擎中心：系统音色、插件注册、音频合成、网页播报与 QQ 自动语音回复                                                                                              | 语音、TTS 引擎与音色、QQ 回复改动  |
-| [`agent-rules.md`](agent-rules.md)                   | 编码红线细则：协议与数据安全、工具提示词三处分离、UI 样式与对比度、运行态铁律、边界指针表                                                                                | 提交前自查；改样式/提示词/运行态前 |
+| [`agent-rules.md`](agent-rules.md)                   | 编码红线细则：协议与数据安全、工具提示词三处分离、UI 样式与对比度、运行态铁律、边界指针表、红线→守卫对照表（§九）                                                        | 提交前自查；改样式/提示词/运行态前 |
 | [`development.md`](development.md)                   | 开发工作流：常用命令、CI 矩阵、编码约定、AGENTS.md 索引约定、斜杠命令目录、测试规范                                                                                      | 每天；动测试或无把握的写法时       |
 | [`directory-reference.md`](directory-reference.md)   | 目录树参考：每个文件干什么（★ 标单源/入口）                                                                                                                              | 找文件、判断该改哪一层             |
 

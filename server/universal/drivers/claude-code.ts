@@ -15,6 +15,7 @@ import { collectEnabledMcpServers, toClaudeMcpConfig, withInternalMcpServer } fr
 import { spawnChildPiped, type SpawnedChild } from "../../spawn-child.js";
 import { isHostOwnedSlashCommand } from "../host-slash-commands.js";
 import {
+	CLAUDE_CODE_MODELS,
 	CLAUDE_MAX_INLINE_IMAGE_BYTES,
 	CLAUDE_PERMISSION_MODE_OPTIONS,
 	CLAUDE_THINKING_LEVELS,
@@ -230,6 +231,10 @@ function toolResultText(content: unknown): string {
 export class ClaudeCodeDriver extends BaseAgentDriver {
 	readonly id = "claude-code";
 	readonly name = "Claude Code";
+	// 引擎目录 id 与驱动 id 不同：`claude-code/` 是已落盘模型 id 的命名空间，不能跟着改。
+	readonly engineId = "claude";
+	readonly builtinModels = CLAUDE_CODE_MODELS;
+	readonly normalizeModelId = normalizeClaudeModelId;
 	readonly maxInlineImageBytes = CLAUDE_MAX_INLINE_IMAGE_BYTES;
 	// `can_use_tool` 的回执带 `updatedInput`：编辑后的参数真的会进 CLI 执行。
 	readonly supportsApprovalEdit = true;
