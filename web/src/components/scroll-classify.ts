@@ -72,6 +72,18 @@ export function classifyQuestionAddedScroll(args: {
 }
 
 /**
+ * 输入框长高（可视区从下边缘被吃掉一截）时，正文该不该跟着抬。
+ *
+ * 视口是**从下边缘**变矮的（输入框长高就压在消息区下沿）：不贴底时浏览器会让内容原地不动，
+ * 这正是用户要的——他正在读的那一行必须钉住；此时任何「补偿」都是把阅读位置往上拽。
+ * 只有贴底态才有「保持贴底」这回事（底部留白被输入框吃掉了，要跟着 scrollTop 一起抬）。
+ */
+export function shouldFollowViewportShrink(args: { stuck: boolean; escaped: boolean }): boolean {
+	const { stuck, escaped } = args;
+	return stuck && !escaped;
+}
+
+/**
  * A disclosure opened inside the transcript (compaction card, compacted-history
  * panel, tool call, thinking block) grows the list by user action, not by new
  * content. Pinning to the bottom there yanks the viewport away from the card the

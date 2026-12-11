@@ -6,10 +6,12 @@ import {
 	classifyQuestionAddedScroll,
 	classifyScroll,
 	shouldEscapeOnScroll,
+	shouldFollowViewportShrink,
 	shouldPinOnDomMutation,
 	shouldPreloadEarlier,
 	shouldScrollToBottomOnStreamChange,
 } from "./scroll-classify";
+import { registerTranscriptViewportSink } from "../transcript-viewport";
 
 export const PROGRAMMATIC_SCROLL_GRACE_MS = 250;
 
@@ -448,6 +450,22 @@ export function useChatScroll(opts: UseChatScrollOptions): UseChatScrollReturn {
 			pinToBottom();
 		}
 	}, [queueSig, queueTotal, scrollToBottom, pinToBottom, scrollRef]);
+
+	/**
+	 * 输入框量过身高之后的**唯一处理口**（登记到 `transcript-viewport`，
+	 * 输入框只知道自己的几何，不知道用户在不在看历史）。
+	 * 只贴底时重新贴底：这一下同时抹平「量身高时 `height:auto` 瞬时塌缩」把 `scrollTop` 夹掉的那几像素；
+	 * 不贴底一律原地不动——那正是用户正在读的地方。
+	 */
+	const followComposerResize = useCallback(() => {
+		if (!shouldFollowViewportShrink({ stuck: stickRef.current, escaped: escapedRef.current })) return;
+		pinToBottom();
+	}, [pinToBottom]);
+
+	useEffect(() => {
+		if (!active) return;
+		return registerTranscriptViewportSink(followComposerResize);
+	}, [active, followComposerResize]);
 
 	useEffect(() => {
 		const el = scrollRef.current;

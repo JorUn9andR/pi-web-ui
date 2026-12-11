@@ -1219,13 +1219,14 @@ span.msg-editor-hint svg {
 	background: transparent;
 }
 
+/* ---- ```mermaid 图表：内置预览器（拖动平移 / Ctrl+⌘滚轮缩放 / 全屏）---- */
 .mermaid-block {
 	position: relative;
 	margin: 10px 0;
-	padding: 12px;
+	padding: 8px;
 	background: var(--bg);
 	border: 1px solid var(--border);
-	border-radius: 8px;
+	border-radius: 10px;
 	color-scheme: light;
 	font-size: var(--mermaid-font-size);
 }
@@ -1234,12 +1235,159 @@ span.msg-editor-hint svg {
 	background: var(--bg-elev2);
 	color-scheme: dark;
 }
+
+.mermaid-canvas {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	min-width: 0;
+}
+.mermaid-modal .mermaid-canvas {
+	flex: 1;
+	min-height: 0;
+}
+
+.mermaid-toolbar {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 2px;
+	padding: 0 2px;
+}
+.mermaid-toolbar-gap {
+	flex: 0 0 6px;
+}
+
+/* 图标按钮：不放文字，悬浮即时出提示（data-tip 立即显，避开原生 title 的延迟） */
+.mermaid-btn {
+	position: relative;
+	display: inline-grid;
+	place-items: center;
+	flex: none;
+	width: 26px;
+	height: 26px;
+	padding: 0;
+	border: 1px solid transparent;
+	border-radius: 7px;
+	background: transparent;
+	color: var(--text-dim);
+	font-size: var(--fs-13);
+	line-height: 1;
+	cursor: pointer;
+	transition:
+		background-color 0.14s ease,
+		border-color 0.14s ease,
+		color 0.14s ease;
+}
+.mermaid-btn:hover:not(:disabled) {
+	background: color-mix(in srgb, var(--text) 12%, transparent);
+	color: var(--text);
+}
+.mermaid-btn:focus-visible {
+	outline: 2px solid var(--accent);
+	outline-offset: 1px;
+}
+.mermaid-btn:disabled {
+	opacity: 0.36;
+	cursor: default;
+}
+.mermaid-zoom {
+	width: auto;
+	min-width: 42px;
+	padding: 0 6px;
+	color: var(--text);
+	font-size: var(--fs-11);
+	font-variant-numeric: tabular-nums;
+}
+
+.mermaid-canvas-viewport {
+	position: relative;
+	overflow: hidden;
+	min-height: 0;
+	border-radius: 8px;
+	background: var(--bg);
+	cursor: default;
+	user-select: none;
+}
+/* 只有真的超出取景框（放大过）才端出「抓手」：小图拖不动，别给一个骗人的手型 */
+.mermaid-canvas-viewport[data-pannable="true"] {
+	cursor: grab;
+}
+.mermaid-canvas[data-mermaid-dark="true"] .mermaid-canvas-viewport {
+	background: var(--bg-elev2);
+}
+.mermaid-modal .mermaid-canvas-viewport {
+	flex: 1;
+}
+.mermaid-canvas-viewport[data-dragging="true"] {
+	cursor: grabbing;
+}
+.mermaid-canvas-viewport[data-dragging="true"] .mermaid-svg {
+	will-change: transform;
+}
+
+/* 缩放/平移的变换层：尺寸恒为 SVG 的自然尺寸，位移与缩放全靠 transform（不触发重排） */
 .mermaid-svg {
-	overflow-x: auto;
+	position: absolute;
+	top: 0;
+	left: 0;
+	transform-origin: 0 0;
 }
 .mermaid-svg svg {
 	display: block;
-	margin: 0 auto;
+}
+
+.mermaid-foot {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	min-height: 14px;
+}
+.mermaid-hint {
+	font-size: var(--fs-11);
+	line-height: 1.4;
+	color: var(--text-faint);
+	text-align: right;
+}
+
+.mermaid-source {
+	margin: 0;
+	padding: 8px 10px;
+	max-height: min(260px, 34dvh);
+	overflow: auto;
+	overscroll-behavior: contain;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--chip-bg, var(--code-bg));
+}
+.mermaid-source code {
+	font-family: var(--mono);
+	font-size: var(--fs-12-5);
+	line-height: 1.55;
+	white-space: pre;
+	word-break: normal;
+}
+
+/* 全屏看图：把通用弹窗撑成「整块画布」，标题栏交回通用 Modal，取景交回 MermaidCanvas */
+.modal.mermaid-modal {
+	width: min(1400px, 94vw);
+	max-width: min(1400px, 94vw);
+	height: min(86vh, 900px);
+	height: min(86dvh, 900px);
+	max-height: min(86vh, 900px);
+	overflow: hidden;
+	padding: 10px;
+	gap: 10px;
+}
+@media (max-width: 640px) {
+	.modal.mermaid-modal {
+		width: 100%;
+		max-width: none;
+		height: 100dvh;
+		max-height: none;
+		border-radius: 0;
+		padding: 8px;
+	}
 }
 
 .mermaid-note {
@@ -3734,7 +3882,8 @@ div.chead[role="button"]:focus-visible,
 	background: color-mix(in srgb, var(--red) 18%, transparent);
 	color: var(--red-text);
 }
-.img-lightbox-btn[data-tip]::after {
+.img-lightbox-btn[data-tip]::after,
+.mermaid-btn[data-tip]::after {
 	content: attr(data-tip);
 	position: absolute;
 	top: calc(100% + 7px);
@@ -3757,7 +3906,9 @@ div.chead[role="button"]:focus-visible,
 		translate 0.09s ease;
 }
 .img-lightbox-btn[data-tip]:hover::after,
-.img-lightbox-btn[data-tip]:focus-visible::after {
+.img-lightbox-btn[data-tip]:focus-visible::after,
+.mermaid-btn[data-tip]:hover::after,
+.mermaid-btn[data-tip]:focus-visible::after {
 	opacity: 1;
 	translate: 0 0;
 }
@@ -4020,7 +4171,8 @@ div.chead[role="button"]:focus-visible,
 }
 /* 触摸屏没有真实悬停：别让点按残留一条提示 */
 @media (hover: none) {
-	.img-lightbox-btn[data-tip]::after {
+	.img-lightbox-btn[data-tip]::after,
+	.mermaid-btn[data-tip]::after {
 		display: none;
 	}
 }
