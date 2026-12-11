@@ -250,6 +250,14 @@ export abstract class BaseAgentDriver {
 	abstract readonly capabilities: AgentCapabilities;
 	/** Inline images above this size are handed to the CLI as files instead (engine API limit). */
 	readonly maxInlineImageBytes?: number;
+	/**
+	 * `respondApproval(…, "edit", editedParams)` 真的能把改后的参数送进工具执行。
+	 *
+	 * 宿主据此决定审批是否带 `argsEditable`（见 `UiToolApproval.argsEditable`）。默认不给：
+	 * ACP `session/request_permission` 只能回 optionId，编辑后的参数无处落地——审核了改后的
+	 * 命令、引擎却按原参数执行，是最不能容忍的谎。
+	 */
+	readonly supportsApprovalEdit?: boolean;
 
 	protected cwd: string;
 

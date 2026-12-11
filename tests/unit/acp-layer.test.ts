@@ -118,7 +118,7 @@ class TestAcpDriver extends AcpAgentDriver {
 		req: AcpServerRequest,
 		ctx: AcpRequestContext,
 	) => Promise<{ handled: true; result: unknown } | { handled: false }>;
-	cancelModeOverride: "request" | "notification" = "request";
+	cancelModeOverride: "request" | "notification" = "notification";
 
 	protected override get cancelMode() {
 		return this.cancelModeOverride;
@@ -1553,6 +1553,37 @@ describe("AcpAgentDriver", () => {
 	});
 
 	/**
+	 * ACP 规定 `session/cancel` 是 **notification**（官方 SDK 的 v1 bindings 里就是
+	 * `notificationSpec`）。发成 request 时适配器按请求表查不到，只能回 `-32601`——子会话
+	 * 取消等于什么都没发出去，停止也只能靠 SIGTERM 兜。
+	 */
+	it("abort 用 notification 发 session/cancel，不等回执", async () => {
+		let promptId: number | undefined;
+		const child = makeFakeChild((msg) => {
+			if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: {} };
+			if (msg.method === "session/new") return { sessionId: "root-1" };
+			if (msg.method === "session/prompt") promptId = msg.id;
+			return undefined;
+		});
+		spawnMock.mockReturnValue(child);
+
+		const driver = new TestAcpDriver(process.cwd());
+		const running = driver.sendPrompt("hi", undefined, makeSink() as unknown as AgentEventSink);
+		await vi.waitFor(() => expect(promptId).toBeDefined());
+		await driver.abort();
+		await running;
+
+		const cancel = child.messages.filter((m) => m.method === "session/cancel");
+		expect(cancel.map((m) => m.params)).toEqual([{ sessionId: "root-1" }]);
+		expect(cancel[0].id).toBeUndefined();
+	});
+
+	it("声明内联图片上限：大图落盘给路径，不做 base64 直塞", () => {
+		// `image` 块是 base64 直塞 JSON-RPC 行；超过模型 API 单图上限的图只能走文件路径。
+		expect(new TestAcpDriver(process.cwd()).maxInlineImageBytes).toBe(5 * 1024 * 1024);
+	});
+
+	/**
 	 * 存量 `sessionId` 失效（适配器升级 / 会话文件被清 / 换机恢复）不能把对话永久打死：
 	 * `-32601` 只是其中一种，其余错误同样要回落 `session/new`。
 	 */
@@ -1595,6 +1626,125 @@ describe("AcpAgentDriver", () => {
 		expect(nextSink.onError).not.toHaveBeenCalled();
 		expect(methods).not.toContain("session/new");
 	});
+
+	/**
+	 * 「这个二进制没有 load」是二进制级事实：一旦运行期证伪，实时回合与历史重放读同一份记忆，
+	 * 不许各自再推一遍，也不许再为它白起一次进程。
+	 */
+	it("宿主自管的斜杠命令由单源名单裁定：适配器广告的 /plan 也不能绕过", async () => {
+		// 名单曾分两份抄写，`plan` 只在 CLI 那份里 → ACP 这边会把 plan 模式当成一句 prompt 转给引擎。
+		class SlashDriver extends TestAcpDriver {
+			protected override getDefaultNativeSlashCommands() {
+				return [{ name: "plan" }, { name: "my-cmd" }];
+			}
+		}
+		const driver = new SlashDriver(process.cwd());
+		expect((await driver.getSlashCommands()).map((cmd) => cmd.name)).toEqual(["my-cmd"]);
+		expect(driver.handlesNativeSlashCommand("plan")).toBe(false);
+		expect(driver.handlesNativeSlashCommand("/plan")).toBe(false);
+		expect(driver.handlesNativeSlashCommand("my-cmd")).toBe(true);
+	});
+
+	/**
+	 * 附录只在引擎会话**没有历史**时才有意义，而这件事要等 load/resume/new 都试完才知道。
+	 * 提前按宿主的 `sessionId` 猜的后果：一次失败的 load 就永久丢掉宿主提示词（id 已经被新会话盖掉）。
+	 */
+	it("系统提示词附录跟着「引擎会话有没有历史」走：降级到 session/new 时必须补发", async () => {
+		const prompts: any[] = [];
+		spawnMock.mockImplementation(() =>
+			makeFakeChild((msg) => {
+				if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+				if (msg.method === "session/new") return { sessionId: "acp-new" };
+				if (msg.method === "session/load") {
+					// 存量 id 已失效：对话得落到新会话上。
+					if (msg.params?.sessionId === "acp-gone")
+						return { __rpcError: { code: -32000, message: "session not found" } };
+					return { sessionId: msg.params?.sessionId };
+				}
+				if (msg.method === "session/prompt") {
+					prompts.push(msg.params?.prompt);
+					return { stopReason: "end_turn" };
+				}
+				return undefined;
+			}),
+		);
+
+		const driver = new TestAcpDriver(process.cwd());
+		driver.setSystemPromptAppendix("HOST-GUIDANCE");
+		await driver.resumeSession("acp-gone");
+		await driver.sendPrompt("hi", undefined, makeSink() as unknown as AgentEventSink);
+		expect(JSON.stringify(prompts[0])).toContain("HOST-GUIDANCE");
+
+		// 下一轮接续的是刚刚建出来的会话（load 成功）：不再重复注入。
+		await driver.sendPrompt("again", undefined, makeSink() as unknown as AgentEventSink);
+		expect(driver.getActiveSessionId()).toBe("acp-new");
+		expect(JSON.stringify(prompts[1])).not.toContain("HOST-GUIDANCE");
+	});
+
+	/**
+	 * 起进程必须先占住这一代连接。反过来的话，在 `resolveLaunchAsync`（可能是 180s 的自动安装）
+	 * 窗口里历史重放把槽拿走，`beginOpen()` 就在 `spawn` 之后抱错，子进程没人收。
+	 */
+	it("解析适配器窗口内被历史重放抢先：新回合不再起进程，直接报已在运行", async () => {
+		class GatedDriver extends TestAcpDriver {
+			gateFirst: Promise<void> = Promise.resolve();
+			private launches = 0;
+			protected override async resolveLaunchAsync(cwd: string) {
+				this.launches += 1;
+				// 只卡住第一个（那一轮），重放走正常路径先去占槽。
+				if (this.launches === 1) await this.gateFirst;
+				return this.resolveLaunch(cwd);
+			}
+		}
+
+		const driver = new GatedDriver(process.cwd());
+		let release!: () => void;
+		driver.gateFirst = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const turn = driver.sendPrompt("hi", undefined, makeSink() as unknown as AgentEventSink);
+		await Promise.resolve();
+		expect(spawnMock).not.toHaveBeenCalled();
+
+		// 重放先占槽，并停在 initialize 上（永不回复），保持“正在使用”的状态。
+		spawnMock.mockReturnValue(makeFakeChild(() => undefined));
+		const replay = driver.replaySession("acp-1", makeSink() as unknown as AgentEventSink);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		expect(spawnMock.mock.calls.length).toBe(1);
+
+		release();
+		await expect(turn).rejects.toThrow(/already running/);
+		// 只应有重放那一个进程。
+		expect(spawnMock.mock.calls.length).toBe(1);
+
+		await driver.dispose();
+		await expect(replay).resolves.toBe(false);
+	}, 10_000);
+
+	/**
+	 * 回合在跑时不做引擎侧分叉：那会在同一个会话文件上并行起第二个适配器进程。
+	 * 返回 "" 就回落到宿主侧的上下文重建分叉。
+	 */
+	it("回合在跑时不物理分叉，回落上下文重建", async () => {
+		spawnMock.mockImplementation(() =>
+			makeFakeChild((msg) => {
+				if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+				if (msg.method === "session/new") return { sessionId: "acp-1" };
+				// `session/prompt` 永不返回：回合一直在跑。
+				return undefined;
+			}),
+		);
+		const driver = new TestAcpDriver(process.cwd());
+		const turn = driver.sendPrompt("hi", undefined, makeSink() as unknown as AgentEventSink);
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		const spawnsDuringTurn = spawnMock.mock.calls.length;
+
+		expect(await driver.forkSession("acp-1")).toBe("");
+		expect(spawnMock.mock.calls.length).toBe(spawnsDuringTurn);
+
+		await driver.dispose();
+		await expect(turn).resolves.toBeUndefined();
+	}, 10_000);
 
 	/**
 	 * 「这个二进制没有 load」是二进制级事实：一旦运行期证伪，实时回合与历史重放读同一份记忆，

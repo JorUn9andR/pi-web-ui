@@ -17,8 +17,9 @@ import {
 } from "../driver-base.js";
 import { spawnChildPiped } from "../../spawn-child.js";
 import { collectEnabledMcpServers, withInternalMcpServer } from "../engine-mcp.js";
+import { isHostOwnedSlashCommand } from "../host-slash-commands.js";
 import { AcpConnection, AcpRpcError, DEFAULT_CLIENT_CAPABILITIES } from "./connection.js";
-import { AcpSessionSlot } from "./acp-session-slot.js";
+import { AcpSessionSlot, type AcpSessionOrigin } from "./acp-session-slot.js";
 import {
 	acpCompactionSummaryText,
 	acpElicitationContent,
@@ -96,21 +97,6 @@ export interface AcpDriverBaseOptions {
 	agentDir?: string;
 	dataDir?: string;
 }
-
-/** Host-owned slash commands that must always be handled by pi-web-ui rather than forwarded to ACP. */
-const HOST_OWNED_SLASH = new Set([
-	"new",
-	"name",
-	"model",
-	"cwd",
-	"thinking",
-	"resume",
-	"reload",
-	"help",
-	"copy",
-	"subagent",
-	"pi-web-ui:quit",
-]);
 
 const acpSlashCache = new Map<string, AcpAvailableCommand[]>();
 
@@ -360,6 +346,14 @@ class AcpToolCallRouter {
  * engine-specific model/thinking/extension hooks.
  */
 export abstract class AcpAgentDriver extends BaseAgentDriver {
+	/**
+	 * 内联图片上限：`session/prompt` 的 `image` 块就是 base64 直塞 JSON-RPC 行，再交给适配器
+	 * 递给模型 API。超过引擎自己的单图上限的图只能落盘给路径（`materializeUploads` 已做），
+	 * 否则就是一行几十 MB 的 JSON 加一个注定被 API 拒的请求。取驱动引擎里最紧的那个口径
+	 * （Claude 单图 5MB）。
+	 */
+	readonly maxInlineImageBytes = 5 * 1024 * 1024;
+
 	protected sessionId = "";
 	protected systemPromptAppendix = "";
 	protected internalMcp: InternalMcpEndpoint | null = null;
@@ -412,9 +406,14 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		return `${this.name} ACP`;
 	}
 
-	/** How `session/cancel` is sent on abort. Defaults to `"request"` for broad compatibility. */
+	/**
+	 * `session/cancel` 的发送形态。ACP 规定它是 **notification**（`@agentclientprotocol/sdk` 的
+	 * v1 bindings 里就是 `notificationSpec`）：发成 request 时适配器按请求查表查不到，直接回
+	 * `-32601` —— 子会话取消实际上什么都没发出去，停止也只能靠 SIGTERM 兜。
+	 * `"request"` 只留给不按规范、只认 request 的手写适配器覆盖。
+	 */
 	protected get cancelMode(): AcpCancelMode {
-		return "request";
+		return "notification";
 	}
 
 	/**
@@ -579,7 +578,9 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 	 * universal session layer can fall back to context-rebuilt branching.
 	 */
 	override async forkSession(sessionId: string): Promise<string> {
-		if (!sessionId || this.disposed) return "";
+		// 回合在跑时不做引擎侧分叉：那会在同一个会话文件上并行起第二个适配器进程。
+		// 返回 "" 就会回落到宿主侧的上下文重建分叉，结果一样而不会两边抢写。
+		if (!sessionId || this.disposed || this.active) return "";
 		const cwd = this.cwd;
 		let launch: AcpLaunchSpec;
 		try {
@@ -695,7 +696,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 
 	async getSlashCommands(): Promise<SlashCommandInfo[]> {
 		return this.resolveNativeSlashCommands()
-			.filter((cmd) => !HOST_OWNED_SLASH.has(cmd.name.replace(/^\//, "")))
+			.filter((cmd) => !isHostOwnedSlashCommand(cmd.name))
 			.map((cmd) => {
 				const bare = cmd.name.replace(/^\//, "");
 				const hint = typeof cmd.input?.hint === "string" ? cmd.input.hint.trim() : "";
@@ -710,7 +711,7 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 
 	handlesNativeSlashCommand(name: string): boolean {
 		const bare = name.replace(/^\//, "");
-		if (HOST_OWNED_SLASH.has(bare)) return false;
+		if (isHostOwnedSlashCommand(bare)) return false;
 		return this.resolveNativeSlashCommands().some((cmd) => cmd.name.replace(/^\//, "") === bare);
 	}
 
@@ -746,24 +747,27 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		if (this.stoppedBeforeStart(sink)) return;
 
 		const cwd = this.cwd;
-		const content = buildAcpPromptContent(prompt, attachments, {
-			systemPromptAppendix: this.systemPromptAppendix,
-			hasExistingSession: Boolean(this.sessionId),
-			driverLabel: this.name,
-		});
 
 		// 首次缺适配器时这里是 `npm i -g`（最长 180s），同样要能被停止。
 		const launch = this.resolveLaunchAsync ? await this.resolveLaunchAsync(cwd) : this.resolveLaunch(cwd);
 		if (this.stoppedBeforeStart(sink)) return;
-		const spawned = spawnChildPiped({
-			cmd: launch.file,
-			args: launch.args,
-			cwd,
-			...(launch.env ? { env: launch.env } : {}),
-		});
+		// 先占住这一代再起进程：反过来的话，等适配器解析/安装的窗口里历史重放把槽拿走时，
+		// `beginOpen()` 会在 `spawn` 之后抛错，刚起的子进程没人收（stdin 不关，永不退出）。
+		if (!this.claimGeneration("fresh")) throw new Error(`${this.name} is already running`);
+		let spawned: ReturnType<typeof spawnChildPiped>;
+		try {
+			spawned = spawnChildPiped({
+				cmd: launch.file,
+				args: launch.args,
+				cwd,
+				...(launch.env ? { env: launch.env } : {}),
+			});
+		} catch (error) {
+			await this.slot.release("superseded", async () => {});
+			throw error;
+		}
 
 		let finish!: () => void;
-		this.slot.beginOpen("fresh");
 		const run: ActiveAcpRun = {
 			slot: this.slot,
 			cancelled: false,
@@ -1111,7 +1115,14 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			this.onSessionInitialized(initResult, sessionResult);
 			await this.configureSession(connection, run.slot.sessionId, initResult, sessionResult);
 
-			let nextPromptContent: AcpContentBlock[] | null = content;
+			// 附录只在引擎会话**没有历史**时才有意义，而「这一轮到底是新会话还是接续」到刚刚才确定
+			// （load / resume 都可能失败回落 session/new）。提前按 this.sessionId 猜的话，一次失败的 load
+			// 就会让宿主提示词整段丢掉——并且此后每一轮都丢（id 已经被新会话盖掉了）。
+			let nextPromptContent: AcpContentBlock[] | null = buildAcpPromptContent(prompt, attachments, {
+				systemPromptAppendix: this.systemPromptAppendix,
+				hasExistingSession: slot.origin !== "fresh",
+				driverLabel: this.name,
+			});
 			let lastStopReason: string | undefined;
 			slot.beginPrompt();
 			while (nextPromptContent && !run.cancelled && !settled) {
@@ -1258,6 +1269,21 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 			// 调用方的回调抛错不能反过来影响驱动的收场。
 		}
 		return true;
+	}
+
+	/**
+	 * 起进程之前先占住这一代连接；抢不到就说明别的入口（历史重放 / 上一轮收场）正在用这条槽。
+	 *
+	 * 为什么不是"起完再 `beginOpen()`"：`resolveLaunchAsync` 里可能是最长 180s 的 `npm i -g`，
+	 * 窗口内对端把槽拿走之后 `beginOpen` 会抛错，而那时子进程已经起了、没有任何人收它。
+	 */
+	private claimGeneration(origin: AcpSessionOrigin): boolean {
+		try {
+			this.slot.beginOpen(origin);
+			return true;
+		} catch {
+			return false;
+		}
 	}
 
 	/**
@@ -1505,22 +1531,29 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 		if (this.disposed || this.active || !sessionId) return false;
 		const closeBarrier = this.slot.closeBarrier();
 		if (closeBarrier) await closeBarrier;
-		if (this.disposed || this.slot.state !== "closed") return false;
+		if (this.disposed) return false;
 		// The advertisement is a property of the agent binary: once it says "no load", stop paying
 		// for a process spawn on every conversation switch.
 		if (this.loadSupported === false) return false;
 		const cwd = this.cwd;
 		const launch = this.resolveLaunchAsync ? await this.resolveLaunchAsync(cwd) : this.resolveLaunch(cwd);
 		if (this.disposed) return false;
-		const spawned = spawnChildPiped({
-			cmd: launch.file,
-			args: launch.args,
-			cwd,
-			...(launch.env ? { env: launch.env } : {}),
-		});
+		// 同 `sendPrompt`：先占住这一代再起进程，抢不到就不起（别让子进程没人收）。
+		if (!this.claimGeneration("replayed")) return false;
+		let spawned: ReturnType<typeof spawnChildPiped>;
+		try {
+			spawned = spawnChildPiped({
+				cmd: launch.file,
+				args: launch.args,
+				cwd,
+				...(launch.env ? { env: launch.env } : {}),
+			});
+		} catch {
+			await this.slot.release("superseded", async () => {});
+			return false;
+		}
 
 		let finish!: () => void;
-		this.slot.beginOpen("replayed");
 		this.slot.sessionId = sessionId;
 		const run: ActiveAcpRun = {
 			slot: this.slot,
@@ -1565,6 +1598,9 @@ export abstract class AcpAgentDriver extends BaseAgentDriver {
 
 		try {
 			const initResult = await connection.initialize(this.getInitializeOptions());
+			// 广告也是重放入口的事实：不记的话，一次历史恢复之后 steering 又变回"未知"，
+			// 同一份广告两个入口只写了一个（loadSupported 记了，steering 没记）。
+			this.noteSteeringSupport(initResult);
 			await this.beforeSessionOpen(connection, initResult);
 			const caps = initResult.agentCapabilities;
 			const sessionCaps = caps?.sessionCapabilities ?? caps?.session_capabilities;

@@ -1,4 +1,5 @@
 import type { AgentCapabilities, DriverModelInfo } from "../driver-base.js";
+import { ENGINE_CATALOG } from "../../engine-catalog.js";
 import {
 	AcpAgentDriver,
 	ensureAcpAdapterLaunch,
@@ -10,24 +11,39 @@ import {
 	type AcpLaunchSpec,
 } from "../acp/index.js";
 import {
-	ClaudeCodeDriver,
 	CLAUDE_CODE_MODELS,
-	normalizeClaudeModelId,
-	type ClaudeCodeDriverOptions,
-} from "./claude-code.js";
+	CLAUDE_MAX_INLINE_IMAGE_BYTES,
+	CLAUDE_PERMISSION_MODE_OPTIONS,
+	CLAUDE_THINKING_LEVELS,
+	buildClaudeSpawnEnv,
+	currentClaudePermissionMode,
+	discoverClaudeSkills,
+	listClaudeModels,
+	resolveClaudeAgentDir,
+	resolveClaudeModelId,
+	setClaudePermissionMode,
+	splitClaudeModelId,
+	type ClaudeCatalogOptions,
+} from "./claude-catalog.js";
 
 const CLAUDE_ACP_CANDIDATES = ["claude-agent-acp", "claude-code-acp"] as const;
-const CLAUDE_ACP_INSTALL_PACKAGE = "@agentclientprotocol/claude-agent-acp";
+const CLAUDE_ACP_INSTALL_PACKAGE = ENGINE_CATALOG.claude.acpPackageName;
+/** Binary names first (what we run), then the package names that may provide them. */
 const CLAUDE_ACP_PACKAGES = [
 	CLAUDE_ACP_INSTALL_PACKAGE,
+	// 旧包名仍可能已在本机装着：认它就能直接跑，不必先重装；安装/更新只认上面那一个。
 	"@zed-industries/claude-agent-acp",
 	"@zed-industries/claude-code-acp",
 ] as const;
 const CLAUDE_ACP_INSTALL_HINT = `npm i -g ${CLAUDE_ACP_INSTALL_PACKAGE}`;
 
-export interface ClaudeAcpDriverOptions extends ClaudeCodeDriverOptions {
+export interface ClaudeAcpDriverOptions extends ClaudeCatalogOptions {
 	/** Explicit path to the Claude ACP adapter binary (`claude-agent-acp` / `claude-code-acp`). */
 	acpExecutablePath?: string;
+	/** Explicit path to the `claude` CLI when a candidate is resolved through it. */
+	executablePath?: string;
+	/** Extra args appended after the resolved adapter entrypoint. */
+	extraArgs?: string[];
 	/** Automatically install `@agentclientprotocol/claude-agent-acp` via `npm i -g` when missing (default: true). */
 	autoInstall?: boolean;
 }
@@ -46,6 +62,7 @@ export function hasClaudeAcpAdapter(options: { executablePath?: string; cwd?: st
 export class ClaudeAcpDriver extends AcpAgentDriver {
 	readonly id = "claude-code";
 	readonly name = "Claude Code";
+	readonly maxInlineImageBytes = CLAUDE_MAX_INLINE_IMAGE_BYTES;
 	readonly capabilities: AgentCapabilities = {
 		supportsTreeFork: true,
 		supportsHistoryEdit: true,
@@ -61,7 +78,7 @@ export class ClaudeAcpDriver extends AcpAgentDriver {
 		systemPromptChannel: "turn-prefix",
 	};
 
-	private readonly catalog: ClaudeCodeDriver;
+	private readonly agentDir: string;
 	private model: string;
 	private thinkingLevel = "medium";
 
@@ -70,8 +87,8 @@ export class ClaudeAcpDriver extends AcpAgentDriver {
 		private readonly options: ClaudeAcpDriverOptions = {},
 	) {
 		super(cwd, options);
-		this.catalog = new ClaudeCodeDriver(cwd, options);
-		this.model = normalizeClaudeModelId(options.defaultModel ?? "default");
+		this.agentDir = resolveClaudeAgentDir(options.agentDir);
+		this.model = resolveClaudeModelId(options.defaultModel);
 	}
 
 	protected override get acpLabel(): string {
@@ -126,23 +143,10 @@ export class ClaudeAcpDriver extends AcpAgentDriver {
 		};
 	}
 
-	private resolveTargetModelAndProvider(): { targetModel: string; targetProvider: string | null } {
-		if (this.model.includes("/")) {
-			const slash = this.model.indexOf("/");
-			const provider = this.model.slice(0, slash);
-			const model = this.model.slice(slash + 1);
-			return {
-				targetModel: model,
-				targetProvider: provider && provider !== "claude-code" ? provider : null,
-			};
-		}
-		return { targetModel: this.model, targetProvider: null };
-	}
-
 	private buildEnv(): Record<string, string | undefined> | undefined {
-		const { targetModel, targetProvider } = this.resolveTargetModelAndProvider();
+		const { model: targetModel, provider: targetProvider } = splitClaudeModelId(this.model);
 		const env: Record<string, string | undefined> = targetProvider
-			? { ...this.catalog.buildSpawnEnv(false, targetProvider) }
+			? { ...buildClaudeSpawnEnv({ agentDir: this.agentDir, provider: targetProvider }) }
 			: {};
 		if (targetModel && targetModel !== "default") {
 			env.ANTHROPIC_MODEL = targetModel;
@@ -168,7 +172,7 @@ export class ClaudeAcpDriver extends AcpAgentDriver {
 		_initResult: AcpInitializeResult,
 		_sessionResult: Record<string, any>,
 	): Promise<void> {
-		const { targetModel } = this.resolveTargetModelAndProvider();
+		const { model: targetModel } = splitClaudeModelId(this.model);
 		if (targetModel && targetModel !== "default") {
 			await this.trySetSessionModel(connection, sessionId, targetModel);
 			await this.trySetConfigOption(connection, sessionId, "model", targetModel);
@@ -184,42 +188,34 @@ export class ClaudeAcpDriver extends AcpAgentDriver {
 	}
 
 	override permissionModeOptions(): string[] {
-		return this.catalog.permissionModeOptions();
+		return CLAUDE_PERMISSION_MODE_OPTIONS;
 	}
 
 	override currentPermissionMode(): string {
-		return this.catalog.currentPermissionMode();
+		return currentClaudePermissionMode();
 	}
 
 	override setPermissionMode(mode: string): void {
-		this.catalog.setPermissionMode(mode);
+		setClaudePermissionMode(mode);
 	}
 
 	override async setModel(modelId: string): Promise<void> {
-		this.model = normalizeClaudeModelId(modelId);
-		await this.catalog.setModel(modelId);
+		this.model = resolveClaudeModelId(modelId);
 	}
 
 	override setThinkingLevel(level: string): void {
-		const supported = this.getSupportedThinkingLevels();
-		this.thinkingLevel = supported.includes(level) ? level : "medium";
-		this.catalog.setThinkingLevel(this.thinkingLevel);
+		this.thinkingLevel = CLAUDE_THINKING_LEVELS.includes(level) ? level : "medium";
 	}
 
 	override getSupportedThinkingLevels(): string[] {
-		return this.catalog.getSupportedThinkingLevels();
+		return [...CLAUDE_THINKING_LEVELS];
 	}
 
 	override async listModels(): Promise<DriverModelInfo[]> {
-		return this.catalog.listModels();
+		return listClaudeModels(this.agentDir);
 	}
 
 	override async getSkills(): Promise<Array<{ name: string; description: string; filePath?: string }>> {
-		return this.catalog.getSkills();
-	}
-
-	override async dispose(): Promise<void> {
-		await super.dispose();
-		await this.catalog.dispose();
+		return discoverClaudeSkills({ cwd: this.cwd, agentDir: this.agentDir });
 	}
 }

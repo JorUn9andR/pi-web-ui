@@ -2197,7 +2197,7 @@
 	"uiScaleDesc": "Independent of the theme; 100% is the default. Ctrl+= / Ctrl+- / Ctrl+0 zoom in, out and reset. Canvas and file preview keep their own zoom.",
 	"uiScaleReset": "Reset to 100%",
 	"wideChat": "Wide chat column",
-	"wideChatDesc": "On: the center column fills the width (useful on ultrawide monitors); Off: keep the 860px cap",
+	"wideChatDesc": "On: the center column fills the available width (margins shrink automatically in narrow windows or with side panels open); Off: keep the 860px cap",
 	"hideModelRow": "Hide model name row in chat",
 	"hideModelRowDesc": "On: hide the assistant message header row (role · model · time) and tighten message spacing for a more compact conversation flow; Off: keep the default header",
 	"hideQuestionNav": "Hide conversation navigation rail",

@@ -195,7 +195,7 @@ export class AcpConnection {
 		await Promise.allSettled(this.requests);
 	}
 
-	async cancel(sessionId: string, mode: AcpCancelMode = "request"): Promise<void> {
+	async cancel(sessionId: string, mode: AcpCancelMode = "notification"): Promise<void> {
 		if (!sessionId || this.closed) return;
 		if (mode === "notification") {
 			this.notify("session/cancel", { sessionId });

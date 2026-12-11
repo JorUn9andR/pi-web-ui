@@ -64,6 +64,7 @@ function approvalFrame(approval: UiToolApproval): ApprovalFrame {
 		params: approval.params,
 		...(approval.reason === undefined ? {} : { reason: approval.reason }),
 		...(approval.category === undefined ? {} : { category: approval.category }),
+		...(approval.argsEditable === true ? { argsEditable: true } : {}),
 		conversationId: approval.conversationId,
 	};
 }
@@ -113,6 +114,9 @@ export function createApprovalWaiter(input: {
 				params: req.params ?? {},
 				...(req.reason === undefined ? {} : { reason: req.reason }),
 				...(category === undefined ? {} : { category }),
+				// 本域的 `edit` 回执会变成 `editedArgs` 套到工具调用上（tool-guards / approval 插件），
+				// 所以「编辑后执行」在这里是真的。
+				argsEditable: true,
 				conversationId: req.conversationId,
 			};
 			const { promise, settle } = deferred<ToolApprovalResolution>();

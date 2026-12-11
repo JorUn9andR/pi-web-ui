@@ -221,6 +221,8 @@ export class KeelAgentDriver extends BaseAgentDriver {
 		mcpTransport: "none",
 		systemPromptChannel: "append-flag",
 	};
+	// 审批回执里的 `editedArgs` 由内核 approval 插件套到工具调用参数上。
+	readonly supportsApprovalEdit = true;
 
 	private readonly options: KeelDriverOptions;
 	private readonly pendingApprovals = new Map<string, (decision: ApprovalDecision) => void>();

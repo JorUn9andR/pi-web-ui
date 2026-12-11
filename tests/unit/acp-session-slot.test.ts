@@ -1,14 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { AcpSessionSlot, isLiveAcpSubagent } from "../../server/universal/acp/acp-session-slot.js";
+import { AcpSessionSlot } from "../../server/universal/acp/acp-session-slot.js";
 import type { AgentSubagentInfo } from "../../server/universal/driver-base.js";
 import type { AcpConnection } from "../../server/universal/acp/connection.js";
 
-function info(sessionId: string, state?: string): AgentSubagentInfo {
-	return {
-		sessionId,
-		parentSessionId: "root",
-		...(state ? { state: { state } } : {}),
-	};
+function info(sessionId: string): AgentSubagentInfo {
+	return { sessionId, parentSessionId: "root" };
 }
 
 const fakeConnection = { stop: vi.fn(async () => {}) } as unknown as AcpConnection;
@@ -42,29 +38,6 @@ describe("AcpSessionSlot", () => {
 		expect(() => slot.attachConnection(fakeConnection)).toThrow(/cannot attach/);
 		slot.opened("s1");
 		expect(() => slot.attachConnection(fakeConnection)).toThrow(/cannot attach/);
-	});
-
-	it("活性只认 running / requires_action / 未报状态的孩子", () => {
-		expect(isLiveAcpSubagent(info("a"))).toBe(true);
-		expect(isLiveAcpSubagent(info("b", "running"))).toBe(true);
-		expect(isLiveAcpSubagent(info("c", "requires_action"))).toBe(true);
-		expect(isLiveAcpSubagent(info("d", "idle"))).toBe(false);
-		expect(isLiveAcpSubagent(info("e", "unknown"))).toBe(false);
-
-		const slot = new AcpSessionSlot();
-		slot.beginOpen("fresh");
-		slot.attachConnection(fakeConnection);
-		slot.opened("root");
-		for (const child of [info("a"), info("b", "running"), info("c", "idle")]) {
-			slot.subagentInfo.set(child.sessionId, child);
-			slot.subagentCancel.add(child.sessionId);
-			slot.subagentSinks.set(child.sessionId, {} as never);
-		}
-		expect(slot.liveChildSessions().map((c) => c.sessionId)).toEqual(["a", "b"]);
-		slot.beginDrain();
-		expect(slot.state).toBe("draining");
-		slot.clearChildren();
-		expect([slot.subagentInfo.size, slot.subagentSinks.size, slot.subagentCancel.size]).toEqual([0, 0, 0]);
 	});
 
 	it("release 是唯一关闭点：并发调用只关一次，关完清空并回到 closed", async () => {

@@ -74,12 +74,8 @@ import {
 	subagentSpawnSpecOf,
 	type UniversalSubagentSpawnSpec,
 } from "./subagent-spawn-plan.js";
-import {
-	CLAUDE_CODE_MODELS,
-	ClaudeCodeDriver,
-	normalizeClaudeModelId,
-	probeClaudeCode,
-} from "./drivers/claude-code.js";
+import { CLAUDE_CODE_MODELS, normalizeClaudeModelId, probeClaudeCode } from "./drivers/claude-code.js";
+import { hasClaudeAcpAdapter } from "./drivers/claude-acp-driver.js";
 import { CodexDriver, probeCodex } from "./drivers/codex.js";
 import type { UniversalSessionStore } from "./session-store.js";
 import type { UniversalConversation, UniversalConversationStats } from "./universal-types.js";
@@ -770,13 +766,25 @@ export class UniversalSession implements DispatchSession {
 				.catch(() => {});
 		}
 
-		if (this.driver instanceof ClaudeCodeDriver) {
+		// 判据是**引擎身份**（claude-code），不是类：claude 引擎现在跑 ACP 驱动，instanceof
+		// ClaudeCodeDriver 永不命中，这条提示就成了死分支。CLI 是两条传输共同的前提，缺了要当场说。
+		if (this.driver.id === "claude-code") {
 			void probeClaudeCode().then((probe) => {
-				if (!probe.installed && !this.disposed) {
+				if (this.disposed) return;
+				if (!probe.installed) {
 					this.emitNotice(
 						"warning",
 						"未检测到全局安装的 Claude Code CLI。请在终端执行 npm i -g @anthropic-ai/claude-code 安装并运行 claude 登录。",
 						"Claude Code CLI not found; run: npm i -g @anthropic-ai/claude-code and log in with claude.",
+					);
+					return;
+				}
+				// 适配器缺了不报错，但会静默 npm i -g（最长 180s）：先给一句话，别让第一条消息像卡死。
+				if (!hasClaudeAcpAdapter()) {
+					this.emitNotice(
+						"info",
+						"未检测到 Claude ACP 适配器：首次发消息时会自动执行 npm i -g @agentclientprotocol/claude-agent-acp（可能需数分钟）。也可以先手动安装。",
+						"Claude ACP adapter not found: the first message will run npm i -g @agentclientprotocol/claude-agent-acp (may take a few minutes). You can install it manually instead.",
 					);
 				}
 			});
@@ -1047,6 +1055,7 @@ export class UniversalSession implements DispatchSession {
 				...(frame.conversationId ? { conversationId: frame.conversationId } : {}),
 				...(frame.conversationTitle ? { conversationTitle: frame.conversationTitle } : {}),
 				...(frame.scopeless ? { scopeless: true } : {}),
+				...(frame.argsEditable ? { argsEditable: true } : {}),
 			});
 		}
 		return out;
@@ -2375,6 +2384,7 @@ export class UniversalSession implements DispatchSession {
 			reason: opts?.reason ?? "",
 			reasonEn: opts?.reasonEn ?? "",
 			scopeless: true,
+			argsEditable: driver.supportsApprovalEdit === true,
 			...(opts?.conversationTitle ? { conversationTitle: opts.conversationTitle } : {}),
 			...(convId ? { conversationId: convId } : {}),
 			...(opts?.suggestions ? { suggestions: opts.suggestions } : {}),

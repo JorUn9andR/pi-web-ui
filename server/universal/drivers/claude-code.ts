@@ -2,27 +2,45 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import type { Writable } from "node:stream";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { probeEngineCliVersion, resolveEngineCliLaunch } from "../../engine-cli.js";
 import { killPidTree } from "../../process-utils.js";
 import { BaseAgentDriver, type AgentCapabilities, type AgentEventSink, type AgentTurnMeta } from "../driver-base.js";
 import type { PromptAttachment, SlashCommandInfo, UiQuestion } from "../../protocol.js";
 import type { QuestionResult } from "../../pending-question.js";
-import {
-	resolveProviderCredential,
-	listCustomModelsFromConfig,
-	isModelProtocolSupportedByEngine,
-	anthropicBaseUrlFromOpenAi,
-	resolveModelProtocol,
-} from "../../model-resolver.js";
-import { discoverDiskSkills } from "../../skill-discovery.js";
+import type { ClaudeCatalogOptions } from "./claude-catalog.js";
 import { decodeInlineImage, describeCliAttachment } from "../universal-attachments.js";
 import { collectEnabledMcpServers, toClaudeMcpConfig, withInternalMcpServer } from "../engine-mcp.js";
 import { spawnChildPiped, type SpawnedChild } from "../../spawn-child.js";
+import { isHostOwnedSlashCommand } from "../host-slash-commands.js";
+import {
+	CLAUDE_MAX_INLINE_IMAGE_BYTES,
+	CLAUDE_PERMISSION_MODE_OPTIONS,
+	CLAUDE_THINKING_LEVELS,
+	buildClaudeSpawnEnv,
+	currentClaudePermissionMode,
+	discoverClaudeSkills,
+	listClaudeModels,
+	normalizeClaudeModelId,
+	resolveClaudeAgentDir,
+	resolveClaudeModelId,
+	setClaudePermissionMode,
+	splitClaudeModelId,
+} from "./claude-catalog.js";
 
-/** Legal values of Claude Code's `--permission-mode` (there is no "default"). */
-const CLAUDE_PERMISSION_MODES = ["acceptEdits", "auto", "manual", "dontAsk", "plan", "bypassPermissions"] as const;
+/**
+ * 目录里的事实由两个传输共用（CLI stream-json / ACP）；这里保留同名再导出，调用方不必知道
+ * 它们搬到了 `claude-catalog.ts`（`server/universal/index.ts`、`universal-session.ts` 在用）。
+ */
+export {
+	CLAUDE_CODE_MODELS,
+	CLAUDE_PERMISSION_MODE_OPTIONS,
+	CLAUDE_THINKING_LEVELS,
+	currentClaudePermissionMode,
+	setClaudePermissionMode,
+} from "./claude-catalog.js";
+export { normalizeClaudeModelId } from "./claude-catalog.js";
 
 /**
  * How long `forkSession` waits for `system/init` before poking the CLI with a throwaway turn.
@@ -126,15 +144,6 @@ export function claudeQuestionResponse(
 }
 
 /**
- * Default mode. Stays `bypassPermissions` on purpose: that is what the engine did before the
- * permission bridge existed (`--dangerously-skip-permissions`), and anything else would turn
- * "prompt for a tool" into "deny it" wherever nobody can answer — durable/background runs,
- * scheduler/plugin-driven conversations, subagents — i.e. the same hang this bridge fixes,
- * only silent. A prompting mode is opt-in (composer chip or env).
- */
-const DEFAULT_PERMISSION_MODE = "bypassPermissions";
-
-/**
  * Build the permission flags for the CLI.
  *
  * `--permission-prompt-tool stdio` is what makes the CLI raise `control_request`/`can_use_tool`
@@ -145,21 +154,6 @@ const DEFAULT_PERMISSION_MODE = "bypassPermissions";
  * - KEEL_CLAUDE_PERMISSION_MODE   bypassPermissions (default) | acceptEdits | auto | manual | dontAsk | plan
  * - KEEL_CLAUDE_PERMISSION_PROMPTS host (default) | none  ("none" auto-denies anything that would prompt)
  */
-let permissionModeOverride: string | null = null;
-
-/** Set by the UI setting (process-wide, which matches the single global setting). */
-export function setClaudePermissionMode(mode: string | null): void {
-	permissionModeOverride = mode;
-}
-
-export const CLAUDE_PERMISSION_MODE_OPTIONS = [...CLAUDE_PERMISSION_MODES];
-
-/** Current effective mode (UI override > env > default). */
-export function currentClaudePermissionMode(): string {
-	const raw = (permissionModeOverride ?? process.env.KEEL_CLAUDE_PERMISSION_MODE ?? DEFAULT_PERMISSION_MODE).trim();
-	return (CLAUDE_PERMISSION_MODES as readonly string[]).includes(raw) ? raw : DEFAULT_PERMISSION_MODE;
-}
-
 function buildPermissionArgs(): string[] {
 	const mode = currentClaudePermissionMode();
 	const prompts = (process.env.KEEL_CLAUDE_PERMISSION_PROMPTS ?? "host").trim();
@@ -169,48 +163,10 @@ function buildPermissionArgs(): string[] {
 	return args;
 }
 
-export interface ClaudeCodeDriverOptions {
+export interface ClaudeCodeDriverOptions extends ClaudeCatalogOptions {
 	executablePath?: string;
 	extraArgs?: string[];
-	defaultModel?: string;
-	agentDir?: string;
-	dataDir?: string;
 }
-
-/** `default` = no `--model`, so the CLI follows the user's own Claude Code configuration. */
-export const CLAUDE_CODE_MODELS: ReadonlyArray<{ id: string; name: string }> = [
-	{ id: "default", name: "Default (Claude Code config)" },
-	{ id: "opus", name: "Opus (latest)" },
-	{ id: "sonnet", name: "Sonnet (latest)" },
-	{ id: "haiku", name: "Haiku (latest)" },
-];
-
-/** Older builds defaulted to retired Claude 3.x ids; those now fail every turn, so map them to `default`. */
-export function normalizeClaudeModelId(modelId: string): string {
-	const prefixed = modelId.startsWith("claude-code/");
-	const bare = prefixed ? modelId.slice("claude-code/".length) : modelId;
-	if (!bare.startsWith("claude-3-")) return modelId;
-	return prefixed ? "claude-code/default" : "default";
-}
-
-/** pi-web-ui commands that drive UI state and must not be forwarded to the CLI. */
-const PI_OWNED_SLASH = new Set([
-	"new",
-	"name",
-	"model",
-	"cwd",
-	"plan",
-	"thinking",
-	"resume",
-	"reload",
-	"help",
-	"copy",
-	"subagent",
-	"pi-web-ui:quit",
-]);
-
-/** Claude API per-image limit; larger images are passed as files the CLI reads itself. */
-const CLAUDE_MAX_INLINE_IMAGE_BYTES = 5 * 1024 * 1024;
 
 export async function probeClaudeCode(executablePath?: string): Promise<{
 	installed: boolean;
@@ -275,6 +231,8 @@ export class ClaudeCodeDriver extends BaseAgentDriver {
 	readonly id = "claude-code";
 	readonly name = "Claude Code";
 	readonly maxInlineImageBytes = CLAUDE_MAX_INLINE_IMAGE_BYTES;
+	// `can_use_tool` 的回执带 `updatedInput`：编辑后的参数真的会进 CLI 执行。
+	readonly supportsApprovalEdit = true;
 	readonly capabilities: AgentCapabilities = {
 		// `forkSession` forks the CLI transcript, so the fork point is the end of it rather than
 		// the message the UI forked from — close enough for the tree-fork entry, hence `true`.
@@ -329,8 +287,8 @@ export class ClaudeCodeDriver extends BaseAgentDriver {
 		// turn (see sendPrompt) so switching the mode in the UI applies to the next prompt without
 		// a restart. Building them here once would freeze the mode from construction time.
 		this.staticExtraArgs = opts?.extraArgs ?? [];
-		this.currentModel = normalizeClaudeModelId(opts?.defaultModel ?? "default");
-		this.agentDir = opts?.agentDir || process.env.PI_CODING_AGENT_DIR || join(homedir(), ".pi", "agent");
+		this.currentModel = resolveClaudeModelId(opts?.defaultModel);
+		this.agentDir = resolveClaudeAgentDir(opts?.agentDir);
 		this.dataDir = opts?.dataDir;
 	}
 
@@ -380,16 +338,8 @@ export class ClaudeCodeDriver extends BaseAgentDriver {
 			...buildPermissionArgs(),
 		];
 
-		let isOfficial = true;
-		let targetProvider: string | null = null;
-		if (this.currentModel.includes("/")) {
-			const slash = this.currentModel.indexOf("/");
-			const provider = this.currentModel.slice(0, slash);
-			if (provider !== "claude-code") {
-				isOfficial = false;
-				targetProvider = provider;
-			}
-		}
+		const { provider: targetProvider } = splitClaudeModelId(this.currentModel);
+		const isOfficial = targetProvider === null;
 		const launch = resolveEngineCliLaunch("claude", { executablePath: this.executablePath, cwd: this.cwd });
 		const proc = spawnChildPiped({
 			cmd: launch.file,
@@ -479,7 +429,7 @@ export class ClaudeCodeDriver extends BaseAgentDriver {
 	}
 
 	override getSupportedThinkingLevels(): string[] {
-		return ["off", "low", "medium", "high", "xhigh", "max"];
+		return [...CLAUDE_THINKING_LEVELS];
 	}
 
 	/** Builds the stream-json user message: inline images + text (attachment pointers, then the prompt). */
@@ -521,18 +471,8 @@ export class ClaudeCodeDriver extends BaseAgentDriver {
 			...buildPermissionArgs(),
 		];
 
-		let targetModel = this.currentModel;
-		let targetProvider: string | null = null;
-		let isOfficial = true;
-		if (this.currentModel.includes("/")) {
-			const slash = this.currentModel.indexOf("/");
-			const provider = this.currentModel.slice(0, slash);
-			targetModel = this.currentModel.slice(slash + 1);
-			if (provider !== "claude-code") {
-				isOfficial = false;
-				targetProvider = provider;
-			}
-		}
+		const { model: targetModel, provider: targetProvider } = splitClaudeModelId(this.currentModel);
+		const isOfficial = targetProvider === null;
 		if (targetModel && targetModel !== "default") {
 			args.push("--model", targetModel);
 		}
@@ -915,32 +855,7 @@ export class ClaudeCodeDriver extends BaseAgentDriver {
 	}
 
 	buildSpawnEnv(isOfficial: boolean, targetProvider: string | null): NodeJS.ProcessEnv {
-		const spawnEnv: NodeJS.ProcessEnv = {
-			...process.env,
-			NO_COLOR: "1",
-		};
-
-		if (!isOfficial && targetProvider) {
-			const cred = this.agentDir
-				? resolveProviderCredential(this.agentDir, targetProvider)
-				: { providerId: targetProvider };
-
-			if (cred.baseUrl) {
-				spawnEnv.ANTHROPIC_BASE_URL = anthropicBaseUrlFromOpenAi(cred.baseUrl);
-			}
-			if (cred.apiKey) {
-				spawnEnv.ANTHROPIC_API_KEY = cred.apiKey;
-			}
-			if (cred.headers) {
-				for (const [hk, hv] of Object.entries(cred.headers)) {
-					if (hk.toLowerCase() === "authorization" && hv) {
-						spawnEnv.ANTHROPIC_AUTH_TOKEN = hv.replace(/^Bearer\s+/i, "");
-					}
-				}
-			}
-		}
-
-		return spawnEnv;
+		return buildClaudeSpawnEnv({ agentDir: this.agentDir, provider: isOfficial ? null : targetProvider });
 	}
 
 	async abort(): Promise<void> {
@@ -971,21 +886,7 @@ export class ClaudeCodeDriver extends BaseAgentDriver {
 	}
 
 	async listModels(): Promise<Array<{ id: string; name: string }>> {
-		const official = [...CLAUDE_CODE_MODELS];
-		if (!this.agentDir) return official;
-
-		const custom = listCustomModelsFromConfig(this.agentDir, (entry) => {
-			// 回环网关（Magpie 等）单端口做协议转换：OpenAI 条目按 claude-gateway 收进来；
-			// 非回环严格只认 anthropic-messages。
-			const nativeAnthropic = resolveModelProtocol(entry.api, entry.providerId, entry.modelId) === "anthropic-messages";
-			return isModelProtocolSupportedByEngine(nativeAnthropic ? "claude" : "claude-gateway", entry, entry.baseUrl);
-		});
-		const customRows = custom.map((c) => ({
-			id: `${c.providerId}/${c.modelId}`,
-			name: c.name,
-		}));
-
-		return [...official, ...customRows];
+		return listClaudeModels(this.agentDir);
 	}
 
 	async setModel(modelId: string): Promise<void> {
@@ -995,7 +896,7 @@ export class ClaudeCodeDriver extends BaseAgentDriver {
 	/** Native Claude Code commands and skills, as reported by the CLI's own init event. */
 	override async getSlashCommands(): Promise<SlashCommandInfo[]> {
 		return this.nativeSlashCommands
-			.filter((name) => !PI_OWNED_SLASH.has(name))
+			.filter((name) => !isHostOwnedSlashCommand(name))
 			.map((name) => {
 				const isSkill = this.nativeSkills.has(name);
 				return {
@@ -1008,7 +909,7 @@ export class ClaudeCodeDriver extends BaseAgentDriver {
 	}
 
 	override handlesNativeSlashCommand(name: string): boolean {
-		if (PI_OWNED_SLASH.has(name)) return false;
+		if (isHostOwnedSlashCommand(name)) return false;
 		return name === "compact" || this.nativeSlashCommands.includes(name);
 	}
 
@@ -1019,12 +920,7 @@ export class ClaudeCodeDriver extends BaseAgentDriver {
 	}
 
 	override async getSkills(): Promise<Array<{ name: string; description: string; filePath?: string }>> {
-		const skills = discoverDiskSkills({ cwd: this.cwd, agentDir: this.agentDir });
-		return skills.map((s) => ({
-			name: s.name,
-			description: s.description,
-			filePath: s.filePath,
-		}));
+		return discoverClaudeSkills({ cwd: this.cwd, agentDir: this.agentDir });
 	}
 
 	dispose(): void {

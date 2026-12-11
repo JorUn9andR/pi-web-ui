@@ -755,9 +755,11 @@
 
 		background: var(--msgs-bg, transparent);
 		--chat-pad: 20px;
-		--chat-max: 860px;
+		/* 正文阅读宽度上限：不设上限时行宽会到 2000px 以上。宽屏聊天列取消它，
+		   但仍拿它当“还有多少余量”的参照，见下面 --chat-inset 的两套算法。 */
+		--chat-cap: 860px;
 		--chat-rail: 0px;
-		--chat-inset: max(var(--chat-pad), (100% - var(--chat-max)) / 2, var(--chat-rail));
+		--chat-inset: max(var(--chat-pad), (100% - var(--chat-cap)) / 2, var(--chat-rail));
 
 		--composer-pad-top: 12px;
 
@@ -770,12 +772,16 @@
 		}
 	}
 
-	@media (min-width: 1860px) {
-		.main.wide-chat {
-			--chat-pad: 260px;
-			--chat-max: 100%;
-		}
+	/* 宽屏聊天列：取消 860 上限，两侧留白只吃“超出上限那部分宽度”的 1/6（封顶 260px）。
+	   判据必须是主列自己的可用宽度，不能是视口断点——窗口不算宽、或侧栏展开把主列压窄时，
+	   视口照样可能越过断点，按视口判就会留着 860 上限，两侧大片留白把正文挤成窄条。 */
+	.main.wide-chat {
+		--chat-inset: max(var(--chat-pad), var(--chat-rail), min((100% - var(--chat-cap)) / 6, 260px));
+	}
 
+	/* 自包含浮层（文件预览的 markdown 列、`/help` 面板）自成包含块，`--chat-inset` 里的百分数
+	   会按它们的盒宽算，所以仍走定距（520 = 260 × 2）；只在超宽屏铺开。 */
+	@media (min-width: 1860px) {
 		.main.wide-chat .fp-markdown-zoom > .md {
 			max-width: none;
 			width: auto;

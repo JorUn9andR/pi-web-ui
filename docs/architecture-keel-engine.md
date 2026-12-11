@@ -3,6 +3,7 @@
 > **定位**：作为独立新引擎 `id: "keel"`（显示名 `Keel`）并列接入，**当前 `pi` 引擎与 `packages/keel/` 保持零改动**。
 > **核心理念**：**骨架参考 DSH**（极简微内核 + `provide/inject` + `effect` 自动回收 + 声明式 Profile），**血肉参考 Pi**（树形 `.jsonl` 转录 + 流式事件 + 工具暴露分级），底层仅依赖 `@earendil-works/pi-ai` 解决多厂商 LLM 协议问题。
 > **源码落点**：独立包 `keel-engine/`（避开已被现有 `pi` 编排层占用的 `packages/keel/`），宿主接入层落在 `server/keel-engine/`（参照 `server/durable/` 模式接入 `server/index.ts` 与 `ENGINE_CATALOG`）。
+> **目标形态**：本文件只记**已落地现状**；「最纯净形态」的边界、端口、不变量与迁移路线见 [`architecture-keel-engine-target.md`](architecture-keel-engine-target.md)（设计稿，未落地）。
 
 ---
 

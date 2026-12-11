@@ -71,6 +71,7 @@ describe("interactions/wire · 发帧形状", () => {
 				toolCallId: "appr-1",
 				toolName: "bash",
 				params: {},
+				argsEditable: true,
 				conversationId: "c1",
 			},
 		]);
@@ -94,9 +95,12 @@ describe("interactions/wire · 发帧形状", () => {
 			params: { command: "rm -rf /" },
 			reason: "危险删除",
 			category: { id: "fs-delete", label: "fs-delete", labelEn: "fs-delete" },
+			// 本域的 `edit` 回执会真的套到工具调用参数上，所以「编辑后执行」必须标成可编辑。
+			argsEditable: true,
 			conversationId: "c1",
 		});
 		expect(Object.keys(pendingFrames(frames)[0] as Record<string, unknown>).sort()).toEqual([
+			"argsEditable",
 			"category",
 			"conversationId",
 			"id",
@@ -161,6 +165,7 @@ describe("interactions/wire · 登记与快照", () => {
 				toolName: "bash",
 				params: { command: "ls" },
 				reason: "写文件",
+				argsEditable: true,
 				conversationId: "c1",
 			},
 		]);

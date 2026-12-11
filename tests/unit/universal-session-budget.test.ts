@@ -36,8 +36,16 @@ const SESSION = join(ROOT, "server", "universal", "universal-session.ts");
  * 本文件只多一行字段与几行调用点。不修的话，超出当前页的对话在左栏两行都不出。
  * 2026-12-10：面板装配搬到 `server/background-panel.ts`（-6），5656 → 5647。
  * job 行 + 插件行只在一个地方装；本文件只剩「给哪个 sink」。
+ * 2026-12-10：审批帧带 `argsEditable`（+2），5639 → 5641。
+ * ACP 没有 `updatedInput` 通道，「编辑后执行」只能按原参数跑：帧与快照投影各带一个布尔，
+ * 对话框据此收掉编辑器。字段本身属于审批投影，拆到别的域文件得反向往回导出驱动能力，更差。
+ *
+ * 2026-12-10：claude 引擎缺 CLI/适配器的启动提示（+8），5641 → 5649。
+ * 判据从 `instanceof ClaudeCodeDriver` 改成引擎身份（claude 现在跑 ACP 驱动，那个 instanceof 永不命中，
+ * 整条提示是死分支），并补一条「首次发消息会静默 npm i -g 适配器」的说明。提示属于会话装配，
+ * 拆出去得把 emitNotice 与 disposed 判据一起搬，收益不抵成本。
  */
-const BUDGET = 5639;
+const BUDGET = 5649;
 
 function lines(path: string): number {
 	// 与 `wc -l` 同口径（只数换行），文档里的基线数字才对得上。

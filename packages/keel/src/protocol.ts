@@ -2143,6 +2143,15 @@ export interface UiToolApproval {
 	 *  the dialog must not offer "always allow for this conversation", because answering it
 	 *  once cannot persist anything. */
 	scopeless?: boolean;
+	/**
+	 * 审批对话框是否给「编辑后执行」。只有**真能把改后的参数送回工具执行**的通道才是 `true`：
+	 * pi 内核的 `editedParams`（`tool-guards` / approval 插件）与 Claude Code 的 `updatedInput`。
+	 *
+	 * ACP `session/request_permission` 只能回 optionId，协议里没有 `updatedInput`——编辑了也是
+	 * 按原参数执行。这类引擎必须留空：省略即「不给编辑」，缺省必须是假的，绝不能让一个
+	 * 忘了声明的引擎重新长出「编辑后按原参数执行」的假按钮。
+	 */
+	argsEditable?: boolean;
 }
 
 export type PlanStepStatus = "pending" | "in_progress" | "done" | "failed";
@@ -3773,6 +3782,8 @@ export type ServerMessage =
 			conversationId?: string;
 			conversationTitle?: string;
 			scopeless?: boolean;
+			/** 见 `UiToolApproval.argsEditable`：`true` 才给编辑入口，省略 = 引擎收不回改后的参数。 */
+			argsEditable?: boolean;
 	  }
 	| { type: "tool_approval_resolved"; id: string; owner?: string; global?: boolean }
 	| { type: "global_interactions"; questions: UiPendingQuestion[]; approvals: UiToolApproval[] }
