@@ -50,6 +50,9 @@ function collectFiles(dir: string, out: string[] = []): string[] {
 		return out;
 	}
 	for (const e of entries) {
+		// 点开头的一律不扫：`.git` / `.pi` 以及 agent 的 `.scratch`、`.worktrees` 都只是本机工具目录。
+		// 它们不进仓库，扫进来会让「本地绿、CI 红」——死 key 被一个没人提交的 worktree 引用着。
+		if (e.isDirectory() && e.name.startsWith(".")) continue;
 		const p = join(dir, e.name);
 		const norm = `/${relative(ROOT, p).replace(/\\/g, "/")}`;
 		if (SKIP.some((s) => norm.includes(s))) continue;
