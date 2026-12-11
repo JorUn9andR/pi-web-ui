@@ -33,6 +33,16 @@
 
 体积预算也是这套几何的一部分：常驻集合按视口高度派生（不再用 1600px 魔数），单条巨型消息不会一条吃穿常驻预算。
 
+## 视口高度：输入框只量自己（issue #1152）
+
+输入框长高会把 `.messages`（`flex: 1`）挤矮，视口是**从下边缘**变矮的：不贴底时浏览器会让内容原地不动，这正是用户要的；只有贴底态才有「保持贴底」这回事。所以：
+
+1. 输入框只调 `noteComposerResize()` 报一声「刚量过身高」（`web/src/transcript-viewport.ts`），不写任何 `scrollTop`，也不去 `querySelector(".messages")`。
+2. 判定与写入两头都在消息区：`shouldFollowViewportShrink`（`stuck && !escaped`）→ `pinToBottom()`。
+3. 量身高本身会把 `textarea` 临时打回 `height:auto`（矮≈ 5px），那一下的夹带只能靠「贴底就重新贴底」抹平，所以这个口子在**每次**量完都要报，而不是只在「长高了」时报。
+
+副作用是以前被无条件补偿掩盖的一个问题现在可见了：不贴底时正文不会被拽走。回归：`tests/e2e-pw/composer-scroll-anchor.spec.ts`（真实浏览器：翻着历史打字正文不动 / 贴底打字继续贴底）。
+
 ## 自动门禁
 
 `npm test` 自动发现以下组件测试：

@@ -49,7 +49,7 @@ npm run ci:local     # 本地按 ci.yml 逐条复刻 CI 门禁（见下文「本
 npm run hooks:install # 装 pre-push 钩子（默认跑 ci:local 的 static 档）
 npm run format       # prettier 全仓库格式化（.prettierrc.json：tabs + 宽 120；提交前必跑）
 npm run format:check # 只检查不改写（CI 跑这个）
-npm run build        # build:web (vite) + build:server (tsc) + build:mermaid-vendor + build:runtrace-vendor
+npm run build        # build:web (vite) + build:server (tsc) + build:runtrace-vendor
 npm start            # 跑编译产物 dist/server/index.js（生产）
 npm test             # Vitest 快池（快慢分层见下文「两个池」，≈180s）
 npm run test:changed # 开发回路：只跑受 Git 改动影响的文件（改叶子模块时几秒~几十秒）
@@ -95,7 +95,9 @@ node scripts/update-local-app.mjs            # 退出 app → 备份 → 替换 
 | 产品内（任意用户项目）跑长驻服务     | `bash({ background: true })`（`server/bg-tasks/`） | 进程挂在 server 里，prompt 立刻返回 job id + 日志路径，顶栏「后台任务」面板可见可停；不依赖 `scripts/`，npm / 桌面安装版天然可用 |
 | 源码仓库 / CI / 人工终端跑一次性命令 | `scripts/safe-exec.mjs`                            | 调用方不常驻，靠 `--detach` 守护进程 + jobfile 三件套（`.pid`/`.state.json`/`.cursor`）托管                                      |
 
-`background: true` 的 timeout 语义与前台**故意不同**（`server/bash-timeout.ts` 分两条归一）：前台缺省 120s、上限 3600s；后台缺省 / 传 0 = **不限**，显式正数才计时（上限 7 天，仅防手滑）。所以起 FastAPI 这类服务不会被“默认 120s”杀掉。输出落 `<dataDir>/bg-tasks/<id>.output`（元数据 `<id>.json`，重启后仍在），任务结束（正常退出 / 超时 / 空闲 / 被停 / 起不来）会发一条通知，有对话归属时还会补一条系统消息。
+`background: true` 的 timeout 语义与前台**故意不同**（`packages/keel/src/adapters/tools/bash-timeout.ts` 分两条归一）：前台缺省 120s、上限 3600s；后台缺省 / 传 0 = **不限**，显式正数才计时（上限 7 天，仅防手滑）。所以起 FastAPI 这类服务不会被“默认 120s”杀掉。输出落 `<dataDir>/bg-tasks/<id>.output`（元数据 `<id>.json`，重启后仍在），任务结束（正常退出 / 超时 / 空闲 / 被停 / 起不来）会发一条通知，有对话归属时还会补一条系统消息。
+
+后台任务的五条硬口径（改动时别退回去）：**面板的日志 / stdin 两条 HTTP 路由必须带 `clientId`** —— 服务端按 `ClientJobs` 视图过滤、别人的任务一律 404（以前直接查进程单例注册表，任何已认证客户端都能读别人日志、还能往别人进程 stdin 写数据）；**增量读一窗一窗走** —— `readFromOffset` 的游标单调连续，没读完就在回执里写明还剩多少字节，不再把窗口夹到文件尾把中段静默丢掉；**重启 = 先停稳再起** —— `killAndWait` 之后按原 spec（含 `timeoutSec` / `notificationTimeoutSec`）重起，否则端口类服务会 EADDRINUSE、硬超时被悄悄改回「不限」；**无主 `.output` 在重启对账时清掉** —— 前台等待任务不落 metadata，崩在等待窗口里就没人认领；**`bg_task` 工具面只有一处实现** —— `server/bg-tasks/tool-face.ts`，两种引擎共用（universal 桥以前手写了一份「恒报成功」的假实现）。
 
 **后台任务秒退（退出码 127）先查 PATH，不要先怀疑 job runner**：Node 装在版本管理器（fnm / nvm-windows / Volta / Scoop）下时，`node` / `npm` 目录只由**交互式** shell 的 profile 注入（`eval "$(fnm env --use-on-cd)"`），系统 PATH 里根本没有；`bash -c "npm run build"`（后台任务、bash 工具）不读 profile → `npm: command not found` = 127，而集成终端（`bash -i` 会读 `.bashrc`）一切正常。启动时两层补齐（`server/node-path.ts` + `server/shell-env.ts`）：先按候选目录探测前插**真有 node/npm** 的目录，仍然找不到就起一次交互式登录 shell 把用户真实 PATH 合进来（`KEEL_PATH_CAPTURE=off` 可关）。启动日志：`[path] prepended node dirs: …` / `[path] interactive-shell capture: +N entries (Nms)`；细节与业界同款实现见 [`architecture-terminal.md#node--npm-的-path-补齐后台任务-127-的真正原因`](architecture-terminal.md#node--npm-的-path-补齐后台任务-127-的真正原因)；**这份快照是冻结的**（运行期换 fnm/nvm 版本不生效，要重启 server），见同文档 [PATH 冻结语义](architecture-terminal.md#path-冻结语义补一次就固定到下次启动)。
 

@@ -43,7 +43,7 @@ pi-web-ui/
 ├── .github/workflows/release-notes.yml   # tag 推送 → 按 CHANGELOG 建/更新 GitHub Release
 ├── .github/workflows/desktop-release.yml  # tag 推送 → windows-latest 出 NSIS 安装包并附到 Release（签名以后加这里）
 ├── extensions/                 # pi 扩展：webui.ts（/webui 命令启动本机服务并打开浏览器）
-├── plugins/                    # 官方插件（webmail / db-client / vscode-editor / sftp / demo-mailbox / mermaid / run-trace / legado-web / wechat-ilink / image-toolkit / notes / live-preview / voice-input / desktop-use / pm2-manager，各自的 README.md 见其目录；page-picker/extension 是**浏览器扩展**，不是 pi-web-ui 插件）
+├── plugins/                    # 官方插件（webmail / db-client / vscode-editor / sftp / demo-mailbox / run-trace / legado-web / wechat-ilink / image-toolkit / notes / live-preview / voice-input / desktop-use / pm2-manager，各自的 README.md 见其目录；page-picker/extension 是**浏览器扩展**，不是 pi-web-ui 插件）
 │   └── catalog.json            # ★ 插件市场内置列表（随包发布；只收本仓库自带的 plugins/<id>，第三方插件走社区清单仓库）
 ├── dev/                        # 本地开发辅助（notice/search 预览等，不入 npm 包）
 ├── Dockerfile / docker-compose.yml
@@ -86,13 +86,14 @@ server/
 ├── async-utils.ts          # sleep（定时器不 unref，避免收尾路径被提前退出截断）
 ├── client-state.ts         # ClientStateStore：<dataDir>/client-state.json 持久化
 ├── uploads.ts              # 文件对话上传 + 保留期清理
-├── bg-servers.ts           # 后台任务跟踪（bash 前后端口快照 diff + 存活刷新 + 闲置超阈值自动清理/📌钉住）
+├── bg-servers.ts           # 后台任务跟踪（bash 前后端口快照 diff + 存活刷新 + 闲置超阈值自动清理/📌钉住 + resolveCleanupThresholdMs 阈值单源）
+├── background-panel.ts     # ★ 后台任务面板装配单源：端口行（bg-servers）+ job 行（background-task-service）+ 插件行，两条引擎路径共用
 ├── bg-tasks/               # ★ 后台任务注册表（改造自 pi-background-tasks 的 shell 机件；目录单源 <dataDir>/bg-tasks）
 │   ├── types.ts            # 状态词表 / 启动规格 / 快照（与 web 侧 bg-task-* 同一套词）
 │   ├── shell.ts            # 启动目标解析：Windows 优先真 Git Bash，POSIX 用 bash/sh
 │   ├── durable.ts          # 落盘：metadata 走 versioned-doc，输出按字节窗口读（不切坏 UTF-8）
 │   ├── registry.ts         # BgTaskRegistry：起停 / 硬超时 / 空闲看门狗 / 终态保留 / 重启对账
-│   ├── host.ts             # 宿主单例 + bgTasksDir(dataDir) 目录单源
+│   ├── host.ts             # 宿主单例（按 dataDir 一份）+ bgTasksDir(dataDir) 目录单源
 │   ├── port.ts             # 调用面（旧 JobRegistry 形状）+ JOB_TASK_PREFIX 转出
 │   ├── client.ts           # ClientJobs：共享注册表上的按客户端视图（隔离靠 clientId，不靠实例边界）
 │   └── index.ts            # 对外入口 + CompatJobRegistry（旧 JobRegistry 形状的兼容壳）
@@ -130,10 +131,13 @@ server/
 ├── lsp-tool.ts             # 导出给 AI 的原生 LSP 语言服务器工具
 ├── plan-manager.ts         # 结构化任务计划看板与步骤状态机（Plan Mode / Step State Machine）
 ├── schedule-agent-tool.ts  # 把内置调度器暴露给 Agent（issue #193）
-├── scheduler-tasks.ts      # 内置定时任务调度（issue #184）：任务 CRUD + cron/间隔触发 + 槽位推进 + SQLite 持久化 + 单次执行 scope
+├── scheduler-tasks.ts      # ★ 内置定时任务状态机 + 公开 barrel（issue #184 / #1180）：何时触发、跑到哪、下一轮什么时候来
+├── scheduler-model.ts      # 定时任务领域模型（纯函数、无 IO）：类型 / 校验归一 / 槽位数学 / 等待预算
+├── scheduler-persistence.ts # 定时任务持久化：SQLite 表结构 / 老库补列 / 老 JSON 迁移 / 行合并（编辑是 patch）
+├── scheduler-notices.ts    # 定时任务用户可见文案单源：顺延 / 预算到点 / 已投递 / 已完成 / 结果未知
 ├── scheduler-delivery.ts   # 定时任务报告投递策略（#959）：按转录寻址、投不进就退后台且绑定不改（一个地址、一道门、回执如实）
 ├── scheduler-executor.ts   # 定时任务执行器（组合根）：持有者路由 → 投递策略 → 回执补录 → 通知中心（引导文件不再内联四层回落）
-├── scheduler-run-scope.ts  # 单次执行的收尾 scope（Cordis `Scope`）：中止信号 / 硬超时 / 父 scope 登记只有 `dispose()` 一个出口
+├── scheduler-run-scope.ts  # 单次执行的收尾 scope（Cordis `Scope`）：预算=请求停止（不伪造终点）、槽位跟着工作结束、收尾只有 `dispose()` 一个出口
 ├── tool-info.ts            # 工具定义说明（工具卡右键 → 显示工具详细信息）：按名现取 SDK / DSH 运行时的工具定义 → `tool_info`（定义是大对象，不进快照；DSH 拿不到时回 `unsupported`）
 ├── tool-prompt-overrides.ts # 逐工具文案覆盖（设置→工具区「编辑文案」）：归一化 + 给会话 _toolRegistry 打 description/snippet/guidelines 补丁（出厂定义永不动，可复原）
 ├── load-tools-tool.ts      # 工具延迟加载入口（load_tools）：目录（名字 + 一行摘要）在系统提示词里，模型按需把参数 schema 拉进本对话
@@ -261,6 +265,7 @@ web/src/
 ├── context-menu-state.ts # ★ 通用右键菜单状态（contextmenu.* 槽位的 open/close + 定位/禁用/键盘导航纯函数，有单测）
 ├── use-floating-panel.ts # ★ 浮层统一 Hook（scroll/resize 只重算锚点；mousedown/Escape 才关）
 ├── composer-bridge.ts  # ★ 输入框注入桥：宿主（扩展/插件）把内容塞进输入框草稿的模块级 sink 注册点，有单测
+├── transcript-viewport.ts # ★ 输入框 ↔ 消息区视口桥：输入框量完身高只调 `noteComposerResize()`，正文跟不跟由消息区按贴底状态定（issue #1152）
 ├── composer-gate.ts    # ★ 发送闸门：`hasSendableContent` / `sendBlockedReason` / `attachmentKey`——「这份草稿为什么发不出去」的唯一判定点（模式×材料×能力），`canSubmit` 与提交分支共用，有单测
 ├── composer-draft.ts   # 草稿纯函数：合并/去重、引用剥离（toDraftAttachments）、恢复选择（selectDraftToRestore），有单测
 ├── upload-attachment.ts # 待发附件进内容寻址库（POST /api/attachment），草稿只存 hash 引用
@@ -288,7 +293,8 @@ web/src/
 ├── question-attachments.ts # 问卷附件 chips
 ├── plugin-host.ts      # 插件宿主桥（window.__piWebUiHost，宿主 API 时序）
 ├── plugin-loader.ts    # 插件 client bundle 加载（含 view:false 懒加载 / preload 预加载）
-├── plugin-fence.ts     # fenced-code 渲染插件匹配
+├── plugin-fence.ts     # fenced-code 渲染插件匹配（宿主内建语言 mermaid 不接受插件认领）
+├── mermaid-render.ts   # 内置 mermaid 引擎装配：懒加载 + 主题变量解析 + 串行渲染
 ├── plugin-file-handlers.ts # 插件文件处理器
 ├── plugin-logs.ts      # 插件日志视图数据
 ├── plugin-phase.ts     # 插件生命周期阶段
@@ -388,4 +394,5 @@ web/src/
 | `BannerContainer.tsx`                                                                     | 公告条容器（配 banner-notice.ts）                                                                                                                                                                                                                    |
 | `NotifyToggle.tsx`                                                                        | 声音/通知开关（含隐藏的通知诊断面板 `SHOW_NOTIFY_TEST_PANEL`）                                                                                                                                                                                       |
 | `Markdown.tsx` / `Dropdown.tsx` / `copy-button.tsx` / `HintTip.tsx` / `SoundSettings.tsx` | 通用件（HintTip：`?` 悬浮提示 portal 顶层渲染）                                                                                                                                                                                                      |
-| `mermaid.ts` / `scroll-classify.ts`                                                       | 非组件辅助（mermaid 渲染 / 滚动分类，与组件同目录存放）                                                                                                                                                                                              |
+| `mermaid.ts` / `scroll-classify.ts`                                                       | 非组件辅助（mermaid 围栏判定与取景数学 / 滚动分类，与组件同目录存放）                                                                                                                                                                                |
+| `MermaidBlock.tsx`                                                                        | 内置 mermaid 图表：渲染态 / 源码回退 + 可平移缩放的行内预览器（全屏复用 `Modal`）                                                                                                                                                                    |

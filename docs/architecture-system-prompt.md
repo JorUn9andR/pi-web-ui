@@ -124,7 +124,7 @@
             闸门在拒）。与 issue #999 同一病根：没一条路径能“自己看着办”，就必须有单一生产
             处 + 每个组装出口都显式消费。
             仅 Windows 的 `WINDOWS_PERSONA` 已删除：它的“bash 没有默认超时”已不成立
-            （`server/bash-timeout.ts` 默认 120s），超时/后台/长任务的规矩归 bash 工具的
+            （`packages/keel/src/adapters/tools/bash-timeout.ts` 默认 120s），超时/后台/长任务的规矩归 bash 工具的
             promptGuidelines（`server/tool-prompts.ts`），不再占系统提示词。
         链式保留（主会话分支）—— 我们是 before_agent_start 链上最后一个 handler
         （resource-loader 把内联扩展排在所有文件/包扩展之后），返回 systemPrompt 即

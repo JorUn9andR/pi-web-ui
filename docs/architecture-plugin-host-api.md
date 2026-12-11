@@ -104,6 +104,9 @@ host.schedule("0 9 * * *", sendDailyReport, { persistent: true, id: "daily", cat
   反激活只停表不断持久化；`off()`/面板停止 = 删声明（不再复活）。
 - `catchUp: "once"`（缺省 `"skip"`）：重启发现漏跑（以上次触发/创建时间锚，下一次已在过去）
   15s 缓冲后补跑一次（等模型/网络就绪）。
+- **下一格锁在计划槽位上**（毫秒间隔任务也一样）：触发时先算出下一格再跑回调，旧实现是「本次跑完 +
+  间隔」，一轮跑得比间隔长就把之后每次触发都推后一个执行时长。槽位推进复用面板任务的同一支
+  `nextIntervalSlot()`（`server/scheduler-model.ts`），不在这里另写一份。
 - 持久任务自动进顶栏「后台任务」面板（⏰ + 下次时间，可停止）。实现：`server/plugin-schedule.ts`
   （解析/下次触发/落盘，纯函数单测）+ `plugins.ts` 接线。
 

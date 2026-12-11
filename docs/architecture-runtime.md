@@ -81,9 +81,9 @@
 
 现在分三层，每层只有一个事实源：
 
-**谁能建、谁能看见**：`schedule` 工具的定义归宿主（`server/schedule-agent-tool.ts`），内核只挂载——标准引擎走 `CoreEngineOptions.hostTools`（`HostToolPorts.schedule`，`packages/keel/src/app/host-tool-mounts.ts` 决定挂给哪个对话），非标准引擎（Claude / Codex / DSH / Agy / Durable）走工具桥接 `buildKeelHostTools`。两条路读的是同一个 `SchedulerStore`，所以 `schedule(action="list")` 看到的是同一批任务（面板建的、别的引擎建的都在里面）——「AI 能不能发现现在的定时任务」就取决于这一条。只有普通主对话注册：子代理 / Bot 私聊 / 定时任务自己开出来的会话都不是稳定的汇报地址。
+**谁能建、谁能看见**：`schedule` 工具的定义归宿主（`server/schedule-agent-tool.ts`），内核只挂载——标准引擎走 `CoreEngineOptions.hostTools`（`HostToolPorts.schedule`，`packages/keel/src/app/host-tool-mounts.ts` 决定挂给哪个对话），非标准引擎（Claude / Codex / DSH / Agy / Durable）走工具桥接 `buildKeelHostTools`。两条路读的是同一个 `SchedulerStore`，所以 `schedule(action="list")` 看到的是同一批任务（面板建的、别的引擎建的都在里面）——「AI 能不能发现现在的定时任务」就取决于这一条。改已有任务走 `schedule(action="update", id, …)`（只改给了的字段，走 `upsert` 的 patch 语义；未知 id 不会顺手新建一个），不用「删掉重建」。只有普通主对话注册：子代理 / Bot 私聊 / 定时任务自己开出来的会话都不是稳定的汇报地址。
 
-**非标准引擎怎么投回自己的对话**（#1112）：桥接的 `schedule` 绑定**创建它的那条对话**（`executionSource` 交 cwd + conversationId），触发时由 `EngineSeatService.wakeConversation` 投进去（回合在跑就排队、空闲就起一轮）。等待语义与 pi 对齐：`noteConversation` **等整轮**（子代理完成通知的簿记要等它真跑完），`wakeConversation` 只在 1.5s 内等「受理」，不把调度执行器挂在几分钟的回合上——两条入口共用同一份投递规则，别在别处再写第二条。可达性只说真话：**对话开着才算可达**——通用引擎没有按转录重建驱动通道的能力，所以桥接声明 `resumable: false`，创建回执只承诺「开着时投回，关着这次转后台执行」。调度执行器的接线单源在 `server/scheduler-executor.ts`：按 `engineHolders()`（同源清单，不另建引擎表）找到持有者，没人持有才回退 pi 的按转录恢复（见下一节的身份校验）。只有真的不能唤醒的引擎才允许 `delivery: "panel"`，那时工具的 `description` / `promptGuidelines` / 回执必须同步改成「无头执行、报告进面板」，不许在 schema 里承诺做不到的事。守卫：`tests/unit/core-schedule-tool-registration.test.ts`、`tests/unit/tool-bridge-host.test.ts`、`tests/unit/universal-schedule-wake.test.ts`。
+**非标准引擎怎么投回自己的对话**（#1112）：桥接的 `schedule` 绑定**创建它的那条对话**（`executionSource` 交 cwd + conversationId），触发时由 `EngineSeatService.wakeConversation` 投进去（回合在跑就排队、空闲就起一轮）。等待语义与 pi 对齐：`noteConversation` **等整轮**（子代理完成通知的簿记要等它真跑完），`wakeConversation` 只等「受理」——回执取 `ClientRuntime.deliverNote()`（`TurnRunner.deliver()` 的 `started`/`delivered`/`queued`/`missed`），**不再**拿「等整轮的 promise 赛 1.5s」当受理判据：那一轮若在 1.5s 内失败（模型 401 / 引擎秒退），旧实现会回「投递失败」，上层据此把同一轮**再跑一遍**。两条入口共用同一份投递规则，别在别处再写第二条。可达性只说真话：**对话开着才算可达**——通用引擎没有按转录重建驱动通道的能力，所以桥接声明 `resumable: false`，创建回执只承诺「开着时投回，关着这次转后台执行」。调度执行器的接线单源在 `server/scheduler-executor.ts`：按 `engineHolders()`（同源清单，不另建引擎表）找到持有者，没人持有才回退 pi 的按转录恢复（见下一节的身份校验）。只有真的不能唤醒的引擎才允许 `delivery: "panel"`，那时工具的 `description` / `promptGuidelines` / 回执必须同步改成「无头执行、报告进面板」，不许在 schema 里承诺做不到的事。守卫：`tests/unit/core-schedule-tool-registration.test.ts`、`tests/unit/tool-bridge-host.test.ts`、`tests/unit/universal-schedule-wake.test.ts`。
 
 **同一支端口也管「呈现类」工具**：`present_files` / `skill` 与 `schedule` 一样是「定义归宿主、内核只挂载」（`HostToolPorts`，实现在组合根 `server/index.ts`，技能目录 = `discoverDiskSkills` 减去该客户端的 `disabledSkills`）。`browser_script` / `browser_design` 的定义留在宿主（`server/browser-{script,design}-tool.ts`，内核不新增 SDK 依赖），经 `HostToolPorts.browserScript/browserDesign` 挂载，与内核的 `browser_page` 共用同一支 `pageCall`（`contracts/page.ts`）——三个工具一起挂。**别在 `engine-sessions.ts` 里只挂一个**：这三个 + `present_files` / `skill` 曾经各自「定义在、开关在、AI 看不见」了一整版，根因是守卫只比对一张手写对照表。现在 `tests/unit/tool-registration.test.ts` 扫**真实挂载点**：默认开启的工具在标准引擎里必须真有挂载点，缺口只能进 `PI_GAPS` / `NOT_MOUNTED` 棘轮表（只许变短，挂上不删就红）。`communicate`（跨对话收发）与 `conversation`（子代理生命周期）是子代理协作的两件套，都已经在标准引擎里挂上：`conversation` 走 `subagents.ts` 的 `toolFor()`，`communicate` 走 `app/communication-host.ts`（地址只认运行时里真有的对话、项目边界按父链根算、投递只走唯一喂轮出口 `runtime.noteConversation`，压缩门关着时回 `queued` 让消息留在收件箱，`escalate` 交给问卷）。
 
@@ -114,15 +114,15 @@
 
 上一轮收尾后，`worktree` / `sandbox` / `mcp_manage` / `phone` / `memory` 都已接线，`NOT_MOUNTED` 棘轮表里不再有这 5 条。守卫：`tests/unit/tool-registration.test.ts`（真实挂载点扫描 + 棘轮只许变短）、`tests/unit/core-schedule-tool-registration.test.ts`（标准引擎的端口挂载面）、`tests/unit/tool-bridge-host.test.ts`（非标准引擎桥接清单与「没传就不装」）、`tests/unit/device-bot-tool-face.test.ts`（Bot 执行面的 `memory`）。
 
-| 层            | 事实源                                                       | 约定的不变量                                                                 |
-| ------------- | ------------------------------------------------------------ | ---------------------------------------------------------------------------- |
-| 寻址          | `SchedulerTask.sessionFile`（老任务兼容 `conversationId`）   | 只认持久身份；运行时 `c<N>` 是每客户端各自的序号，**不参与寻址、不写回绑定** |
-| 可达性 + 投递 | `ClientSession.deliverFromOutside`（`steerOwnConversation`） | 有持有者就投；门关着就是**排队**，不是失败                                   |
-| 策略          | `server/scheduler-delivery.ts`                               | 投不进就退后台执行 + 如实告知，**绑定一字不改**；改绑是用户命令              |
+| 层            | 事实源                                                     | 约定的不变量                                                                 |
+| ------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| 寻址          | `SchedulerTask.sessionFile`（老任务兼容 `conversationId`） | 只认持久身份；运行时 `c<N>` 是每客户端各自的序号，**不参与寻址、不写回绑定** |
+| 可达性 + 投递 | `ClientRuntime.deliverNote`（→ `TurnRunner.deliver`）      | 有持有者就投；门关着就是**排队**，不是失败；回执只回答「进去了吗」           |
+| 策略          | `server/scheduler-delivery.ts`                             | 投不进就退后台执行 + 如实告知，**绑定一字不改**；改绑是用户命令              |
 
 唤醒顺序（`AgentService.wakeConversation`）：
 
-1. 有转录地址 → `findSessionOwner(转录)` 找这条转录**此刻**的持有者（跟「从历史打开对话」用的是同一个判定），找到就 `steerOwnConversation` 投进去。门关（压缩 / 退役窗口）时这一步返回「已受理 + 排队」，`compaction_end` 自己排空。
+1. 有转录地址 → `findSessionOwner(转录)` 找这条转录**此刻**的持有者（跟「从历史打开对话」用的是同一个判定），找到就 `deliverNote` 投进去。门关（压缩 / 退役窗口）时这一步返回「已受理 + 排队」，`compaction_end` 自己排空；「这一轮跑成什么样」不回到投递回执里（那是 `onTurnSettled` 的事）。
 2. 没有持有者 → 按转录**恢复**一个持有者再投：`scheduler:wake-<taskId>` 这个后台客户端 `switchSession(转录)`。它跟无人值守持有方同族：用户把这条对话当普通对话打开时，`releaseScheduledConversation` 会让它先放手，两个 writer 不会抢同一份转录；任务取消时 `releaseSchedulerClient` 连它一起收。
 3. 转录真的没了 → 后台执行（`chatFromScheduler`），绑定保持不变，下次触发仍然先找原对话。回执里带上真原因（`转录无法恢复…` / 宿主错误），不再笼统说「原对话不在」。
 
@@ -142,7 +142,7 @@
 | 单次执行的收尾（中止 / 超时 / 登记）         | `server/scheduler-run-scope.ts`（Cordis `Scope`：`dispose()` 是唯一出口） |
 | 面板编辑 / 运行历史 / 打开对话               | `web/src/components/SchedulerPanel.tsx`                                   |
 
-**周期稳定（槽位推进，不是「跑完 + 间隔」）**：一次触发在 `occurrence.scheduledFor` 里记下**计划槽位**，下一格由 `nextSlotFrom(task, 槽位, now)` 推进——cron 取 `nextCronFire`，interval 取 `nextIntervalSlot`（`槽位 + k × 间隔`，`k` 取到第一个大于 `now` 的格）。旧实现用「跑完时刻 + 间隔」，每跑一次就把周期推后一个执行时长（60 分钟的巡检跑 5 分钟 → 65 分钟一格，一天偏两小时）；现在跑得久只会**跳过错过的槽位**，不会拖慢节奏。排期形状（`kind` / `spec` / `timezone`）在一轮里被改过时，旧槽位不再属于新规则，从「现在」重新起算一个完整周期。并发上限打满时，到期但起不来的任务退避 `CAP_RETRY_MS`（1s）再看，不允许 `setTimeout(0)` 空转；任何一次跑完都会重排定时器，所以空出槽位不会错过。
+**周期稳定（槽位推进，不是「跑完 + 间隔」）**：一次触发在 `occurrence.scheduledFor` 里记下**计划槽位**，下一格由 `nextSlotFrom(task, 槽位, now)` 推进——cron 取 `nextCronFire`，interval 取 `nextIntervalSlot`（`槽位 + k × 间隔`，`k` 取到第一个大于 `now` 的格）。旧实现用「跑完时刻 + 间隔」，每跑一次就把周期推后一个执行时长（60 分钟的巡检跑 5 分钟 → 65 分钟一格，一天偏两小时）；现在跑得久只会**跳过错过的槽位**，不会拖慢节奏。排期形状（`kind` / `spec` / `timezone`）在一轮里被改过时，旧槽位不再属于新规则，从「现在」重新起算一个完整周期。并发上限打满时，到期但起不来的任务退避 `CAP_RETRY_MS`（1s）再看，不允许 `setTimeout(0)` 空转；任何一次跑完都会重排定时器，所以空出槽位不会错过。 **相位的写点只有一个**：`setPhase()`（内存投影 + `next_fire` 磁盘镜像）。`list()` / `tick()` / 定时器一律读 `phaseOf()`（内存 → 磁盘 → 按形状推），别处不得直接写 `nextFire`——那样写出来的值没落盘，`list()` 却会把它当真相报给面板。
 
 **不串台（每个引擎自己确认「这条是我的」）**：运行时对话 id 只在单个 runtime 内唯一（`c-1` / `c-2` 每个客户端都从头数），所以它**不能**单独当寻址依据。落地口径：
 
@@ -151,10 +151,13 @@
 - 通用引擎的持久地址就是 `conv.id`（快照里 `sessionFile === conv.id`），传了 `sessionFile` 就必须与之一致，否则拒绝；
 - 只有运行时 id 可认、且多个客户端里都有同名 id 时，**拒绝猜测**（如实失败 → 转后台执行），绝不挑第一条算「大概就是它」；
 - 失败转后台**不改任务绑定**（#959 不变式），补录持久地址只来自「真的投回原对话」的回执。
+- **cwd 也按持久身份查**（`getConversationInfoBySessionFile`）：运行时 id 只在单个 runtime 内唯一，多客户端同时开着时按 id 查会命中别人的对话——材料就会被复制进别人项目（`.pi-materials/`），而投递落在原对话。持有者判定与 `runCwd` 都先按转录、再按 id 兜底（守卫：`tests/unit/scheduler-executor.test.ts` 的「材料执行目录按转录寻址」）。
 
 **任务有自己的对话（有就用，没有就新建）**：面板建的任务没有「创建它的对话」，第一次运行时在项目里建一条**正常对话**（id `sched-<taskId>`，全局唯一且稳定），报告落在里面，之后每轮都回到同一条；转录被删就按「没有就新建」重建并改绑（`own_conversation` 标记决定「地址没了能不能重建」，用户的对话永远不能）。从对话里建的任务绑的是用户那条对话，投递失败**绝不**改绑（#959）。所谓「无头」只描述一件事：这条对话当前没有页面持有者 —— 执行仍走正常回合（工具 / 审批 / 流式 / 转录），页面关了也照跑（调度器由 server 的 `backgroundExecutors` 托管，与 WS 连接无关）。地址记忆由执行器按结果回写：`ownConversation` 任务记「这次实际跑的那条」，其他任务只接受「成功投回原对话」的回执。
 
-**可选：执行引擎**（`engine`，缺省 `pi`）：无头执行走所选引擎（`server/scheduler-executor.ts` 按 `ensureEngine(engineId)` 取实例，实例必须实现 `chatFromScheduler`）；投递（wake）仍按「谁现在持有这条对话」路由，回退按所选引擎自验。pi 能按转录恢复已关闭的对话；通用引擎只在对话开着时能投，关掉就按「没有就新建」在所选引擎里继续。引擎不支持定时任务时如实报错，不暗中改回 pi。
+**可选：执行引擎**（`engine`，缺省 `pi`）：无头执行走所选引擎（`server/scheduler-executor.ts` 按 `ensureEngine(engineId)` 取实例，实例必须实现 `chatFromScheduler`）；投递（wake）仍按「谁现在持有这条对话」路由，回退按所选引擎自验。pi 能按转录恢复已关闭的对话；通用引擎只在对话开着时能投，关掉就按「没有就新建」在所选引擎里继续。**通用引擎的无头执行本身就是一条新对话**（它的会话 id 就是持久地址，没有「按转录恢复」这回事），所以 `newConversationPerRun` 在那里等于默认行为，任务自有对话的「有就复用」只发生在 wake 成功时（引擎重启后 `wake` 会按 cwd 载入 store 续上）。这条差异是契约而不是缺陷：守卫 `tests/unit/universal-schedule-wake.test.ts` 的「无头一律新建」与「重启后仍能投回任务自己的对话」。引擎不支持定时任务时如实报错，不暗中改回 pi。
+
+**一次还是周期，缺省由排期形状定**（`server/schedule-agent-tool.ts`）：cron 天然是周期 → 缺省周期；延迟（`in 30m` / `30m`）天然是一次 → 缺省一次性；显式 `recurring` 覆盖两边。旧实现一律 `oneShot = !recurring`，于是 `schedule("0 9 * * *", …)` 建出来的是「跑一次就自删」的任务（模型不传 `recurring` 是最常见的情况）：用户只会看到「每天 9 点的报告只来过一次」。默认规则写在提示词里（schema 只留字段名/类型，守卫 `tool-schema-slim`），创建回执里也明写「单次 / 周期」。守卫：`tests/unit/schedule-tool-recurring.test.ts`。任务总数有上限（`SCHEDULER_MAX_TASKS`，缺省 50，`SchedulerStore` 的 `maxTasks` 可覆盖）：只拦新建，编辑已有任务不受限。
 
 **可选：每次运行新建对话**（`new_conversation_per_run`）：打开后每轮都是新的一条正常对话，地址只由运行历史承载、不写回任务（任务级「查看对话」随之隐藏，逐次运行各有一个）；关闭（默认）就是上一段的「有就复用、没有就新建」。它和 `own_conversation` 是两件事：前者决定**要不要复用**，后者决定**地址没了能不能重建**。
 
@@ -162,7 +165,21 @@
 
 **一次执行的收尾只有一条路**：`createSchedulerRunScope()` 把中止信号、硬超时定时器、父 scope 登记装进同一个 `Scope`，`fire()` 只写 `run.dispose("settled")`；`SchedulerStore.stop()` 释放根 scope，连带中止所有在飞的执行。新增一种收尾原因（比如用户取消）只需要多一个 reason，不需要再改三处 `try/finally`。
 
-回归：`tests/unit/scheduler-tasks.test.ts`（槽位推进 / 退避）、`tests/unit/scheduler-executor.test.ts`（路由不变量）、`tests/unit/wake-conversation.test.ts`（id 歧义与转录所有权）、`tests/unit/scheduler-persistence.test.ts`、`tests/unit/scheduler-wake-delivery.test.ts`。
+预算到点只**请求**停止：执行器不认 abort（引擎卡在工具调用里）时，调度器不伪造结果、也不释放槽位，而是把运行时长透出成 `runningSince`，`schedulerHealth()` 超过 `SCHEDULER_STUCK_MS` 才报 `stuck`。投递那一侧也不无限等：`wake` 只等「受理」（pi 侧回执直接来自 `deliverNote`，不再靠赛跑猜），`wakeAcceptTimeoutMs`（缺省 120s）或预算的 signal 一到就如实报「结果未知」，**绝不转后台执行**——那一轮可能已经投进去了，再跑一遍就是同一轮跑两次。回归：`tests/unit/scheduler-wake-delivery.test.ts` 的「投递等待有上限」、`tests/unit/scheduler-tasks.test.ts` 的「在飞太久没收尾」。
+
+**运行 scope 与运行位同一步建立**：`running.add()` 与 `createSchedulerRunScope()` 都在第一个 `await` 之前，中间只隔一个落盘 commit。先加运行位、commit 之后才建 scope 的窗口里撞上 `stop()`，这一轮就既占着 running、又没绑到根 scope——收不到中止信号，成为停机后还在跑的僵尸轮次（它的终态写还会排在 `flush()` 之后）。落盘失败时 scope 随之 `dispose("scheduler:persist-failed")`，保持「写失败 = 没开始」；commit 期间已经停机的，就不再开新工作，但仍写一条终态。
+**运行位属于「这一代调度器」**：`stop()` 卸掉在飞轮次的 scope 时一并释放运行位；旧轮次晚到的收尾靠 `runId` 自验——`finalizeRun` 不改下一代的排期（一次性任务也不会被它删掉），`recordRun` 不清下一代的 `occurrence`。否则一个不认 abort 的引擎，就能让任务在那次 `stop()` 之后永久停摆（回归：`scheduler-tasks.test.ts` 的「同进程重启」）。
+
+**停机是「已知中止」，不是「结果未知」**：`stop()` 只请求停止，`flush(deadline)` 先等在飞执行把终态记录排进写链（缺省上限 5s；停机时传「强制退出 − 后续收尾余量」的绝对截止时刻，drain 不会把整个停机预算吃光），再反复等到写链引用稳定才返回。少了前半段，停机那一轮的终态写会与 `process.exit` 赌命，下次启动把一次**我们自己中止的**运行报成「结果未知」。只有 drain 预算也用尽（引擎卡在工具里）才留下 `occurrence`，那时「结果未知」才是真话。
+**重启对账补的是终态记录，不是只清身份**（#1180）：上一次进程留下 `occurrence` 却没有终态记录 = 这一格的结果未知。对账先往历史里补一条 `ok:false`（`runId` / `scheduledFor` 原样保留）、同一事务清 `occurrence`，再按这条记录推进相位。只清身份的话，这一格看起来「还没跑过」，`catchUp: "once"` 会立刻把它重跑一遍——与提示刚说完的「本次不会自动重投」直接矛盾。补记落盘失败也不重投（内存已消费这一格），下次启动最多再报一次「结果未知」。回归：`tests/unit/scheduler-wake-delivery.test.ts` 的 occurrence 对账两条。
+
+**编辑只改字段，不移动槽位**：面板保存是 patch（`editablePatch`），并且只有排期形状（`kind` / `spec` / `timezone`）真的变了才从「现在」重新起算；改名字 / 换模型 / 换 Bot 都不动相位（否则 24h 任务每被编辑一次就往后滑一格）。停用 → 启用是例外（那是重新开始）。换 Bot 同时清地址并归为「自有对话」——新 Bot 的对话还不存在，不归就会掉进「没地址 + 不是自有对话」的死角：永远无头、永不改绑。
+**换目标 = 换地址语义**：对话 → 画布时清空汇报地址并把 `ownConversation` 归零（canvas 任务没有「汇报对话」；留着就是一个用户看不见、切回来却突然生效的旧绑定）；画布 → 对话时地址已空，归为「自有对话」重新开始。改绑只有一个显式入口：面板「绑定到当前对话」（`schedule_rebind`，只认 `sessionFile`）——它是**用户命令**，同时把 `ownConversation` 置 false（用户指定的对话失败时绝不自动改绑）。它也是 `wake` 报「对话 id 在本引擎多个客户端里都存在，请在面板重新绑定」时唯一的出路。
+**重启也不移动槽位**：`start()` 的锚点是历史里的**计划槽位**（`lastRun.scheduledFor`）；`updatedAt` 只用于「从未跑过」的任务。旧实现取 `max(槽位, updatedAt)`，而 `rebind`（记地址）/ `setEnabled` / 面板改名都会 bump `updatedAt`——于是每次重启都白拿一个执行时长的相位偏移（守卫：`tests/unit/scheduler-tasks.test.ts` 的「重启不改相位」）。
+
+**被编辑掉的历史里的 `schedule` 调用要取消**（#966）：编辑重问 / 重新生成会截断转录，被丢弃那段分支里若建过定时任务，必须先取消再截断。链路四段：宿主 `SchedulerStore.cancelUnstartedFromCalls`（先落盘、后 `commit()`，落盘失败就不截断）→ `CoreEngineOptions.cancelDiscardedSchedules` → `ClientRuntimeOptions` → `TurnsEditDeps.cancelDiscarded`。四段都是可选字段，**漏一段只会静默失效**（legacy `agent-service` 删除后就漏过一次），守卫 `tests/unit/core-domain-turns-edits.test.ts` 盯住「四段都接着」。按路径比对统一走 `sameSessionFile()`（旧的「非 Windows 就字面比」在后加了一个斜杠/反斜杠时就不取消）。已知缺口：通用引擎的 `editMessage` 直接改内存消息表、消息里没有工具调用身份，这条口径尚未覆盖。
+
+回归：`tests/unit/scheduler-tasks.test.ts`（槽位推进 / 退避 / 编辑不动槽位 / 换 Bot / 停机终态）、`tests/unit/scheduler-executor.test.ts`（路由不变量）、`tests/unit/wake-conversation.test.ts`（id 歧义与转录所有权）、`tests/unit/scheduler-persistence.test.ts`、`tests/unit/scheduler-wake-delivery.test.ts`、`tests/unit/core-domain-turns-edits.test.ts`（截断取消的四段接线）。
 
 ## 子代理完成证据、结算边沿与派发预算
 
@@ -379,16 +396,24 @@ bash 工具执行前后各拍一次监听快照（`snapshotListeningPorts`，Win
 - **相对旧 `JobRegistry` 的两处实质变化**：① **终态任务留在列表里**（旧实现在 `finish()` 里直接删记录，所以面板永远只能看到运行中的）；② **元数据落盘**（`<dataDir>/bg-tasks/<id>.json` + `<id>.output`），server 重启后仍能列出上次跑到哪。
 - **重启对账**（`registry.reconcile()`）：metadata 说还在跑但进程已不在本进程掌控里 → 一律按 `failed` 收场，**不复活、不接管 pid**（存盘 pid 可能被系统复用，拿它去杀陌生进程比漏报危险得多），错误里同时记明进程还活不活。终态任务重启后原样可读。
 - **状态词表单源**：`running | completed | failed | killed`；`done`/`error`/`stopped` 归一（`normalizeStatus`），与 web 侧 `web/src/bg-task-list.ts` 同一套词。口径：用户停止 = `killed`；硬超时 / 空闲看门狗 = `failed`（带 `error` 说明）—— 与插件真值口径一致。
+- **终态真值取 `exit`，不信 `close`**（`registry.ts` 的 `exit` 监听 + 收尾看门狗）：`close` 要等「进程退出 **+** 三根 pipe 全关」，而 `cmd &` 这类自我后台化的命令把 stdout 留给了孙进程，这条 pipe 可能永远不关 —— 只认 `close` 就会「pid 早没了、行还转着、终态通知永远不响、保留策略对 running 无效」。现在的口径与前台执行同源（[`architecture-terminal.md`](architecture-terminal.md#原生-bash-生命周期)）：`exit` 当场记下退出码/信号当真值，`close` 只负责等输出落盘，**最多等 1 秒**；超时就在日志里写一行「已停止收集输出」再按真实退出码收场。反过来 `close` 先到也照旧直接收场（`exit` 只是兜底补记录）。
+- **一个注册表一条 1s ticker**：超时 / 空闲看门狗 / 运行中提醒 / 收尾看门狗共用同一次 tick，有运行中的任务才开、没有就自己停（`unref`）。不给每个任务各挂一条 `setInterval`——那既让「没设超时的任务」完全没人看管，又把定时器数量绑到任务数上。
+- **metadata 一个任务一个写者**：`persist()` 按任务串行排队（`record.writeChain`），排队中的写取**执行时**的快照（自动合并中间帧）。`writeJsonAtomic` 是「临时文件 + rename」，同一文件并发写的落地顺序不保证——起步时的 `running` 压到终态后面落盘，重启对账就会把一条已完成的任务读成「上次还在跑」。关服时 `dispose()` 会把这些队列等完再返回。
 - **目录单源**：`bgTasksDir(dataDir) = <dataDir>/bg-tasks`。`server/job-runner.ts`（旧 `JobRegistry`）**已删除**，`<dataDir>/jobs` 这个落点不再产生：`bash({background:true})`、`bg_task` 工具、`npm run` 脚本、顶栏面板、`BgServerTracker` 的 job 行全部读同一份真值与同一个目录。守卫：`tests/unit/bg-tasks-wiring.test.ts`（`server/job-runner.ts` 不存在、全仓无人 import 它、`server/` 里不许再拼 `join(..., "jobs")`）。
-- **一个 dataDir 一份真值，客户端只是视图**：`backgroundTaskHost(dataDir)` 是进程单例（boot 建、shutdown `dispose()`），`ClientJobs` 按 `clientId` 过滤读/停（写入口自动盖章）。为什么不能像旧实现那样「每客户端一份注册表」——新注册表构造时会对目录做重启对账，两份实例会把对方**正在跑**的任务对成 `failed`，清理时还会删掉别人的文件。视图的 `dispose()` 是空操作：断线不能把别人的任务连根拔掉。
+- **一个 dataDir 一份真值，客户端只是视图**：`backgroundTaskHost(dataDir)` 按目录一份（boot 建、shutdown `dispose()` 一次收全部；同目录重复调用返回同一份，不同目录各一份——`--data-dir` 与测试的临时目录天然是不同任务），`ClientJobs` 按 `clientId` 过滤读/停（写入口自动盖章）。为什么不能像旧实现那样「每客户端一份注册表」——新注册表构造时会对目录做重启对账，两份实例会把对方**正在跑**的任务对成 `failed`，清理时还会删掉别人的文件。视图的 `dispose()` 是空操作：断线不能把别人的任务连根拔掉。
+- **身份归一后才比较**（`ClientJobs` 的 `canonicalize`）：孤儿运行时过户换掉 `clientId` 时，任务身上的 `clientId` 还是老 id —— 只做字符串相等就会「过户前起的那批任务在面板上凭空消失、停止也当不存在」，而终态通知却仍能按 `resolveClientId` 找到新会话（一半对一半错最難查）。映射的单源在 `BackgroundTaskService.rebindClient` → `resolveClientId`，视图只问它；隔离口径不变（别人的 id 依然看不见）。
+- **面板装配单源**（`server/background-panel.ts`）：端口行（`bg-servers.ts`）+ job 行（`background-task-service.ts`）+ 插件行在**一处**装好，core 适配器与通用引擎席位只提供 sink（谁的帧出口 / 谁的 cwd / 谁的设置）。以前两条路径各写一遍 `new BgServerTracker({...})`，差别就是行为分叉（一条忘了 `flushSnapshot`、一条没有 30s 刷新定时器）。同一个理由，`core-background-adapter` 不再自建注册表、不再自己实现「起脚本 / 重启 / 停 job 行」：**工具面**（`startJob` / `runJobWithWait` / `getJobStatus` / `sendJobInput` / `killJob` / `listJobs`）走本客户端注册表视图，**人操作**一律转给宿主服务（notice、转录补写、面板刷新都在那边）。守卫：`tests/unit/bg-tasks-wiring.test.ts`（`BgServerTracker` 只许在 `background-panel.ts` 里 new、适配器禁 `new BgTaskRegistry`）。
+- **自动清理阈值单源**（`bg-servers.resolveCleanupThresholdMs`）：入参 > 设置项 `bgAutoCleanupMin` > 兜底 30 分钟。端口行与已结束的 job 行共用它，两条引擎路径也共用它（以前同一个式子抄了两遍，改一处忘一处就是「一个引擎会自动清理、另一个不会」）。
+- **增量读游标按消费者分**（`readNew(id, { consumer })`）：`bg_task(action:"status", incremental:true)` 把对话 id 作为消费者传下来，同一份日志被两个对话同时轮询时各读各的；共用一条游标就会互相偷输出（A 读过的，B 再也看不到）。
 - **终态只报告，不投递**：`onTerminal` 是挂点，真正喂给会话必须走 `server/conversation-delivery.ts` 的门 + `packages/keel/src/session-turns.ts` 的唯一出口（禁直连 `sendUserMessage` / `session.steer`）。
-- **红线遵守**：子进程只走 `server/spawn-child.ts`（异步 spawn + 一个 `stop()` 收整棵树，禁同步子进程）；metadata 只走 `packages/keel/src/versioned-doc.ts`（认不出版本/形状就拒写、不写回，`parseTaskMetadata` 返回 `null` 即 foreign）；定时器一律 1s `setInterval` + `unref`（不用远期 `setTimeout`）。终态保留上限默认 200 条，超出把最旧的连 metadata 带输出一起删（运行中的永远不动）。时间维度由面板「自动清理」负责：`pruneTerminalOlderThan(thresholdMs)` 按 `endTime`（缺省 `startTime`）批量过期终态记录，只触发一次 `onChange`。
+- **前台等待不是后台任务**（`ClientJobs.runJobWithWait`，唯一实现）：`bash({waitMs})` 的语义是「先前台跑，跑不完才转后台」。等待窗口内跑完的命令结果随那次工具调用返回 → 记录当场 `forget()`（记录 + 日志一起删、不发终态通知），面板/徽标/`maxRetained` 里都不该有一条「已完成」；只有真超时的才 `promote()` 成正式任务（此刻才进面板、退出才通知）。等待中的记录带 `foreground` 标记：不进 `list()/listAll()`、不发 `onProgress`、**不落 metadata**（重启后无需对账，老版本落下的 `foreground` 残骸由 `reconcile()` 丢弃），只有调用方失联时才由 `pruneTerminal()` 在 5 分钟宽限后兜底删除。等待窗口与中止两条路都钉住了：`waitMs` 在注册表边界夹到 `setTimeout` 上限（2^31-1，超了会被 Node 夹成 1ms，「先前台等一会儿」当场变成「立刻转后台」）；`signal` 进来就已是 `aborted` 时走中止分支，不允许在定时器初始化前读它（曾经的 `Cannot access 'timer' before initialization`）。**曾经的坑**：每条 `waitMs` 调用都留下一行终态记录，面板长期攒着上百条用户从没起过的「已完成」——自动清理只在阈值（默认关）后才删，看起来就是「从不清理」。
+- **红线遵守**：子进程只走 `server/spawn-child.ts`（异步 spawn + 一个 `stop()` 收整棵树，禁同步子进程）；metadata 只走 `packages/keel/src/versioned-doc.ts`（认不出版本/形状就拒写、不写回，`parseTaskMetadata` 返回 `null` 即 foreign）；定时器一律 1s `setInterval` + `unref`（不用远期 `setTimeout`）。终态保留上限默认 200 条，超出按**结束时间**把最旧的连 metadata 带输出一起删（运行中的永远不动；按开始时间淘汰会把长跑任务刚结束的日志立刻删掉）。时间维度由面板「自动清理」负责：`pruneTerminalOlderThan(thresholdMs)` 按 `endTime`（缺省 `startTime`）批量过期终态记录，只触发一次 `onChange`。
 
-验证：`tests/unit/bg-tasks-registry.test.ts`（终态留存 / 退出码真值 / 输出落盘 / 停止与超时口径 / `onTerminal` 一次 / metadata 版本拒写 / 重启对账 / 兼容壳形状）。
+验证：`tests/unit/bg-tasks-registry.test.ts`（终态留存 / 退出码真值 / 输出落盘 / 停止与超时口径 / `onTerminal` 一次 / metadata 版本拒写 / 重启对账 / 兼容壳形状 / **孙进程占住管道时仍按真退出码收场** / **已 abort 的 signal 不抛 TDZ** / **`waitMs` 超过 2^31 不失效** / **过户后视图仍看得见老 id 起的任务** / **增量读按消费者分游标** / **首屏输出不含抬头** / **不同 dataDir 各一份注册表**）、`tests/unit/bg-tasks-foreground-wait.test.ts`（窗口内跑完不留记录与文件 / 等待中不进面板 / 超时 promote 后才可见可通知 / 重启对账丢前台残骸）。
 
 ### 只停止 bash 命令（对话继续）
 
-bash 工具卡片运行中显示「停止」→ 发 `{ type: "abort_bash" }` → `ClientSession.abortBash()`。服务端用 **killable bash 工具**（`makeKillableBashTool`，经 `customTools` 按 name 覆盖 SDK 内置 bash）：执行时把自己的 AbortController 注册进客户端级 `bashKills` 集合，abort 只杀这些 controller → bash 子进程进程树被杀（工具抛 "Command aborted"，被 agent-loop 捕获成工具错误结果）→ **agent run 与对话继续**；与 SDK `session.abortBash()`（只对扩展 `executeBash` 路径有效，agent 工具路径无效）不同，这里对对话中的 bash 工具调用真实生效。
+bash 工具卡片运行中显示「停止」→ 发 `{ type: "abort_bash" }` → `ClientSession.abortBash()`。服务端用内核的 bash 工具（`packages/keel/src/adapters/tools/guarded.ts`，经 `customTools` 按 name 覆盖 SDK 内置 bash；中止句柄由同文件的 `withBashAbortHandle` 登记）：执行时把自己的 AbortController 注册进客户端级 `bashKills` 集合，abort 只杀这些 controller → bash 子进程进程树被杀（工具抛 "Command aborted"，被 agent-loop 捕获成工具错误结果）→ **agent run 与对话继续**；与 SDK `session.abortBash()`（只对扩展 `executeBash` 路径有效，agent 工具路径无效）不同，这里对对话中的 bash 工具调用真实生效。
 
 命令被中止时 SDK 会把**终止前已输出的内容拼接进工具错误结果**（AI 能看到输出 + "Command aborted"）；随后 `abortBash()` 再 `sendUserMessage` 注入「用户手动停止」提示，让 AI 明确知道是用户手动而非失败。
 

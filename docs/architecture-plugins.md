@@ -331,7 +331,7 @@ HTTP MCP 卡片的 OAuth 登录通过 `mcp_oauth_start {reqId,name,scope}` 发�
   给「没有视图 tab、但顶层代码必须一直跑」的插件用（常驻浮窗、提醒轮询、快捷键…）：
   这类插件的 bundle 可以没有 `export default { mount }`，顶层代码跑完就算加载成功；
   实现见 `web/src/plugin-loader.ts` 的 `preloaded` 集合（不进视图注册表，因此不产生 tab）
-- `renderers`（字符串数组）：该插件能渲染的 fenced-code 语言（`"mermaid"` 等），
+- `renderers`（字符串数组）：该插件能渲染的 fenced-code 语言（如 `"plantuml"`；宿主内建语言不允许认领），
   与 `client/entry.mjs` 的 `default.renderers[lang]` 一一对应
 - `chatDecorations`（数组）：聊天正文装饰规则（`{ id?, pattern, flags?, style?: { color? / backgroundColor? / fontWeight? } }`），
   样式值可写成 `{ "setting": "<settingsSchema 的 key>" }` 让用户改；需要 `permissions` 含 `decorate`，

@@ -130,7 +130,7 @@
 
 - **单源**：`server/terminal-query.ts` 一处定义「查询请求」「回话形态」「ConPTY DA1 应答」。`TERMINAL_QUERY_RESPONSE_RE` / `isTerminalQueryResponse` 由 `terminals.ts` 再导出（判断「这段输入不是人敲的」用，不计入 `used`）。
 - **谁回答 ConPTY 的 DA1**：服务端。`registerPty` 的 `pty.onData` 在 `conptyHandshake === false` 期间用 `splitConptyDa1` 把 DA1 从输出里摘掉（含被切在两个 chunk 中间的半截前缀），并立刻 `pty.write("\x1b[?1;2c")` 回一次（与 xterm.js 的应答一致）。这条查询不再下发给任何界面：既不依赖浏览器此刻是否挂着 xterm，也不会因为「回放 + 实时流各回一次」而多出一句。只对本地 ConPTY 生效（远程虚拟 PTY / POSIX 无此握手）。
-- **历史回放只负责画**：`TerminalManager.attach()` / `replay()` 下发的是 `stripTerminalQueryRequests(entry.output)`，`web/src/terminal-bridge.ts` 的 reset 帧同样先剥再写。实时流保持原样——查询必须送到终端，否则没人回话。`server/bash-tool` 的 `read()` 仍返回原始历史（agent 看的是真实输出）。
+- **历史回放只负责画**：`TerminalManager.attach()` / `replay()` 下发的是 `stripTerminalQueryRequests(entry.output)`，`web/src/terminal-bridge.ts` 的 reset 帧同样先剥再写。实时流保持原样——查询必须送到终端，否则没人回话。`server/terminals.ts` 的 `read()` 仍返回原始历史（agent 看的是真实输出）。
 - **回归测试**：`tests/unit/terminal-query.test.ts`（剥查/切包/replay 与 attach 帧）、`tests/unit/terminal-bridge.test.ts`（实时原样、reset 剥查）。
 
 ## node-pty × Node `--watch` 兼容自愈
@@ -180,6 +180,14 @@
 防骚扰设计：①用户手开的终端永不参与（只有工具包装层调 noteAgentActivity，浏览器路径不调）；②一次性——触发后解除武装，agent 再次触碰才重新计时；③纪元内任何输出/输入都重置倒计时；④退出/关闭即拆钟。提醒文案本身就是自包含的 steer 消息（含终端的 id、最近输出、建议的 read/input/key/close 动作），它已告知模型该怎么做；全局终端引导段已下线，不再另占系统提示词。回归：`tests/terminal-idle-test.mjs`（直接实例化 TerminalManager + 小阈值，零 token 不起 server；win32 未验证）。
 
 ## 终端接管 bash（terminal-backed bash）
+
+> **现状（0.133+，读下面几段前先看这条）**：bash 只有一条实现 —— 内核的
+> `packages/keel/src/adapters/tools/guarded.ts`（SDK `createBashToolDefinition` + 审批/插件守卫 +
+> `bashKills` 中止句柄 + 后台任务面）。`makeAdaptiveBashTool` / `makeKillableBashTool` /
+> `makeTerminalBashTool` 与 `server/bash-tool.ts` 已删除（它们在生产依赖图里 0 处 import，只被单测养着）；
+> 因此 `terminalBash` / `terminalBashIdleMs` / `terminalBashMaxForegroundMs` 三个设置目前**没有消费者**，
+> `persist` / `head` / `tail` 也只是仍在 schema 里的历史参数（不生效）。下面几段留作历史设计说明，
+> 要重新接终端接管请先建新的单源实现，别再复活那份死分流。
 
 bash 工具始终覆盖 SDK 内置 bash，并按设置开关 `terminalBash`（默认关）在两种实现间**动态分流**（agent-service 的 `makeAdaptiveBashTool`）：
 
@@ -252,7 +260,7 @@ macOS 下若服务由 launchd 拉起（`process.ppid === 1`，LaunchAgent/孤儿
 
 `terminals.ts` 的 `resolveShell()` 每次创建终端时解析，优先 bash——`KEEL_SHELL` 显式 → `$SHELL` → Git Bash（ProgramFiles）→ busybox 兜底（`~/.pi-web/bin/bash.exe`，`ensure-bash.ts` 无 Git Bash 时自动下载 busybox-w32）→ `$COMSPEC` → powershell。与 SDK bash 工具（Git Bash / PATH 上的 bash）保持一致，避免 PowerShell/bash 混用挂死。
 
-bash 工具本身与 pi CLI 同源：`server/bash-tool.ts` 把 `settings.json` 的 `shellPath`（全局 agent 目录 + 项目 `.pi/settings.json`，`SettingsManager.getShellPath()`）透传给 `createLocalBashOperations`，缺失时才是上面那套 Git Bash / PATH 探测（issue #866）。终端面板不读该配置——它只认 `KEEL_SHELL`，两者的差异是故意的：终端是给用户看一眼的可见 shell，bash 工具要跟 CLI 行为对齐。
+bash 工具本身与 pi CLI 同源：`packages/keel/src/adapters/tools/bash-shell.ts` 把 `settings.json` 的 `shellPath`（全局 agent 目录 + 项目 `.pi/settings.json`，`SettingsManager.getShellPath()`）透传给 `createLocalBashOperations`，缺失时才是上面那套 Git Bash / PATH 探测（issue #866）。终端面板不读该配置——它只认 `KEEL_SHELL`，两者的差异是故意的：终端是给用户看一眼的可见 shell，bash 工具要跟 CLI 行为对齐。
 
 ### node / npm 的 PATH 补齐（后台任务 127 的真正原因）
 

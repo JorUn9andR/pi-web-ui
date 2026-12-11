@@ -67,9 +67,31 @@ React + Capacitor 手机客户端、Hub 账号隔离推送与设备切换见 [`m
 
 **「打开」不是「编辑」**：`ConversationSummary.modified` 只由 `ConversationMeta.lastEditedAt` 出（`beginTurn` / `endTurn` / 带时间的改名），物化时刻不算 —— 点开一条已关闭的会话不会把它顶到最上面。`ConversationMeta.lastActiveAt` 是另一回事（驻留位 / 腾位 / 别处排序的判据），它由 `createdAt` 播种、物化即算活跃，**不能**拿来当修改时间（拿它当就是「打开历史会话 = 刚编辑过」，一打开就置顶）。流式输出、工具调用、子代理创建/结束、后台通知、问卷、错误、常驻标记、打开/切换会话都不带编辑时间。只有用户成功发送消息（含插队、排队与附件消息）才额外把对应会话提升到顶部。
 
+**排序身份也只走 `session-identity.ts`**：`conversation-order` 的别名表由 `sessionIdentityKeys` 映射到历史命名空间（`conv:`→`conversation:`、`sid:`→`session:`、`file:` 不变），不再自己写一份键规则——私有键表在「裸 token 当 path」（universal）与「从规范文件名推导 uuid」上与单源分叉，表现就是同一条会话在运行/历史两种表示下各排一个位置。占位 `sessionId`（引擎先拿对话 id 当 sessionId）不当身份，不落盘。跨端行去重同理只认 `file:`/`sid:`（`conv:` 是持有方内部编号，不同客户端会撞号），路径先归一化再比。
+
+**排序作用域只有一个**：`("all", 项目 cwd)`。左栏按项目混排所有引擎，读的就是这一个；同一个发送再往 `(engine, cwd)` 写一份没有任何渲染方读，只会把持久化表的 512 名额翻倍。断言也走同一条口径（`use-chat-conversation-order` 用 `all` 读）。
+
 界面 `appSend` 为 prompt 附带只在前端传递的 `userInitiated` 上下文；`useChat.send` 在 WebSocket 发送成功后更新顺序，插件直接调用发送器或显式关闭该上下文时不置顶，空白或未连接发送也不置顶。原生 CLI 只消费 `native_cli_prompt_submitted` 窄事件（Claude/Codex `UserPromptSubmit`、Pi `input(source=interactive)`），按 session 与 eventId 去重；终端输出、普通按键、粘贴和 working 状态都不能替代用户提交信号。
 
-会话 ID、sessionId 与文件路径关联到同一位置，保证活动/历史表示切换、重新打开或过户后保留顺序。子代理保持父子树（含工作树子代理），向子代理直接发送消息时整体提升所属父树。置顶顺序通过 `/api/conversation-order` 持久化到本地 `client-state.json`（`ClientStateStore.getConversationOrder` / `mergeConversationOrder`），页面内存与 `sessionStorage` 仅作辅助缓存；项目排位见「项目（工作区）排序」。
+会话 ID、sessionId 与文件路径关联到同一位置，保证活动/历史表示切换、重新打开或过户后保留顺序。子代理保持父子树（含工作树子代理），向子代理直接发送消息时整体提升所属父树。置顶顺序通过 `/api/conversation-order` 持久化到本地 `client-state.json`（`ClientStateStore.getConversationOrder` / `mergeConversationOrder`），页面内存与 `sessionStorage` 仅作辅助缓存；项目排位见「项目（工作区）排序」。排序的写入**只发生在事件里**：`promote` 立刻落盘，渲染期 `remember()` 学到的别名只打脏标记，由 debounce 出口 `persistSessionCacheIfDirty()` 一次性写回（`buildProjectTreeModel` 在 `useMemo` 里跑，读路径带同步 IO 就是「渲染被丢弃也会改状态」）。
+
+**历史列表出口的唯一语义：空帧是权威答案，读不到 ≠ 没有**（`packages/keel/src/domains/history/list.ts`★ · `frame.ts`★ · `app/host-frames.ts`）。`scanHistory` 用 `skipped` 区分「目录没读到」（权限 / 挂载抖动 / 目录被删 / 根解析错）与「真没有历史」：`refreshSessions` 遇到 `skipped` **一个字都不发**（客户端按超时/重试处理），并且调用方不得 `noteSentHistoryFiles([])` —— 那会把已落盘的对话判回 `open`，与历史行同时出现。`skipped` 的消费者只有这两个出口，别在别处再判一次。
+
+**行归属的输入事实也必须单源**：`conversationRowKind` 的 `hasHistoryRow` 是**「这一帧真发过历史行」**，不是「该有历史行」。pi 侧是 `hasSentHistoryRow`（`session-surface.ts`），universal 侧是 `SentHistoryRows`（`server/universal/history-rows.ts`★，与 `limit` 截断在同一个函数里产出）。拿「该发」当判据就会在分页边界上出现「裁决为 history、历史行却没发」→ 对话在左栏整行消失（回归：`tests/unit/universal-session-list.test.ts`）。
+
+**客户端只决定 `hasHistoryRow` 这一个输入，归属仍只由 `conversationRowKind` 裁定**（`web/src/features/sidebar/project-tree.ts` 的 `ownsOpenRow`）：有 `rowKind` 就听引擎的；旧服务端没有它时，客户端补的事实是「手上到底有没有这条历史行」（`getDiskIndex().has(c)`），**不是**「有没有 `sessionFile`」。两支都必须 fail-open——「宁可多一行，也不让对话凭空消失」；判据也**不许按项目里别的行是否存在 `rowKind` 切换**（那样同一份对话在一个项目里出运行行、在另一个项目里整行消失）。历史帧没到 / 失败 / `skipped` 时仍然要出行（回归：`tests/unit/left-panel-row-kind.test.ts`）。
+
+**左栏行状态（角标 / 高亮 / 未读抑制）只有一个判定**：`web/src/features/sidebar/row-status.ts`★ 的 `rowStatusOf` / `rowIsActive`。三种行族（运行中对话 / 历史会话 / 跨端 elsewhere）只负责**采集事实**（`streaming` / `completionPending` / `question` / `error` / `cliRunning` / `unread`），优先级只排一次：切换 → 问卷 → 输出（含 CLI 在跑）→ 错误 → 运行（排队/收尾）→ 未读。别在行组件里另写 `? :` 链：以前三份优先级表让同一份会话在运行/历史两种表示下拿到不同图标（`completionPending` 一族转圈、另一族脉冲），切一次表示就跳一下。因此 `HistoryRunningInfo` 也不再把它折进 `isStreaming`——那是两种事实，折起来两族行就必然分叉（回归：`tests/unit/sidebar-row-status.test.ts`、`tests/unit/left-panel-history-running.test.ts`，后者直接 import 真实构建器，别再抄一份索引逻辑）。
+
+**历史根按转录自己归属的 cwd 记**（`app/history-roots.ts`★）：`rootFor()` 里 learned 优先且一次写入永久生效，所以 `noteSessionFile` 的第二个参数必须是转录头 / CLI 进程的 cwd（`ownerCwdOf` 解析出来的那个），不是「当前打开的项目」—— 记错项目等于把那个项目的历史列表永久改成刷别人的目录。
+
+**扁平会话根（`PI_CODING_AGENT_SESSION_DIR`）= 所有项目共用一个目录**：`HistoryRoots.resolveFor(targetCwd)` 一次给出 `{ root, matchCwd }`（learned → 扁平根下的分项目子目录 → 扁平根本体 → SDK 推导目录），帧出口 / 搜索 / **按项目删除**全部只走这一个出口。选了共用目录就必须带 `matchCwd`（`scanHistory` 按转录头的 `cwd` 过滤，头里没写 cwd 的条目丢弃）：不带的后果不是少一行，而是「删整个项目」把别人的转录删了。`limit` 与 `hasMore` 都算在过滤之后（`ScanHistoryResult.total`）。
+
+**同一项目的扫盘有代次**（`ClientRuntime.beginSessionScan` / `shouldDeliverSessionFrame` / `noteSessionFrameDelivered`）：回合收尾的补推与用户展开触发的 `list_sessions` 可能并发，旧扫描后到的帧不能覆盖新帧（行集合 / 标题 / 条数会跟着早晚抖）。规则是「已有更新的代次发过帧，旧代次就丢」；被丢的轮次不得清「已下发」记忆（否则已落盘对话被判回 `open`）。
+
+**持久化索引只接受「全集合」帧**：`syncEngineSessions(engine, cwd, rows, { complete })`，`complete` 缺省 true；带 `hasMore` 的一页只能 upsert，不能删——分页的帧无法证明「其余不存在」，拿它当全集会把预热缓存永久削到一页。
+
+**在飞请求记账**（`web/src/use-session-list-requests.ts`★）：主键是**项目**（`sessions` 帧不带请求号，一条响应只能按「这个项目有了新答案」结账），不变量只有两条：表里有条目 ⇒ 一定有一颗定时器在走（`send` 失败时不动上一轮的账，否则 `pending` 永久卡住、`显示更多` 永久 disabled）；迟到的答案同样清失败标记。预热帧（`partial`）不是回执，但允许把 20 秒窗口顺延一次（整份扫描在它之后才开始）。断线复位会清掉「已请求」记忆，**请求 effect 必须把 `connectionEpoch` 写进依赖**，否则「清掉记忆」换不来「重新请求」，左栏会停在残缺列表上直到某个 dep 偶然变化（回归：`tests/unit/left-panel-session-loading.test.ts` 的重连用例）。
 
 **一份转录只允许一个持有者（issue #1040）**：`ConversationRegistry`（`packages/keel/src/kernel/conversation/registry.ts`★）的 `sessionFile → 对话 id` 索引是单槽映射，`add()` 遇到「同一份转录已由一条**活着**的对话（`acceptsTurns`）持有」时 fail-closed 抛错，不再静默摘掉旧对话的 `sessionFile` —— 那会留下「一行空壳 + 一行顶着默认标题的副本」，用户看到的就是一条对话裂成几条。要重开的路径先 `bySessionFile()` 复用：`switchSession` 的 `openTarget` 既查复用，又按转录路径记一份**在飞表**（查空 → 读 header 的 await 窗口里，第二个请求等第一个落定再复用）；连接期恢复最近会话同样先查。`bindSessionFile` 仍返回被顶掉的对话 id，`onSessionFile`（会话实体报回转录路径）据此发 warning，而不是无声无息。回归：`tests/unit/core-domain-sessions-open-inflight.test.ts`、`tests/unit/core-kernel-conversation.test.ts`。
 
@@ -134,9 +156,15 @@ React + Capacitor 手机客户端、Hub 账号隔离推送与设备切换见 [`m
 
 本地对话、历史会话与“另一处”对话运行完成后，尚未查看时统一在行尾显示蓝色对勾；查看后清除该标记。所有会话状态图标（加载/运行转圈、等待问题、错误、未查看对勾）通过 `ConversationRowIndicator` 共用最右侧 14px 槽位，位于类别/预设徽标之后；显示状态图标时隐藏时间，没有状态图标时才显示时间。
 
+**未读只有一个判据、一个来源**：`unread-conversations.ts` 的 `matchesUnreadKeys`（store 内部与侧栏 `isRowUnread` 都调它，别在组件里另写 trim/lower 规则）；`LeftPanel` 直接订阅 store（`useUnreadConversationKeys`），不再接受「外部传一整份键集」的覆盖入口（App 曾把同一份 store 转发一次，等于两个答案）。清除按**任意一个键**生效，并顺着共享键扩散到同一条会话的所有记录（运行态 id 与历史 path 会各建一条）：只清「后写入的那条」会让另一条从此没有清除入口，蓝点卡到 7 天过期。7 天淘汰在每次变更时也跑一遍（不只模块加载时）。删除会话 / 删除项目时在动作层（`actions/send.ts`）同步清掉对应条目——删掉的行不会再出现，留着就是永久残留。
+
+**左右两族行必须同口径**：`ConversationRow`（对话/运行）与 `HistorySessionRow`（历史）共用 `data-session-key` 与 `data-row-kind`，FLIP（`use-scroll-flip.ts`）只读这两个属性 —— 不用 DOM 祖先反推行类型；量位置用**容器内容坐标**（`rect.top - 容器 top + scrollTop`），否则侧栏一滚动就把滚动量混进位移。运行行要取历史行那份 `modified` 时查 `buildProjectTreeModel` 一次建好的 `SessionIdentityIndex`（不在行里对 `sessions` 做 `find()`：那是 O(n·m) 且另写一套身份比较）。改名态只挡**正在改名的那一行**（全局单值当模式位会让所有历史行点不动）；`commitRename` 发不出去就不做乐观覆盖。行尾状态角标的**渲染**只有一处（`RowStatusIndicator`：切换中 / 等回答 / 流式 / 错误 / 完成待看 / 未读），各行只声明「按自己的事实该显示哪一种」——以前两族行各写一份 `<span className="status-*">`，类名、标题与顺序必然漂移（历史行曾少一个完成待看的脉冲态）。
+
+项目/会话的持久 UI 状态都有上界：`lp-expanded-projects`、`lp-visible-counts`、`lp-collapse-subagents` 只增不删（项目删除后 key 残留），「曾经展开过」的挂载记忆只保留最近 `LP_KEEP_MOUNTED_PROJECTS` 个（收起动画要子行还挂着，但不能永久挂着）。
+
 刷新时会先恢复项目及展开状态，再建立连接。`LeftPanel` 只在 `ready` 且 `status === "open"` 后请求已展开项目的历史会话，且只有 `panelSend` 成功才登记已请求与加载状态；断线时清除请求记录，重连后自动补发。手动展开与自动恢复共用请求记录，避免重复请求。服务端返回空数组 `[]` 同样表示加载完成，应自动显示“暂无历史会话”，无需点击项目。
 
-**历史列表只有一个来源：前端按项目 `list_sessions`（issue #1132）**。活动项目也在这条路径上——它和别的项目一样带 `path`、带条数、有在飞 / 20 秒超时 / 重试芯片；`LeftPanel` 只负责 `list_projects`，历史请求一律走 `useProjectTree` 的 `requestSessions`（`web/src/use-session-list-requests.ts`）。连接期服务端那一次 `refreshSessions()` 推送只是**首屏优化**，不是答案的必达通道：以前活动项目被排除在补发之外，那一帧少一条 / 空一条 / 归属到别的 cwd，左栏就永久停在「只剩当前开着的那一条」，只能靠点「新建对话」触发重扫才恢复。同理，一帧 `sessions` 必须是**真扫描过该项目会话目录**的结果：`HistoryRoots.rootFor()` 解析不出目录时 `pushSessionsFor` 干脆不发帧（未知 ≠ 空；空帧是权威答案，会清掉已渲染的行）；持久化索引那一帧降级为**预热缓存**（`sessions.partial: true`）：它只覆盖「跑过的引擎」，客户端拿它只填空、不缩小已渲染的行、也不当作「已答复」（`projectSessionsPartial`），所以等待与重试不会被一份不全的答案终止。同一项目的重复请求按「条数相同」判重，翻页（要得更多）必须放行。验证：`tests/unit/session-list-refresh.test.ts`、`tests/unit/left-panel-session-loading.test.ts`、`tests/unit/left-panel-session-refresh.test.ts`、`tests/unit/left-panel-stage-d.test.ts`、`tests/unit/unified-sessions.test.ts`。
+**历史列表只有一个来源：前端按项目 `list_sessions`（issue #1132）**。活动项目也在这条路径上——它和别的项目一样带 `path`、带条数、有在飞 / 20 秒超时 / 重试芯片；`LeftPanel` 只负责 `list_projects`，历史请求一律走 `useProjectTree` 的 `requestSessions`（`web/src/use-session-list-requests.ts`）。连接期服务端那一次 `refreshSessions()` 推送只是**首屏优化**，不是答案的必达通道：以前活动项目被排除在补发之外，那一帧少一条 / 空一条 / 归属到别的 cwd，左栏就永久停在「只剩当前开着的那一条」，只能靠点「新建对话」触发重扫才恢复。同理，一帧 `sessions` 必须是**真扫描过该项目会话目录**的结果：`HistoryRoots.rootFor()` 解析不出目录时 `pushSessionsFor` 干脆不发帧（未知 ≠ 空；空帧是权威答案，会清掉已渲染的行）；持久化索引那一帧降级为**预热缓存**（`sessions.partial: true`）：它只覆盖「跑过的引擎」，客户端拿它只填空、不缩小已渲染的行、也不当作「已答复」（`projectSessionsPartial`），所以等待与重试不会被一份不全的答案终止。同一项目的重复请求按「条数相同」判重，翻页（要得更多）必须放行。验证：`tests/unit/session-list-refresh.test.ts`、`tests/unit/session-list-skipped.test.ts`（读不到目录不发空帧）、`tests/unit/session-list-requests.test.ts`（fake timers：`send` 失败不动上一轮的账）、`tests/unit/left-panel-session-loading.test.ts`、`tests/unit/left-panel-session-refresh.test.ts`、`tests/unit/left-panel-stage-d.test.ts`、`tests/unit/unified-sessions.test.ts`、`tests/unit/universal-session-list.test.ts`（rowKind 只认已发出的历史行）、`tests/unit/unread-store-clear.test.ts`（按任意键清未读）。
 
 删除历史会话后同时刷新当前项目与记录所属项目的列表；所属项目从删除前捕获的运行对话或转录头确定，SSH 本机缓存路径还原为逻辑工作区 URI。列表失效会递增扫描代次并解除旧扫描的复用；失效前启动的扫描不能回写文件或列表缓存，其调用方沿用原项目与分页参数重读，避免旧 `sessions` 消息重新显示已删条目。扫描结束只清理自身仍持有的在途记录。验证：`tests/unit/native-cli-conversation.test.ts` 与 `tests/unit/session-cache-bounds.test.ts`。
 
@@ -214,7 +242,7 @@ pi 的 `schedule` 创建任务时单独持久化创建来源（稳定 SDK 会话
 - **正文永不裸露**：`Message.tsx` 对该 customType 走专属分支，渲染成「任务名 + id + 状态 + 输出文件」卡片；`<task-id>`/`<guidance>` 之类标签一个都不进 DOM（展开才显示 `summary`/`guidance` 原文）。解析失败（缺 `task-id` 等）时返回 `null`，原文照旧显示——宁可难看，不可假装看懂。
 - **「一条消息 → 条目」只有一个入口**：`bg-task-registry.ts` 的 `bgTaskEntriesFromMessage()`（先按形状读 `details.job` / `details.jobs`，再退回老插件的 `details.task` 与正文解析）。聊天卡与面板/底栏必须都走它 —— 曾经聊天卡自己调 `bgTaskFromMessage()`（只认插件快照与 `<background-task-notification>` XML 正文），而 keel 自己的终态通知正文是 `[Background job …]` + `details.job`，两样都认不出 → 卡片不渲染、正文里的 `Last output:`（20 行日志尾巴）原样摊在对话里。教训：判据是**载荷形状**，而「哪条消息是任务通知」的归一也只能有一份。两层分工写死：**形状分派只在 `bg-task-notification.ts`**，`bg-task-registry.ts` 只决定哪份载荷/正文进入派生。守卫：`tests/unit/bg-task-notification-card.test.ts` 扫 `web/src` 全部源码 —— 除这两个模块外任何文件出现 `bgTaskEntriesFromDetails(` / `bgTaskEntriesFromNotice(` / `bgTaskFromJobRow(` / `bgTaskFromSnapshot(` / `parseBgTaskNotification(` 即红（等于又长出一套判据）。
 - **状态词表单源**：`bg-task-list.ts` 的 `normalizeBgTaskStatus` 同时认列表里的 `done`/`error`/`stopped` 与快照里的 `completed`/`failed`/`killed`；认不出的状态不当任务。
-- **底栏口径**：`host:tasks` 徽标 = 常驻服务（`bgServers`）+ 运行中的插件任务 + **未清除**的终态任务。运行中永远可见；终态要用户显式清除（逐条 × 或「清除已结束」）才从列表与徽标消失，与插件终端的 `/bg-clear` 同语义。清除记录按对话存在 `pi-web-ui:bg-tasks-cleared:<conversationId>`（单对话上限 200 条），不进服务端设置、不进协议。
+- **底栏口径**：`host:tasks` 徽标 = 常驻服务（`bgServers`）+ 运行中的插件任务 + **未清除**的终态任务。运行中永远可见；终态要用户显式清除（逐条 × 或「清除已结束」）才从列表与徽标消失，与插件终端的 `/bg-clear` 同语义。清除记录按对话存在 `pi-web-ui:bg-tasks-cleared:<conversationId>`（单对话上限 200 条），不进服务端设置、不进协议。**`bash({waitMs})` 在等待窗口内跑完的命令不算后台任务**：结果随那次工具调用返回，宿主不留记录也不发通知（详见 [`architecture-runtime.md`](architecture-runtime.md#后台任务注册表serverbg-tasks改造自-pi-background-tasks)），所以徽标里不会出现用户从没起过的「已完成」。
 - **后到者赢**：同一 `task-id` 后发生的证据覆盖先发生的（`bg_run` 的 running → 终态通知），所以运行中到终态的状态切换不需要任何额外状态机。
 
 验证：`tests/unit/bg-task-notification.test.ts`（正文解析 / 快照归一 / 派生与清除语义）、`tests/unit/bg-task-notification-card.test.ts`（卡片渲染且原始标签不漏到界面）、`tests/unit/bg-tasks-modal-chat.test.ts`（面板里的运行中/终态、逐条与批量清除、空态）。
@@ -257,6 +285,7 @@ pi 的 `schedule` 创建任务时单独持久化创建来源（稳定 SDK 会话
 - 缓存按会话 id 存 localStorage（`keel.recap.cache.v1`），带生成时的 `revision`（`stats.totalMessages`）；与当前值不同即显示「待更新」，切回会话先出缓存再补生成。空会话（`revision <= 0`）不渲染这一行，也不发注定 404 的请求；服务端同样在 0 轮对话时直接 404。
 - 展开态与开关/模型同住一份设置（`expanded`），组件重挂载不会丢；关掉开关时顺手清空本机缓存。生成中点击整行不会重复触发刷新。
 - 布局单源：`RecapBar` 是 ChatInput 里的第一条流内行（`.recap-slot`），高度由 `use-composer-resize.ts` 与附件行/快捷短语行一起量进 `--quick-row-h`，再由它算 `--composer-strip`。**不要再加 goalbar 式独立 slot**：那会为 `.messages-wrap` / `.scroll-bottom` 再造一套 `:has()` 特例。
+- **输入框量身高不许动正文（issue #1152）**：改高度要把 `textarea` 临时打回 `height:auto`，那一瞬间输入框会比最终矮一截、消息区可视区随之变高，浏览器会把贴底的 `scrollTop` 夹回去几像素。所以量完只许调一次 `noteComposerResize()`（`web/src/transcript-viewport.ts` 的登记口），由 `use-chat-scroll` 按自己的贴底状态决定：贴底就 `pinToBottom()`（顺带抹平夹掉的那几像素），不贴底一个像素不动——用户正翻在上面读历史。输入框**无权**去 `querySelector(".messages")` 写 `scrollTop`：那等于替用户宣告「他还在看底部」，每折一行就把正文往上拽一行，删字又拽回来，看起来就是「正文跳来跳去」。验证：`tests/unit/composer-height-adaptive.test.ts`（源码归口与唯一写入口）、`tests/unit/scroll-classify.test.ts`（`shouldFollowViewportShrink` 决策表）、`tests/e2e-pw/composer-scroll-anchor.spec.ts`（真实浏览器：翻着历史打字正文不动 / 贴底打字继续贴底）。
 - **进行中的上传也属于这条带子**：`attachmentProgress` 只作为附件行里的 pending 芯片出现（`ComposerAttachmentChips` 的 `pendingUploads`，虚线 + 细进度条），在原地从「准备中」变成成品芯片。禁把它另渲染成消息区的一行——那里没有输入区的 `--chat-inset` 水平内衬、也不计进 `--composer-strip`，粘贴图片时「image.png」会先贴聊天列左缘（侧栏收起时就是窗口最左），准备好后再瞬移到输入框上方。守卫：`tests/unit/composer-pending-upload-in-strip.test.ts`。
 - 手机端行高不变，热区用伪元素撑到 40px；展开卡是流内卡片（不做浮层，避免压住输入框上沿），每段最多 3 行。
 
