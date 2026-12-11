@@ -1,210 +1,77 @@
 import { describe, expect, it } from "vitest";
 import type { ConversationSummary, SessionSummary } from "../../server/protocol.js";
+import { buildRunningInfoBySession, type RowConv } from "../../web/src/features/sidebar/project-tree.js";
+import { rowIsActive, rowStatusOf } from "../../web/src/features/sidebar/row-status.js";
+import { normalizeSessionPathKey } from "../../web/src/path-key.js";
 
-function normalizeSessionPathKey(p?: string | null): string {
-	if (!p) return "";
-	return p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-}
+/**
+ * 历史会话行怎么从「运行中对话」拿到运行态。
+ *
+ * 这里**必须import真实实现**（`buildRunningInfoBySession`）：以前这个用例文件把
+ * 索引构建逻辑又抄了一份，于是它守的是副本——真实实现改了（比如把 `completionPending`
+ * 折进 `isStreaming`）它也照样绿，而左栏两族行显示不同角标的问题一个都没挡住。
+ */
 
-interface HistoryRunningInfo {
-	convId: string;
-	isStreaming: boolean;
-	hasQuestion: boolean;
-	hasError: boolean;
-	error?: string;
-}
+const conv = (input: Partial<ConversationSummary> & { id: string }): RowConv => ({
+	title: input.id,
+	cwd: "C:/proj",
+	messageCount: 1,
+	isStreaming: false,
+	isSubagent: false,
+	...input,
+});
 
-function buildRunningInfoMap(
-	runningConvs: (ConversationSummary & { elsewhere?: boolean })[],
-): Map<string, HistoryRunningInfo> {
-	const byId = new Map(runningConvs.map((c) => [c.id, c]));
-	const kids = new Map<string, typeof runningConvs>();
+const lookup = (index: ReturnType<typeof buildRunningInfoBySession>, session: SessionSummary) => index.get(session);
 
-	for (const c of runningConvs) {
-		if (c.parentId && byId.has(c.parentId)) {
-			const arr = kids.get(c.parentId) ?? [];
-			arr.push(c);
-			kids.set(c.parentId, arr);
-		}
-	}
-
-	const getDescendants = (id: string) => {
-		const res: typeof runningConvs = [];
-		const queue = [...(kids.get(id) ?? [])];
-		const visited = new Set<string>();
-		while (queue.length > 0) {
-			const item = queue.shift()!;
-			if (visited.has(item.id)) continue;
-			visited.add(item.id);
-			res.push(item);
-			const sub = kids.get(item.id);
-			if (sub) queue.push(...sub);
-		}
-		return res;
-	};
-
-	const map = new Map<string, HistoryRunningInfo>();
-
-	for (const c of runningConvs) {
-		const descendants = getDescendants(c.id);
-		const hasStreaming = descendants.some((d) => d.isStreaming || d.completionPending);
-		const hasQuestion = descendants.some((d) => Boolean(d.hasQuestion));
-		const hasError = descendants.some((d) => Boolean(d.error));
-
-		const isStreaming = Boolean(c.isStreaming || c.completionPending || hasStreaming);
-		const question = Boolean(c.hasQuestion || hasQuestion);
-		const err = Boolean(c.error || hasError);
-
-		const info: HistoryRunningInfo = {
-			convId: c.id,
-			isStreaming,
-			hasQuestion: question,
-			hasError: err,
-			error: c.error,
-		};
-
-		if (c.sessionFile) {
-			const normF = normalizeSessionPathKey(c.sessionFile);
-			map.set(`file:${normF}`, info);
-			const fn = normF.split("/").pop();
-			if (fn) map.set(`fn:${fn}`, info);
-		}
-		if (c.sessionId) {
-			map.set(`sid:${c.sessionId.trim().toLowerCase()}`, info);
-		}
-	}
-
-	return map;
-}
-
-describe("历史会话运行态与去重逻辑", () => {
+describe("历史会话行的运行态来源", () => {
 	it("跨平台路径能准确匹配（Windows 反斜杠 vs Linux 正斜杠与盘符大小写）", () => {
 		const sessionFileWin = "C:\\Users\\admin\\.pi-web-ui\\sessions\\session-1.jsonl";
 		const sessionFilePosix = "c:/users/admin/.pi-web-ui/sessions/session-1.jsonl";
+		const index = buildRunningInfoBySession([conv({ id: "c1", isStreaming: true, sessionFile: sessionFileWin })]);
 
-		const runningMap = buildRunningInfoMap([
-			{
-				id: "c1",
-				title: "主会话",
-				cwd: "C:/proj",
-				messageCount: 5,
-				isStreaming: true,
-				isSubagent: false,
-				sessionFile: sessionFileWin,
-			},
-		]);
-
-		const historySession: SessionSummary = {
-			path: sessionFilePosix,
-			firstMessage: "hello",
-			messageCount: 5,
-			modified: Date.now(),
-		};
-
-		const normP = normalizeSessionPathKey(historySession.path);
-		const matched = runningMap.get(`file:${normP}`);
+		const matched = lookup(index, { path: sessionFilePosix, firstMessage: "hi", messageCount: 5, modified: 1 });
 		expect(matched).toBeDefined();
 		expect(matched?.isStreaming).toBe(true);
-		expect(matched?.convId).toBe("c1");
+		expect(matched?.conv.id).toBe("c1");
 	});
 
-	it("后代子代理在 streaming 时，主历史会话行能感知到进行中状态", () => {
+	it("后代子代理在输出时，父会话的历史行能感知到进行中", () => {
 		const mainFile = "C:/sessions/main.jsonl";
-		const runningMap = buildRunningInfoMap([
-			{
-				id: "c-root",
-				title: "父会话",
-				cwd: "C:/proj",
-				messageCount: 3,
-				isStreaming: false,
-				isSubagent: false,
-				sessionFile: mainFile,
-			},
-			{
-				id: "c-sub-1",
-				title: "子代理",
-				cwd: "C:/proj",
-				messageCount: 1,
-				isStreaming: true,
-				isSubagent: true,
-				parentId: "c-root",
-			},
+		const index = buildRunningInfoBySession([
+			conv({ id: "c-root", sessionFile: mainFile }),
+			conv({ id: "c-sub-1", isSubagent: true, parentId: "c-root", isStreaming: true }),
 		]);
 
-		const matched = runningMap.get(`file:${normalizeSessionPathKey(mainFile)}`);
-		expect(matched).toBeDefined();
-		expect(matched?.isStreaming).toBe(true);
+		expect(lookup(index, { path: mainFile, firstMessage: "", messageCount: 1, modified: 1 })?.isStreaming).toBe(true);
 	});
 
-	it("后代子代理有问卷提问时，主历史会话行感知到 hasQuestion", () => {
+	it("后代子代理有问卷提问时，父会话的历史行感知到 hasQuestion", () => {
 		const mainFile = "C:/sessions/main.jsonl";
-		const runningMap = buildRunningInfoMap([
-			{
-				id: "c-root",
-				title: "父会话",
-				cwd: "C:/proj",
-				messageCount: 3,
-				isStreaming: false,
-				isSubagent: false,
-				sessionFile: mainFile,
-			},
-			{
-				id: "c-sub-1",
-				title: "子代理",
-				cwd: "C:/proj",
-				messageCount: 1,
-				isStreaming: false,
-				isSubagent: true,
-				parentId: "c-root",
-				hasQuestion: true,
-			},
+		const index = buildRunningInfoBySession([
+			conv({ id: "c-root", sessionFile: mainFile }),
+			conv({ id: "c-sub-1", isSubagent: true, parentId: "c-root", hasQuestion: true }),
 		]);
 
-		const matched = runningMap.get(`file:${normalizeSessionPathKey(mainFile)}`);
-		expect(matched).toBeDefined();
-		expect(matched?.hasQuestion).toBe(true);
+		expect(lookup(index, { path: mainFile, firstMessage: "", messageCount: 1, modified: 1 })?.hasQuestion).toBe(true);
 	});
 
-	it("在 tab 模式下不进行跨面板去重，历史列表中保留完整历史项", () => {
-		const convs: ConversationSummary[] = [
-			{
-				id: "c1",
-				title: "画布的详情",
-				cwd: "C:/proj",
-				messageCount: 172,
-				isStreaming: true,
-				isSubagent: false,
-				sessionFile: "C:/sessions/canvas.jsonl",
-			},
-		];
-		const sessions: SessionSummary[] = [
-			{
-				path: "C:/sessions/canvas.jsonl",
-				firstMessage: "hi",
-				messageCount: 172,
-				modified: Date.now(),
-			},
-			{
-				path: "C:/sessions/other.jsonl",
-				firstMessage: "test",
-				messageCount: 10,
-				modified: Date.now(),
-			},
-		];
+	it("「排队/收尾中」是独立事实，不折进 isStreaming（否则历史行显示转圈、运行行显示脉冲）", () => {
+		const mainFile = "C:/sessions/main.jsonl";
+		const index = buildRunningInfoBySession([conv({ id: "c1", completionPending: true, sessionFile: mainFile })]);
+		const info = lookup(index, { path: mainFile, firstMessage: "", messageCount: 1, modified: 1 });
 
-		const convTab: string = "stream";
-		const collapseConvs = false;
-		const activeRunningFiles =
-			convTab !== "split" || collapseConvs || convs.length === 0
-				? new Set<string>()
-				: new Set(convs.map((c) => normalizeSessionPathKey(c.sessionFile)));
+		expect(info?.isStreaming).toBe(false);
+		expect(info?.completionPending).toBe(true);
+		// 同一份事实在两族行里必须给出同一个角标。
+		const facts = { streaming: info?.isStreaming, completionPending: info?.completionPending };
+		expect(rowStatusOf(facts)).toBe("running");
+		expect(rowIsActive(facts)).toBe(true);
+	});
 
-		const filtered =
-			activeRunningFiles.size === 0
-				? sessions
-				: sessions.filter((s) => !activeRunningFiles.has(normalizeSessionPathKey(s.path)));
-
-		expect(filtered).toHaveLength(2);
-		expect(filtered[0].path).toBe("C:/sessions/canvas.jsonl");
+	it("同一份转录在运行/历史两种表示下身份一致（路径归一化只有一份）", () => {
+		const file = "C:/Sessions/Main.JSONL";
+		const index = buildRunningInfoBySession([conv({ id: "c1", sessionFile: file })]);
+		expect(index.has({ path: "c:/sessions/main.jsonl" })).toBe(true);
+		expect(normalizeSessionPathKey(file)).toBe("c:/sessions/main.jsonl");
 	});
 });

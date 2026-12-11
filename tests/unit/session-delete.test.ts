@@ -31,7 +31,7 @@ describe("session-delete", () => {
 			{
 				registry,
 				transport: () => ({ send: (m) => sent.push(m), isClosed: () => false }),
-				historyRoot: () => join(root, "sessions", "proj"),
+				historyScanFor: () => ({ root: join(root, "sessions", "proj") }),
 				historyState: () => new Map(),
 				switchSessionTo: async () => {},
 				createBlankConversation: () => {},
@@ -64,7 +64,7 @@ describe("session-delete", () => {
 			{
 				registry,
 				transport: () => ({ send: (m) => sent.push(m), isClosed: () => false }),
-				historyRoot: () => undefined,
+				historyScanFor: () => ({}),
 				historyState: () => new Map(),
 				switchSessionTo: async () => {},
 				createBlankConversation: () => {},
@@ -107,7 +107,7 @@ describe("session-delete", () => {
 			{
 				registry,
 				transport: () => ({ send: (m) => sent.push(m), isClosed: () => false }),
-				historyRoot: () => undefined,
+				historyScanFor: () => ({}),
 				historyState: () => new Map(),
 				switchSessionTo: async () => {},
 				createBlankConversation: () => {},
@@ -159,7 +159,7 @@ describe("session-delete", () => {
 			{
 				registry,
 				transport: () => ({ send: (m) => sent.push(m), isClosed: () => false }),
-				historyRootFor: () => join(root, "sessions", "proj"),
+				historyScanFor: () => ({ root: join(root, "sessions", "proj") }),
 				historyState: () => new Map(),
 				createBlankConversation: () => {
 					blankCreated = true;
@@ -207,7 +207,7 @@ describe("session-delete", () => {
 			{
 				registry,
 				transport: () => ({ send: (m) => sent.push(m), isClosed: () => false }),
-				historyRoot: () => undefined,
+				historyScanFor: () => ({}),
 				historyState: () => new Map(),
 				switchSessionTo: async () => {},
 				createBlankConversation: () => {},
@@ -250,7 +250,7 @@ describe("session-delete", () => {
 			{
 				registry,
 				transport: () => ({ send: (m) => sent.push(m), isClosed: () => false }),
-				historyRootFor: () => join(root, "sessions", "proj"),
+				historyScanFor: () => ({ root: join(root, "sessions", "proj") }),
 				historyState: () => new Map(),
 				createBlankConversation: () => {
 					blankCreated = true;
@@ -294,7 +294,7 @@ describe("session-delete", () => {
 			{
 				registry,
 				transport: () => ({ send: (m) => sent.push(m), isClosed: () => false }),
-				historyRoot: () => undefined,
+				historyScanFor: () => ({}),
 				historyState: () => new Map(),
 				switchSessionTo: async () => {},
 				createBlankConversation: () => {},

@@ -1,6 +1,10 @@
-import type { ButtonHTMLAttributes, ReactNode } from "react";
+import type { ButtonHTMLAttributes, MouseEvent as ReactMouseEvent, ReactNode } from "react";
+import { FiCheck } from "react-icons/fi";
 import { useT, type Translate } from "../../../i18n";
 import type { ConversationSummary } from "../../../types";
+import { formatModified } from "../model";
+import type { RowStatusKind } from "../row-status";
+import { HalfRingSpinner } from "../../../components/HalfRingSpinner";
 
 export function RowMain({
 	editing,
@@ -227,4 +231,65 @@ export function subagentVerdictBadge(c: ConversationSummary, t: Translate) {
 export function ConversationRowIndicator({ children, time }: { children: ReactNode; time?: string }) {
 	if (children) return <span className="conv-indicator-slot">{children}</span>;
 	return time ? <span className="conv-time">{time}</span> : null;
+}
+
+/**
+ * 行尾状态角标的唯一渲染出口。**优先级由 `../row-status.ts` 单源裁定**（`rowStatusOf`），
+ * 这里只认「最终该显示哪一种」——两族行各写一份 `<span className="status-*">` 时，
+ * 类名/标题/顺序一定会漂移（以前就有过：历史行少了完成待看的脉冲态）。
+ */
+export type { RowStatusKind };
+
+export function RowStatusIndicator({
+	kind,
+	time,
+	title,
+	questionClickable,
+	onQuestionClick,
+}: {
+	kind?: RowStatusKind;
+	/** 时间戳（毫秒）：只在没有状态图标时显示（`ConversationRowIndicator` 的既有口径）。 */
+	time?: number;
+	title?: string;
+	/** 问卷角标可点（跨端行「看一眼问题」）。 */
+	questionClickable?: boolean;
+	onQuestionClick?: (event: ReactMouseEvent<HTMLSpanElement>) => void;
+}) {
+	const t = useT();
+	const content = (() => {
+		switch (kind) {
+			case "switching":
+				return <HalfRingSpinner className="status-spinner-right" />;
+			case "question":
+				return (
+					<span
+						className={`status-question-right${questionClickable ? " clickable" : ""}`}
+						style={questionClickable ? { cursor: "pointer" } : undefined}
+						title={title ?? t("waitingQuestionBadge")}
+						onClick={onQuestionClick}
+					>
+						?
+					</span>
+				);
+			case "streaming":
+				return <div className="status-spinner-right" title={title ?? t("streaming")} />;
+			case "error":
+				return (
+					<span className="status-error-right" title={title ?? t("nativeCliSession.error")}>
+						!
+					</span>
+				);
+			case "running":
+				return <span className="status-pulse-right" title={title ?? t("tabRunning")} />;
+			case "unread":
+				return (
+					<span className="status-unread-right" title={title ?? t("completedUnreadTooltip")}>
+						<FiCheck size={13} strokeWidth={3} aria-hidden="true" />
+					</span>
+				);
+			default:
+				return null;
+		}
+	})();
+	return <ConversationRowIndicator time={time ? formatModified(time) : undefined}>{content}</ConversationRowIndicator>;
 }

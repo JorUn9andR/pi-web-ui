@@ -135,13 +135,11 @@ describe("page conversation order", () => {
 		const recent = { id: "recent", cwd: "/project", modified: 200 };
 		const parent = { id: "parent", cwd: "/project", modified: 100 };
 		const child = { id: "child", parentId: "parent", cwd: "/worktree", modified: 300 };
-		conversationOrder.sort(scope, [recent, parent, child], identity);
+		// 左栏只读项目作用域（`("all", 项目 cwd)`）：提升只落在这里，不另写一份 engine 作用域的账。
+		const projectScope = conversationOrderScope("all", "/project");
+		conversationOrder.sort(projectScope, [recent, parent, child], identity);
 		recordUserPrompt({ engine: "pi", cwd: "/worktree", conversationId: "child" }, [child, parent, recent]);
-		expect(ids(conversationOrder.sort(scope, [recent, parent], identity))).toEqual(["parent", "recent"]);
-		expect(ids(conversationOrder.sort(conversationOrderScope("all", "/project"), [recent, parent], identity))).toEqual([
-			"parent",
-			"recent",
-		]);
+		expect(ids(conversationOrder.sort(projectScope, [recent, parent], identity))).toEqual(["parent", "recent"]);
 	});
 
 	it("places a newly created or discovered conversation at the top by its modified time", () => {
@@ -254,5 +252,50 @@ describe("page conversation order", () => {
 		const exported = order.exportPersistentState();
 		expect(exported.entries.some(([k]) => k.includes("]:session:real-sess"))).toBe(true);
 		expect(exported.entries.some(([k]) => k.includes("]:file:/project/real.jsonl"))).toBe(true);
+	});
+
+	it("渲染期（sort/remember）学到的别名只打脏标记，不同步写 sessionStorage", () => {
+		const writes: string[] = [];
+		vi.stubGlobal("sessionStorage", {
+			getItem: () => null,
+			setItem: (key: string) => writes.push(key),
+			removeItem: () => {},
+		});
+		try {
+			const order = new ConversationOrder(() => {});
+			const pending = { id: "c-pending", sessionId: "c-pending" };
+			order.observe(scope, [pending], false);
+			order.promote(scope, pending, "prompt-1");
+			// 事件路径：立刻落盘（弹簧出口只负责把内存表写回去）。
+			expect(writes.length).toBe(1);
+
+			// 渲染期：历史帧到了，`file:` 别名是这一次才学到的（最常见的「发送时还没有转录路径」）。
+			order.sort(scope, [{ id: "c-pending", sessionId: "real", sessionFile: "/project/real.jsonl" }], identity);
+			expect(writes.length).toBe(1);
+
+			// debounce 出口才写，且新别名确实落盘了（不是“不写”而是“晚写”）。
+			order.persistSessionCacheIfDirty();
+			expect(writes.length).toBe(2);
+			expect(order.exportPersistentState().entries.some(([k]) => k.includes("]:file:/project/real.jsonl"))).toBe(true);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+});
+
+describe("排序身份走 session-identity 单源", () => {
+	it("universal 裸 token：引擎漏发 sessionId 时，运行行与历史行仍是同一个位置", () => {
+		const order = new ConversationOrder();
+		const universalScope = conversationOrderScope("all", "/w");
+		// 引擎只给 id（= 会话 id），path 也是同一个裸 token（universal 底座就是这种形态）。
+		const running = { id: "sess-token", modified: 100 };
+		const history = { path: "sess-token", modified: 100 };
+		order.sort(universalScope, [running], identity);
+		order.promote(universalScope, running);
+
+		// 同一份会话换成历史行表示：置顶必须跟着走（以前私有键表里 `conversation:` ≠ `file:`，会掉下去）。
+		const sorted = order.sort(universalScope, [history], identity);
+		expect(sorted[0]).toBe(history);
+		expect(order.key(universalScope, history)).toBe(order.key(universalScope, running));
 	});
 });

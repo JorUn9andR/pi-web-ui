@@ -184,8 +184,8 @@ describe("会话列表请求登记", () => {
 		// 空目录也是**权威答案**（`scanHistory` 的 `entries: []`），所以照常出帧；
 		// 解析不出目录才是「没答案」，那种情况不发帧（#1132）。
 		const root = mkdtempSync(join(tmpdir(), "keel-sessions-"));
-		vi.spyOn(runtime, "historyRoot").mockReturnValue(root);
-		vi.spyOn(runtime, "historyRootFor").mockReturnValue(root);
+		// 帧出口只认 `historyScanFor`（根 + 扁平根时的归属过滤同一个出口）。
+		vi.spyOn(runtime, "historyScanFor").mockReturnValue({ root });
 		const frames = buildClientFrames({
 			transport: transport.port,
 			stateStore: {
@@ -219,8 +219,7 @@ describe("会话列表请求登记", () => {
 			clock,
 			transport: transport.port,
 		});
-		vi.spyOn(runtime, "historyRoot").mockReturnValue(undefined);
-		vi.spyOn(runtime, "historyRootFor").mockReturnValue(undefined);
+		vi.spyOn(runtime, "historyScanFor").mockReturnValue({});
 		const frames = buildClientFrames({
 			transport: transport.port,
 			stateStore: { isSessionPinned: () => false, getDefaultModel: () => undefined } as never,
@@ -236,5 +235,29 @@ describe("会话列表请求登记", () => {
 
 		// 空帧是权威答案，客户端收到就会清掉已渲染的历史行；拿不到目录时闭嘴，让客户端的超时/重试兜住。
 		expect(transport.sent.filter((msg) => msg.type === "sessions")).toEqual([]);
+	});
+});
+
+describe("会话列表扫盘代次", () => {
+	it("更新的扫描把帧发出去之后，旧的帧必须丢弃（后到不能覆盖）", () => {
+		const { runtime } = makeRuntime();
+		const first = runtime.beginSessionScan("/work/a");
+		const second = runtime.beginSessionScan("/work/a");
+		expect([first, second]).toEqual([1, 2]);
+		// 还没有人发过帧：两轮都允许发（先跑完的先发）。
+		expect(runtime.shouldDeliverSessionFrame("/work/a", first)).toBe(true);
+		runtime.noteSessionFrameDelivered("/work/a", second);
+		// 新的一轮已经发出去了：旧轮后到时不能再覆盖行集合 / 标题 / 条数。
+		expect(runtime.shouldDeliverSessionFrame("/work/a", first)).toBe(false);
+		// 同一代可以重发（重试 / 二次补推）。
+		expect(runtime.shouldDeliverSessionFrame("/work/a", second)).toBe(true);
+	});
+
+	it("不同项目互不影响", () => {
+		const { runtime } = makeRuntime();
+		const a = runtime.beginSessionScan("/work/a");
+		const b = runtime.beginSessionScan("/work/b");
+		runtime.noteSessionFrameDelivered("/work/b", b);
+		expect(runtime.shouldDeliverSessionFrame("/work/a", a)).toBe(true);
 	});
 });

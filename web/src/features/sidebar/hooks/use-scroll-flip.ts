@@ -5,6 +5,7 @@ export function useScrollFlip(projectScrollRef: RefObject<HTMLDivElement | null>
 	const sessionPositionsRef = useRef<Map<string, { top: number; isRunning: boolean }>>(new Map());
 	const hydratedRef = useRef(false);
 
+	// 无依赖数组是故意的：这就是 FLIP 的「每帧量一次基线」。
 	useLayoutEffect(() => {
 		const container = projectScrollRef.current;
 		if (!container) return;
@@ -12,13 +13,18 @@ export function useScrollFlip(projectScrollRef: RefObject<HTMLDivElement | null>
 		const rows = container.querySelectorAll<HTMLElement>(".lp-row[data-session-key]");
 		const currentPositions = new Map<string, { top: number; isRunning: boolean; el: HTMLElement }>();
 		const prevPositions = sessionPositionsRef.current;
+		// 坐标系必须是**容器内容坐标**：用视口坐标时，侧栏一旦滚一下，滚动量就会混进 deltaY
+		// （行被错误平移 / 提升动画从错的位置开始）。
+		const containerBox = container.getBoundingClientRect();
+		const originTop = containerBox.top - container.scrollTop;
 
 		rows.forEach((row) => {
 			const key = row.getAttribute("data-session-key");
 			if (!key) return;
-			const isRunning = !row.closest(".lp-history-collapsible");
-			const rect = row.getBoundingClientRect();
-			currentPositions.set(key, { top: rect.top, isRunning, el: row });
+			// 行类型由行自己声明的 `data-row-kind` 决定，不再用 DOM 祖先（`.lp-history-collapsible`）
+			// 反推：那是布局实现，拿它当数据判据会让「行归属」多出第三个真相。
+			const isRunning = row.getAttribute("data-row-kind") === "conversation";
+			currentPositions.set(key, { top: row.getBoundingClientRect().top - originTop, isRunning, el: row });
 		});
 
 		// 首屏未就绪或刚从缓存水合到服务端首帧时跳过 FLIP，只记录基线位置

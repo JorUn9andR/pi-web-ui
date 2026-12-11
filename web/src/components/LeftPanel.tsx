@@ -27,7 +27,7 @@ import { type ConvRowItem } from "../conv-groups";
 import { useConversationOrderVersion } from "../conversation-order";
 import { ProjectPicker } from "./ProjectPicker.js";
 import { sessionLookupKeys } from "../session-identity";
-import { isPinnedRowVisible, isRowUnread, type LeftPanelProps } from "../features/sidebar/model";
+import { isPinnedRowVisible, isRowUnread, rowInlineEntries, type LeftPanelProps } from "../features/sidebar/model";
 import { useCollapsedSubagents } from "../features/sidebar/hooks/use-collapsed-state";
 
 export { isPinnedRowVisible };
@@ -48,7 +48,6 @@ export const LeftPanel = memo(function LeftPanel({
 	projectSessionsPartial,
 	engine,
 	connectionEpoch,
-	unreadConvKeys,
 	panelSend,
 	active,
 	collapsible,
@@ -62,8 +61,8 @@ export const LeftPanel = memo(function LeftPanel({
 	uiContextProject,
 	uiProjectsActions,
 	uiLeftProject,
-	uiRunningActions: _uiRunningActions,
-	uiHistoryActions: _uiHistoryActions,
+	uiRunningActions,
+	uiHistoryActions,
 	uiSections,
 	renderPluginSectionBody,
 	uiPluginRunning,
@@ -77,8 +76,9 @@ export const LeftPanel = memo(function LeftPanel({
 	onCreateCli,
 }: LeftPanelProps) {
 	const capabilities = useEngineCapabilities();
-	const storeUnreadKeys = useUnreadConversationKeys();
-	const effectiveUnreadKeys = unreadConvKeys ?? storeUnreadKeys;
+	// 未读的单一来源：store 自己（`useSyncExternalStore`）。不再接受外部整份覆盖，
+	// 否则「未读谁说了算」就有两个答案（App 曾把同一份 store 再转发一次）。
+	const effectiveUnreadKeys = useUnreadConversationKeys();
 
 	const checkUnread = useCallback(
 		(keys: { id?: string; sessionId?: string; sessionFile?: string; path?: string }) =>
@@ -259,12 +259,12 @@ export const LeftPanel = memo(function LeftPanel({
 		],
 	);
 	const runningRowEntries = useMemo(
-		() => [...(uiLeftSessions ?? []), ...(uiLeftRunning ?? [])],
-		[uiLeftSessions, uiLeftRunning],
+		() => rowInlineEntries(uiLeftSessions, uiLeftRunning, uiRunningActions),
+		[uiLeftSessions, uiLeftRunning, uiRunningActions],
 	);
 	const historyRowEntries = useMemo(
-		() => [...(uiLeftSessions ?? []), ...(uiLeftHistory ?? [])],
-		[uiLeftSessions, uiLeftHistory],
+		() => rowInlineEntries(uiLeftSessions, uiLeftHistory, uiHistoryActions),
+		[uiLeftSessions, uiLeftHistory, uiHistoryActions],
 	);
 
 	useEffect(() => {
@@ -330,9 +330,6 @@ export const LeftPanel = memo(function LeftPanel({
 			key={item.c.id}
 			item={item}
 			projectPath={projectPath}
-			currentCwd={currentCwd}
-			sessions={sessions}
-			projectSessions={projectSessions}
 			conversations={conversations}
 			sharedConversationOwner={sharedConversationOwner}
 			activeConversationId={activeConversationId}

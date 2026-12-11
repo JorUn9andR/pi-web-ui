@@ -23,16 +23,17 @@ describe("左栏行归属由引擎裁定", () => {
 		expect(source.includes("rowKind:"), `${file} 的对话摘要缺 rowKind`).toBe(true);
 	});
 
-	it("客户端只在兼容分支里保留启发式", () => {
+	it("客户端的兼容分支也走同一个 conversationRowKind（不另写启发式）", () => {
 		const panel = readFileSync(join(root, "web/src/features/sidebar/project-tree.ts"), "utf8");
+		// 有 `rowKind` 就听引擎的。
 		expect(panel.includes('c.rowKind !== "history"')).toBe(true);
-		expect(panel.includes("legacyOwnsRow")).toBe(true);
-		// 启发式只允许出现在 legacyOwnsRow 内部
-		const legacyAt = panel.indexOf("const legacyOwnsRow");
-		expect(legacyAt).toBeGreaterThan(0);
-		const body = panel.slice(legacyAt, panel.indexOf("};", legacyAt));
-		expect(body.includes("pinned || c.nativeCli")).toBe(true);
-		const before = panel.slice(0, legacyAt);
-		expect(before.includes("c.pinned || c.nativeCli")).toBe(false);
+		// 缺失时只允许给单源补一个输入（「手上到底有没有这条历史行」），归属仍由同一个函数裁定。
+		expect(panel.includes("conversationRowKind({")).toBe(true);
+		expect(panel.includes("hasHistoryRow: source.hasDiskRow(c)")).toBe(true);
+		expect(panel.includes("diskIndex.has(c)")).toBe(true);
+		// 客户端再也不许按字段自己猜：以前 `legacyOwnsRow` 里那一支会把「有 sessionFile」直接判给历史行，
+		// 历史帧没到时整行消失。
+		expect(panel.includes("legacyOwnsRow")).toBe(false);
+		expect(panel.includes("c.pinned || c.nativeCli")).toBe(false);
 	});
 });

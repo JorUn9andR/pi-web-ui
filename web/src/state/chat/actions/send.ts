@@ -4,6 +4,8 @@ import { notifySessionSwitch } from "../../../composer-bridge";
 import { recordUserPrompt } from "../../../conversation-order";
 import type { QuestionSource } from "../../../pending-question";
 import { attachIntentCwd, noteSent, type PendingCwd } from "../../../pending-workspace";
+import { clearConversationUnread } from "../../../unread-conversations";
+import { isSessionMatchingProject, normalizeSessionPathKey } from "../session-cache";
 import type { ClientMessage } from "../../../types";
 import type { NavigationOps } from "../navigation-ops/ops";
 import { clearCachedProject, markProjectRemoved, unmarkProjectRemoved } from "../project-removal";
@@ -98,9 +100,19 @@ export function sendClientMessage(deps: SendMessageDeps, msg: ClientMessage, con
 		notifySessionSwitch();
 	}
 	if (msg.type === "delete_session" && msg.path) {
+		// 删掉的会话不该再留未读（否则蓝点要等 7 天淘汰才消失）。
+		clearConversationUnread(msg.path);
 		dispatch({ type: "optimistic_delete_session", path: msg.path });
 	}
 	if (msg.type === "delete_project_sessions" && msg.path) {
+		// 项目内所有会话的未读一起清：这些行删除后不会再出现，留着就是永久残留。
+		const doomed = [
+			...currentChat.sessions,
+			...(currentChat.projectSessions?.[normalizeSessionPathKey(msg.path)] ?? []),
+		];
+		for (const session of doomed) {
+			if (isSessionMatchingProject(session, msg.path)) clearConversationUnread(session.path);
+		}
 		dispatch({ type: "optimistic_delete_project_sessions", cwd: msg.path });
 	}
 	if (msg.type === "remove_project" || msg.type === "destroy_sandbox") {

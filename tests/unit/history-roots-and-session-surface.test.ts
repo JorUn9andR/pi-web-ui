@@ -1,8 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { HistoryRoots } from "../../packages/keel/src/app/history-roots.js";
+import { createSessionEntityHandlers } from "../../packages/keel/src/domains/sessions/entity.js";
 import { createSessionSurface } from "../../packages/keel/src/app/session-surface.js";
 import { Conversation, ConversationRegistry } from "../../packages/keel/src/kernel/conversation/index.js";
 import type { ServerMessage } from "../../packages/keel/src/protocol.js";
@@ -24,6 +25,56 @@ describe("HistoryRoots · 按项目隔离 learnedRoot", () => {
 		expect(rootB).not.toBe("/custom-sessions/proj-a");
 		expect(roots.rootFor("/repo/proj-b")).toBe(rootB);
 		expect(roots.rootFor("/repo/proj-a")).toBe("/custom-sessions/proj-a");
+	});
+});
+
+describe("HistoryRoots · 扁平会话根（PI_CODING_AGENT_SESSION_DIR）", () => {
+	const withFlatRoot = <T>(value: string, run: () => T): T => {
+		const prev = process.env.PI_CODING_AGENT_SESSION_DIR;
+		process.env.PI_CODING_AGENT_SESSION_DIR = value;
+		try {
+			return run();
+		} finally {
+			if (prev === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
+			else process.env.PI_CODING_AGENT_SESSION_DIR = prev;
+		}
+	};
+
+	it("非当前项目也认这个根，并回 matchCwd 让调用方按归属过滤", () => {
+		// 以前只有「目标 = 当前 cwd」才认扁平根，展开别的项目扫到的是推导出来的空目录 → 永远空列表。
+		const flat = mkdtempSync(join(tmpdir(), "pi-flat-root-"));
+		try {
+			const roots = new HistoryRoots(
+				() => "/data",
+				() => "/repo/current",
+			);
+			const other = withFlatRoot(flat, () => roots.resolveFor("/repo/other"));
+			expect(other).toEqual({ root: resolve(flat), matchCwd: "/repo/other" });
+			// 当前项目同口径（不再分叉）
+			const current = withFlatRoot(flat, () => roots.resolveFor("/repo/current"));
+			expect(current).toEqual({ root: resolve(flat), matchCwd: "/repo/current" });
+		} finally {
+			rmSync(flat, { recursive: true, force: true });
+		}
+	});
+
+	it("扁平根下存在分项目子目录时优先用它（单项目目录，不需要过滤）", () => {
+		// SDK 两种摆放都出现过（`session-parser` 同口径）：有子目录就用子目录，否则才靠 cwd 过滤。
+		const flat = mkdtempSync(join(tmpdir(), "pi-flat-sub-"));
+		try {
+			const roots = new HistoryRoots(
+				() => "/data",
+				() => "/repo/current",
+			);
+			const derived = roots.rootFor("/repo/other");
+			expect(derived).toBeTruthy();
+			mkdirSync(join(flat, basename(derived!)), { recursive: true });
+			const scan = withFlatRoot(flat, () => roots.resolveFor("/repo/other"));
+			expect(scan.root).toBe(join(flat, basename(derived!)));
+			expect(scan.matchCwd).toBeUndefined();
+		} finally {
+			rmSync(flat, { recursive: true, force: true });
+		}
 	});
 });
 
@@ -220,6 +271,51 @@ describe("SessionSurface · 行归属与重绑顺序", () => {
 			expect(flushIdx).toBeGreaterThan(setIdx);
 			expect(pushSessIdx).toBeGreaterThan(setIdx);
 			expect(pushSessIdx).toBeGreaterThan(noteIdx);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("打开别的项目的转录时，历史根记到那份转录自己的 cwd（不是当前项目）", async () => {
+		// 历史根是按项目 key 存的一次写入就永久生效：记错项目等于把那个项目的历史列表永久改成刷别人的目录。
+		const dir = mkdtempSync(join(tmpdir(), "pi-learned-root-"));
+		const transcript = join(dir, "2026-01-01_abc.jsonl");
+		writeFileSync(transcript, `${JSON.stringify({ type: "session", id: "s1", cwd: "/repo/owner" })}\n`);
+
+		const registry = new ConversationRegistry<Conversation>();
+		const active = new Conversation({
+			id: "c-active",
+			clientId: "client-1",
+			kind: "user",
+			cwd: "/repo/current",
+			createdAt: 1,
+		});
+		registry.add(active);
+		registry.activate("c-active");
+
+		const learned: { file?: string; cwd?: string }[] = [];
+		const handlers = createSessionEntityHandlers({
+			registry,
+			// 用户当前打开的项目是 /repo/current，而这份转录属于 /repo/owner
+			cwd: () => "/repo/current",
+			rebind: async ({ sessionFile }) => ({
+				conversation: new Conversation({
+					id: "c-opened",
+					clientId: "client-1",
+					kind: "user",
+					cwd: "/repo/owner",
+					sessionFile,
+					createdAt: 2,
+				}),
+			}),
+			noteSessionFile: (file, cwd) => learned.push({ file, cwd }),
+			frames: { flush: () => {} },
+			notice: () => {},
+		});
+
+		try {
+			await handlers.switchSession(transcript);
+			expect(learned).toEqual([{ file: transcript, cwd: "/repo/owner" }]);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}

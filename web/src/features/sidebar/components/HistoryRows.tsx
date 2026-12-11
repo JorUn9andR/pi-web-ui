@@ -1,6 +1,5 @@
 import type { Dispatch, MouseEvent, ReactNode, SetStateAction } from "react";
-import { FiCheck, FiEdit2 } from "react-icons/fi";
-import { HalfRingSpinner } from "../../../components/HalfRingSpinner";
+import { FiEdit2 } from "react-icons/fi";
 import { HostIcon } from "../../../host-icon";
 import { useT } from "../../../i18n";
 import { nativeCliRowState } from "../../../native-cli";
@@ -8,9 +7,10 @@ import type { EngineId, SessionSummary } from "../../../types";
 import type { UiSlotEntry } from "../../../ui-slots";
 import { clearConversationUnread } from "../../../unread-conversations";
 import { normalizeSessionPathKey } from "../../../use-chat";
-import { categorizeTitle, formatModified, groupSessionsByTime, type SessionMenuTarget } from "../model";
+import { categorizeTitle, type SessionMenuTarget } from "../model";
 import type { HistoryRunningInfo } from "../project-tree";
-import { ConversationRowIndicator, EngineGlyph, RowMain } from "./RowWidgets";
+import { rowErrorTitle, rowIsActive, rowStatusOf, type RowActivityFacts, type RowStatusKind } from "../row-status";
+import { EngineGlyph, RowMain, RowStatusIndicator } from "./RowWidgets";
 
 export interface HistorySessionRowProps {
 	session: SessionSummary;
@@ -87,9 +87,16 @@ export function HistorySessionRow({
 	const isCliRunning = cliState === "busy";
 	const isCliWaiting = cliState === "waiting";
 	const isCliExited = cliState === "ended";
-	const isActuallyRunning = Boolean(
-		isStreaming || hasQuestion || runInfo?.conv?.completionPending || runInfo?.conv?.isStreaming || isCliRunning,
-	);
+	// 事实先采集，优先级由 `row-status` 单源裁定（与运行/跨端行共用同一张表）。
+	const rowFacts: RowActivityFacts = {
+		switching,
+		streaming: Boolean(runInfo?.isStreaming || runInfo?.conv?.isStreaming),
+		completionPending: Boolean(runInfo?.completionPending),
+		question: Boolean(hasQuestion || isCliWaiting),
+		error: runInfo?.error || runInfo?.conv?.nativeCli?.status?.error || hasError || cliPhase === "error",
+		cliRunning: isCliRunning,
+	};
+	const isActuallyRunning = rowIsActive(rowFacts);
 	const isUnread =
 		!active &&
 		!isActuallyRunning &&
@@ -114,11 +121,22 @@ export function HistorySessionRow({
 	const sessionKey = normPath || normalizeSessionPathKey(s.sessionId) || s.path;
 	const botId = runInfo?.conv?.botId;
 	const botName = runInfo?.conv?.botName;
+	// 状态角标**只由 `row-status` 排一次优先级**；渲染统一走 `RowStatusIndicator`。
+	const statusKind: RowStatusKind | undefined = rowStatusOf({ ...rowFacts, unread: isUnread });
+	const statusTitle =
+		statusKind === "question"
+			? cliPhase === "waiting_approval"
+				? t("nativeCliSession.waitingApproval")
+				: t("nativeCliSession.waitingInput") || t("waitingQuestionBadge")
+			: statusKind === "error"
+				? (rowErrorTitle(rowFacts) ?? t("nativeCliSession.error"))
+				: undefined;
 
 	return (
 		<div
 			className="lp-row"
 			data-session-key={sessionKey}
+			data-row-kind="history"
 			onMouseLeave={() => setConfirmDel((k) => (k === `sess:${s.path}` ? null : k))}
 			onContextMenu={(e) => openSessionMenu(e, { id: s.path, kind: "history", label: rawTitle, pinned: s.pinned })}
 		>
@@ -130,7 +148,9 @@ export function HistorySessionRow({
 				aria-current={active ? "true" : undefined}
 				data-lp-nav=""
 				onClick={() => {
-					if (renaming || switching) return;
+					// 只挡「正在改这一行」，不是「任意一行在改名就全网不响应」：
+					// 以前拿全局 `renaming` 当模式位，改一个名字期间所有历史行都点不动（死点击）。
+					if (renaming === s.path || switching) return;
 					clearConversationUnread(s.path);
 					if (s.sessionId) clearConversationUnread(s.sessionId);
 					if (runInfo?.conv?.id) clearConversationUnread(runInfo.conv.id);
@@ -193,37 +213,7 @@ export function HistorySessionRow({
 						)}
 						{isCli && <span className="lp-cli-badge">CLI</span>}
 						<span className="conv-meta-zone">
-							<ConversationRowIndicator time={formatModified(s.modified)}>
-								{switching ? (
-									<HalfRingSpinner className="status-spinner-right" />
-								) : hasQuestion || isCliWaiting ? (
-									<span
-										className="status-question-right"
-										title={
-											cliPhase === "waiting_approval"
-												? t("nativeCliSession.waitingApproval")
-												: t("nativeCliSession.waitingInput") || t("waitingQuestionBadge")
-										}
-									>
-										?
-									</span>
-								) : isStreaming || isCliRunning ? (
-									<div className="status-spinner-right" title={t("streaming")} />
-								) : hasError || cliPhase === "error" ? (
-									<span
-										className="status-error-right"
-										title={runInfo?.error || runInfo?.conv?.nativeCli?.status?.error || t("nativeCliSession.error")}
-									>
-										!
-									</span>
-								) : isActuallyRunning ? (
-									<span className="status-pulse-right" title={t("tabRunning")} />
-								) : isUnread ? (
-									<span className="status-unread-right" title={t("completedUnreadTooltip")}>
-										<FiCheck size={13} strokeWidth={3} aria-hidden="true" />
-									</span>
-								) : null}
-							</ConversationRowIndicator>
+							<RowStatusIndicator kind={statusKind} time={s.modified} title={statusTitle} />
 						</span>
 					</div>
 					{(s.pinned || runInfo?.conv?.isEphemeral || categoryTag || Boolean(botId)) && (
@@ -273,7 +263,8 @@ export function HistorySessionRow({
 					<FiEdit2 />
 				</button>
 			)}
-			{!isStreaming &&
+			{/* 删除只在「真的没人在跑」时给：`completionPending`（排队/收尾）也算在跑。 */}
+			{!(isStreaming || rowFacts.completionPending) &&
 				delButton(`sess:${s.path}`, t("deleteSession"), t("deleteSessionConfirm"), () => {
 					panelSend({
 						type: "delete_session",
@@ -283,53 +274,5 @@ export function HistorySessionRow({
 				})}
 			{renderInlineEntries(historyRowEntries, "lp-slot-sessions")}
 		</div>
-	);
-}
-
-export function GroupedHistorySessions({
-	sessionList,
-	rowProps,
-}: {
-	sessionList: SessionSummary[];
-	rowProps: Omit<HistorySessionRowProps, "session">;
-}) {
-	const t = useT();
-	const groups = groupSessionsByTime(sessionList, {
-		today: t("timeGroupToday"),
-		yesterday: t("timeGroupYesterday"),
-		pastWeek: t("timeGroupPastWeek"),
-		earlier: t("timeGroupEarlier"),
-	});
-
-	if (groups.length === 0) {
-		return <div className="panel-empty">{t("noHistory")}</div>;
-	}
-
-	return (
-		<>
-			{groups.map((g) => (
-				<div key={g.key} className="panel-conv-group">
-					<div
-						style={{
-							padding: "7px 12px 3px",
-							fontSize: "var(--fs-10-5)",
-							fontWeight: 600,
-							color: "var(--text-faint)",
-							letterSpacing: "0.3px",
-							display: "flex",
-							justifyContent: "space-between",
-							alignItems: "center",
-							userSelect: "none",
-						}}
-					>
-						<span>{g.label}</span>
-						<span style={{ fontSize: "var(--fs-10)", opacity: 0.65 }}>{g.items.length}</span>
-					</div>
-					{g.items.map((s) => (
-						<HistorySessionRow key={s.path} session={s} {...rowProps} />
-					))}
-				</div>
-			))}
-		</>
 	);
 }

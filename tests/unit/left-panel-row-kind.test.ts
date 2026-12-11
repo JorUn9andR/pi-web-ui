@@ -144,6 +144,34 @@ describe("左栏行归属（rowKind）", () => {
 		const c = mount([{ ...baseConv, pinned: true }], [baseSession]);
 		expect(rowTitles(c)).toEqual(["对话标题"]);
 	});
+
+	it("缺省 rowKind + 历史还没到：对话不能凭空消失（与单源同样 fail-open）", () => {
+		// 历史帧没到 / 失败 / `skipped` 时存盘索引是空的。以前这一支把「有 sessionFile」直接判成
+		// 「归历史行」，于是拦不住任何事实就把整行藏了。
+		const c = mount([baseConv], []);
+		expect(rowTitles(c)).toEqual(["对话标题"]);
+	});
+
+	it("缺省 rowKind：同项目里别的行带 rowKind 不会改变这一行的归属（不重复出行）", () => {
+		const OTHER_FILE = "/w/.sessions/2026-11-05T07-06-40-090Z_01a1aa87-f85a-73f5-895d-f444ccb37fb2.jsonl";
+		const OTHER_SID = "01a1aa87-f85a-73f5-895d-f444ccb37fb2";
+		const c = mount(
+			[
+				{
+					...baseConv,
+					id: "c1",
+					title: "带 rowKind 的运行行",
+					rowKind: "open",
+					sessionId: undefined,
+					sessionFile: undefined,
+				},
+				{ ...baseConv, id: "c2", title: "没带 rowKind 的对话", sessionId: OTHER_SID, sessionFile: OTHER_FILE },
+			],
+			[{ ...baseSession, path: OTHER_FILE, sessionId: OTHER_SID, displayName: "另一条历史" }],
+		);
+		// 混在一份列表里时，「有没有 rowKind」是逐行的事：c2 归历史行，不再跟着 c1 一起变 open。
+		expect(rowTitles(c).sort()).toEqual(["另一条历史", "带 rowKind 的运行行"].sort());
+	});
 });
 
 describe("分叉角标", () => {

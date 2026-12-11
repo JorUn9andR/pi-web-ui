@@ -51,7 +51,13 @@ import {
 	normalizeSessionPathKey,
 	type WorkspaceTransitionState,
 } from "../../../use-chat";
-import { formatModified, isPinnedRowVisible, SESSION_LIST_FIRST_PAGE, SESSION_ROWS_STEP } from "../model";
+import {
+	formatModified,
+	isPinnedRowVisible,
+	LP_KEEP_MOUNTED_PROJECTS,
+	SESSION_LIST_FIRST_PAGE,
+	SESSION_ROWS_STEP,
+} from "../model";
 import type { ProjectTreeEntry } from "../project-tree";
 import { EngineGlyph } from "./RowWidgets";
 
@@ -703,8 +709,18 @@ export function ProjectsSection({
 								const hasHistory = idleSessions.length > 0;
 								const hasUnread = unreadCount > 0;
 
-								if (!isCollapsed) {
+								if (!isCollapsed && !q) {
 									everExpandedRef.current.add(pNorm);
+									// 「曾经展开」只服务收起动画，不能无限累积（每个项目会永久挂一整套子行）。
+									// 超过上限就淘汰最老的、当前确实收起的那些。
+									if (everExpandedRef.current.size > LP_KEEP_MOUNTED_PROJECTS) {
+										for (const key of [...everExpandedRef.current]) {
+											if (everExpandedRef.current.size <= LP_KEEP_MOUNTED_PROJECTS) break;
+											const owner = views.find((view) => view?.pNorm === key);
+											if (owner && !owner.isCollapsed) continue;
+											everExpandedRef.current.delete(key);
+										}
+									}
 								}
 								const hasPinnedHistory = idleSessions.some((s) => s.pinned);
 								const shouldMountChildren =

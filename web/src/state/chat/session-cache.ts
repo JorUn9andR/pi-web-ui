@@ -77,7 +77,7 @@ const projectMatcherCache = new Map<string, ProjectMatcher>();
 function projectMatcher(projectPath: string): ProjectMatcher {
 	let m = projectMatcherCache.get(projectPath);
 	if (m) return m;
-	const normP = projectPath.toLowerCase().replace(/\\/g, "/").replace(/\/+$/, "");
+	const normP = normalizeSessionPathKey(projectPath);
 	const cleanP = normP.replace(/^\/+/, "");
 	const sdkSlug1 = `--${cleanP.replace(/[/:]/g, "-")}--`;
 	const sdkSlugRoot = cleanP.endsWith(":") ? `--${cleanP.replace(/[/:]/g, "-")}----` : "";

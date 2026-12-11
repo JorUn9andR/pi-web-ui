@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { apiFetch, requestJson } from "./api-client";
+import { normalizeSessionPathKey as normalize } from "./path-key";
+import { sessionIdentityKeys } from "./session-identity";
 
 export interface ConversationOrderTarget {
 	id?: string;
@@ -18,8 +20,6 @@ interface Position {
 	parent?: Position;
 }
 
-const normalize = (value: string) => value.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-
 const PROMOTED_STORAGE_KEY = "pi-web-ui:conv-order-promoted:v1";
 
 export const conversationOrderScope = (engine = "pi", cwd: string) => JSON.stringify([engine, normalize(cwd)]);
@@ -27,12 +27,13 @@ export const conversationOrderScope = (engine = "pi", cwd: string) => JSON.strin
 export class ConversationOrder {
 	private positions = new Map<string, Position>();
 	private initialized = new Set<string>();
-	private bottom = new Map<string, number>();
 	private nextKey = 0;
 	private version = 0;
 	private listeners = new Set<() => void>();
 	private submittedEvents = new Set<string>();
 	private persistedPromoted = new Map<string, number>();
+	/** 渲染期学到的别名只打脏标记：同步写 sessionStorage 不能发生在渲染里。 */
+	private persistedDirty = false;
 
 	constructor(private readonly onPersist?: () => void) {
 		this.restorePromoted();
@@ -75,6 +76,21 @@ export class ConversationOrder {
 		this.onPersist?.();
 	}
 
+	/**
+	 * 只登记「要落盘」，真正的写盘交给 flush（debounce）。`remember()` 会在渲染期被调用，
+	 * 那里写 sessionStorage / 发 PUT 就是「读路径带副作用」：渲染被丢弃、StrictMode 双跑都会改变状态。
+	 */
+	private markPersistedDirty() {
+		this.persistedDirty = true;
+		this.onPersist?.();
+	}
+
+	/** debounce 出口调用：把渲染期登记的持久值一次性写回 sessionStorage。 */
+	persistSessionCacheIfDirty() {
+		if (!this.persistedDirty) return;
+		this.writeSessionCache();
+	}
+
 	subscribe = (listener: () => void) => {
 		this.listeners.add(listener);
 		return () => this.listeners.delete(listener);
@@ -83,17 +99,20 @@ export class ConversationOrder {
 	getSnapshot = () => this.version;
 
 	private aliases(scope: string, target: ConversationOrderTarget): string[] {
-		const realSessionId =
-			target.sessionId && (!target.id || normalize(target.sessionId) !== normalize(target.id))
-				? normalize(target.sessionId)
-				: "";
-		return [
-			realSessionId ? `session:${realSessionId}` : "",
-			target.sessionFile || target.path ? `file:${normalize(target.sessionFile || target.path!)}` : "",
-			target.id ? `conversation:${target.id}` : "",
-		]
-			.filter(Boolean)
-			.map((key) => `${scope}:${key}`);
+		// 身份单源（`session-identity.ts`）：排序与左栏去重必须用同一套键。
+		// 以前这里自己写一份 `session:`/`file:` 规则，在「裸 token 当 path」（universal 底座）
+		// 与「从规范文件名推导 uuid」两个边角上与单源分叉：同一条会话在运行/历史两种表示下
+		// 会各自排一个位置，表现就是切一次表示就跳一下。
+		// 命名空间保持原样（`conversation:` / `session:` / `file:`）：已落盘的顺序键不能失效。
+		// 「占位 sessionId」（引擎先拿对话 id 当 sessionId）不当会话身份：它永远不会匹配任何转录，
+		// 落了盘只会白占 512 名额（真实身份到了之后会再合并到同一个位置）。
+		const idKey = target.id ? normalize(target.id) : "";
+		return sessionIdentityKeys(target)
+			.filter((key) => !(idKey && key.startsWith("sid:") && key.slice(4) === idKey))
+			.map(
+				(key) =>
+					`${scope}:${key.startsWith("conv:") ? `conversation:${key.slice(5)}` : key.startsWith("sid:") ? `session:${key.slice(4)}` : key}`,
+			);
 	}
 
 	private remember(scope: string, target: ConversationOrderTarget): Position {
@@ -121,7 +140,6 @@ export class ConversationOrder {
 				position.modified = target.modified;
 			}
 		}
-		this.bottom.set(scope, Math.min(this.bottom.get(scope) ?? position.modified, position.modified));
 		for (const duplicate of known.slice(1)) {
 			position.promoted = Math.max(position.promoted, duplicate.promoted);
 			for (const [key, entry] of this.positions) {
@@ -139,7 +157,11 @@ export class ConversationOrder {
 					if (!key.includes("]:conversation:")) addedPersistentAlias = true;
 				}
 			}
-			if (addedPersistentAlias) this.savePromoted();
+			// **只打脏标记**：`remember()` 会在渲染期被调用（`buildProjectTreeModel` 在 `useMemo` 里跑），
+			// 这里同步写盘就是「渲染被丢弃也会改状态」。以前这条路径直接调 `savePromoted()`，
+			// 于是「发送时还不知道转录路径、历史帧到了才学到 `file:` 别名」这个最常见的序列
+			// 每次都会在渲染期同步落一次盘。真正写盘只走 debounce 出口。
+			if (addedPersistentAlias) this.markPersistedDirty();
 		}
 		if (target.parentId) {
 			position.parent = this.positions.get(`${scope}:conversation:${target.parentId}`);
@@ -252,7 +274,6 @@ export class ConversationOrder {
 	clear() {
 		this.positions.clear();
 		this.initialized.clear();
-		this.bottom.clear();
 		this.submittedEvents.clear();
 		this.persistedPromoted.clear();
 		try {
@@ -273,6 +294,8 @@ function flushConversationOrderSync(keepalive = false) {
 		clearTimeout(syncTimer);
 		syncTimer = null;
 	}
+	// 渲染期只打了脏标记：把那一批持久值在这里（唯一写盘出口）落下。
+	conversationOrder.persistSessionCacheIfDirty();
 	if (!syncPending || typeof window === "undefined") return;
 	syncPending = false;
 	const payload = conversationOrder.exportPersistentState();
@@ -338,14 +361,11 @@ export function recordUserPrompt(
 		root = parent;
 	}
 	const targetCwd = root?.cwd ?? state.cwd;
+	// 只记**项目作用域**（`("all", 项目 cwd)`）：左栏按项目混排所有引擎，读的就是这一个。
+	// 以前同一个发送还往 `(engine, cwd)` 写一份，没有任何渲染方读它，却会把持久化表的 512 名额翻倍。
 	const allScope = conversationOrderScope("all", targetCwd);
 	conversationOrder.observe(allScope, ancestry, false);
 	conversationOrder.promote(allScope, target, eventId);
-	if (state.engine && state.engine !== "all") {
-		const engineScope = conversationOrderScope(state.engine, targetCwd);
-		conversationOrder.observe(engineScope, ancestry, false);
-		conversationOrder.promote(engineScope, target, eventId);
-	}
 }
 
 export function useConversationOrderVersion(): number {

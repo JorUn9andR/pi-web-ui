@@ -390,6 +390,37 @@ describe("LeftPanel 会话行内嵌区", () => {
 		expect(container.querySelector(".lp-slot-sessions")).toBeNull();
 		expect(container.querySelector(".lp-slot-btn")).toBeNull();
 	});
+
+	it("两个行族动作区各落各的行：运行行的按钮不出现在历史行上（反之亦然）", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const action = (slot: string, id: string) => ({
+			id: `plug:x:${id}`,
+			source: "plugin:x",
+			slot,
+			label: id,
+			kind: "action",
+			order: 100,
+			align: "start",
+			hidden: false,
+			userOverrides: [],
+			arrangedBy: [],
+		});
+		const { container } = mountLeftPanel({
+			conversations: [
+				{ id: "c-run", title: "运行行", cwd: "/test", messageCount: 1, rowKind: "open", isStreaming: true },
+			],
+			activeConversationId: "c-run",
+			uiRunningActions: [action("leftpanel.running.actions", "run-act")],
+			uiHistoryActions: [action("leftpanel.history.actions", "hist-act")],
+		});
+		const labelOf = (rowKind: string) =>
+			Array.from(container.querySelectorAll<HTMLElement>(`.lp-row[data-row-kind="${rowKind}"] .lp-slot-btn`)).map((b) =>
+				b.getAttribute("aria-label"),
+			);
+
+		expect(labelOf("conversation")).toEqual(["run-act"]);
+		expect(labelOf("history")).toEqual(["hist-act"]);
+	});
 });
 
 describe("LeftPanel P1：分区标题栏 / 项目行 / 项目右键插件位", () => {

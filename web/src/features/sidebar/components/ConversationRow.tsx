@@ -8,16 +8,14 @@ import type { ConversationSummary, EngineId, SessionSummary } from "../../../typ
 import type { UiSlotEntry } from "../../../ui-slots";
 import { clearConversationUnread } from "../../../unread-conversations";
 import { normalizeSessionPathKey } from "../../../use-chat";
-import { categorizeTitle, formatModified, type SessionMenuTarget } from "../model";
+import { categorizeTitle, type SessionMenuTarget } from "../model";
 import type { RowConv } from "../project-tree";
-import { ConversationRowIndicator, EngineGlyph, RowMain, SubagentTreeBadge, subagentVerdictBadge } from "./RowWidgets";
+import { rowErrorTitle, rowIsActive, rowStatusOf, type RowActivityFacts, type RowStatusKind } from "../row-status";
+import { EngineGlyph, RowMain, RowStatusIndicator, SubagentTreeBadge, subagentVerdictBadge } from "./RowWidgets";
 
 export interface ConversationRowProps {
 	item: ConvRowItem;
 	projectPath?: string;
-	currentCwd: string;
-	sessions: SessionSummary[];
-	projectSessions?: Record<string, SessionSummary[]>;
 	conversations: ConversationSummary[];
 	sharedConversationOwner?: string;
 	activeConversationId: string;
@@ -65,11 +63,19 @@ export interface ConversationRowProps {
 }
 
 export function ConversationRow({
-	item: { c, depth, hasKids, isCollapsed, descendantCount, hasStreaming, hasError, hasQuestion },
+	item: {
+		c,
+		depth,
+		hasKids,
+		isCollapsed,
+		descendantCount,
+		hasStreaming,
+		hasError,
+		hasQuestion,
+		matchedModified,
+		parentSessionPath,
+	},
 	projectPath,
-	currentCwd,
-	sessions,
-	projectSessions,
 	conversations,
 	sharedConversationOwner,
 	activeConversationId,
@@ -101,19 +107,8 @@ export function ConversationRow({
 }: ConversationRowProps) {
 	const t = useT();
 	const convSessionKey = normalizeSessionPathKey(c.sessionFile || c.sessionId || c.id);
-	const matchSess = projectPath
-		? (
-				projectSessions?.[normalizeSessionPathKey(projectPath)] ??
-				(normalizeSessionPathKey(projectPath) === normalizeSessionPathKey(currentCwd) ? sessions : undefined)
-			)?.find((s) => {
-				if (c.sessionFile && normalizeSessionPathKey(s.path) === normalizeSessionPathKey(c.sessionFile)) return true;
-				if (c.sessionId && s.sessionId && s.sessionId.trim().toLowerCase() === c.sessionId.trim().toLowerCase())
-					return true;
-				return false;
-			})
-		: undefined;
 	const cliActivity = c.nativeCli?.status?.lastActivityAt ?? c.nativeCli?.status?.updatedAt;
-	const convTime = Math.max(c.modified ?? 0, matchSess?.modified ?? 0, cliActivity ?? 0) || undefined;
+	const convTime = Math.max(c.modified ?? 0, matchedModified ?? 0, cliActivity ?? 0) || undefined;
 
 	if ((c as RowConv).elsewhere) {
 		const elseOwner = (c as RowConv).owner;
@@ -130,7 +125,14 @@ export function ConversationRow({
 			Boolean(elseOwner && elseConvId) && !isScheduler && (!isSubagentRow || Boolean(subagentParentId));
 		const canClick = canOpenDirectly || canTakeover;
 		const active = sharedConversationOwner === elseOwner && activeConversationId === elseConvId;
-		const isActuallyRunning = Boolean(c.isStreaming || hasStreaming || c.completionPending);
+		// 事实先采集，优先级由 `row-status` 单源裁定（这一族与运行/历史行共用同一张表）。
+		const elseFacts: RowActivityFacts = {
+			streaming: Boolean(c.isStreaming || hasStreaming),
+			completionPending: Boolean(c.completionPending),
+			question: Boolean(c.hasQuestion),
+			error: c.error,
+		};
+		const isActuallyRunning = rowIsActive(elseFacts);
 		const isUnread =
 			!active &&
 			!isActuallyRunning &&
@@ -157,11 +159,20 @@ export function ConversationRow({
 			{ fork: Boolean(c.forkFrom || c.forked), scheduler: isScheduler },
 			t,
 		);
+		// 跨端行的状态判据（与其余两族共用 `row-status` 的优先级表）：渲染统一走 `RowStatusIndicator`。
+		const elseStatusKind: RowStatusKind | undefined = rowStatusOf({ ...elseFacts, unread: isUnread });
+		const elseStatusTitle =
+			elseStatusKind === "question"
+				? t("takeoverHasQuestion")
+				: elseStatusKind === "error"
+					? rowErrorTitle(elseFacts)
+					: undefined;
 
 		return (
 			<div
 				className={`lp-row${depth > 0 ? " lp-sub" : ""}${hasKids ? " lp-has-kids" : ""}`}
 				data-session-key={convSessionKey}
+				data-row-kind="conversation"
 				style={depth > 0 ? ({ "--depth": Math.min(depth, 4) } as CSSProperties) : undefined}
 				onMouseLeave={() => {
 					setConfirmTakeover((k) => (k === c.id ? null : k));
@@ -291,39 +302,24 @@ export function ConversationRow({
 
 						{subagentVerdictBadge(c, t)}
 
-						<ConversationRowIndicator time={convTime ? formatModified(convTime) : undefined}>
-							{c.hasQuestion ? (
-								<span
-									className={`status-question-right${elseOwner && elseConvId && !isPseudo ? " clickable" : ""}`}
-									style={elseOwner && elseConvId && !isPseudo ? { cursor: "pointer" } : undefined}
-									title={t("takeoverHasQuestion")}
-									onClick={
-										elseOwner && elseConvId && !isPseudo
-											? (e) => {
-													e.stopPropagation();
-													panelSend({
-														type: "peek_elsewhere_question",
-														owner: elseOwner as string,
-														id: elseConvId as string,
-													});
-												}
-											: undefined
-									}
-								>
-									?
-								</span>
-							) : isActuallyRunning ? (
-								<div className="status-spinner-right" title={t("streaming")} />
-							) : c.error ? (
-								<span className="status-error-right" title={c.error}>
-									!
-								</span>
-							) : isUnread ? (
-								<span className="status-unread-right" title={t("completedUnreadTooltip")}>
-									<FiCheck size={13} strokeWidth={3} aria-hidden="true" />
-								</span>
-							) : null}
-						</ConversationRowIndicator>
+						<RowStatusIndicator
+							kind={elseStatusKind}
+							time={convTime}
+							title={elseStatusTitle}
+							questionClickable={Boolean(elseOwner && elseConvId && !isPseudo)}
+							onQuestionClick={
+								elseOwner && elseConvId && !isPseudo
+									? (e) => {
+											e.stopPropagation();
+											panelSend({
+												type: "peek_elsewhere_question",
+												owner: elseOwner as string,
+												id: elseConvId as string,
+											});
+										}
+									: undefined
+							}
+						/>
 					</span>
 				</button>
 				{sessionMenuAvailable && confirmDel !== `else:${c.id}` && (
@@ -372,7 +368,15 @@ export function ConversationRow({
 	const isCliRunning = cliState === "busy";
 	const isCliWaiting = cliState === "waiting";
 	const isCliExited = cliState === "ended";
-	const isActuallyRunning = Boolean(c.isStreaming || hasStreaming || c.completionPending || isCliRunning);
+	// 事实先采集，优先级由 `row-status` 单源裁定。
+	const rowFacts: RowActivityFacts = {
+		streaming: Boolean(c.isStreaming || hasStreaming),
+		completionPending: Boolean(c.completionPending),
+		question: Boolean(hasQuestion || c.hasQuestion || isCliWaiting),
+		error: c.error || c.nativeCli?.status?.error || cliPhase === "error",
+		cliRunning: isCliRunning,
+	};
+	const isActuallyRunning = rowIsActive(rowFacts);
 	const isUnread =
 		!active &&
 		!isActuallyRunning &&
@@ -387,16 +391,27 @@ export function ConversationRow({
 	const { cleanTitle, categoryTag } = categorizeTitle(
 		renameOverrides[c.id] ?? c.title,
 		{
-			fork: Boolean(c.forkFrom || c.forked || matchSess?.parentSessionPath),
+			fork: Boolean(c.forkFrom || c.forked || parentSessionPath),
 			scheduler: Boolean((c as RowConv).elsewhere && (c as RowConv).owner?.startsWith("scheduler:")),
 		},
 		t,
 	);
+	// 状态角标**只由 `row-status` 排一次优先级**；渲染统一走 `RowStatusIndicator`。
+	const statusKind: RowStatusKind | undefined = rowStatusOf({ ...rowFacts, unread: isUnread });
+	const statusTitle =
+		statusKind === "question"
+			? cliPhase === "waiting_approval"
+				? t("nativeCliSession.waitingApproval")
+				: t("nativeCliSession.waitingInput") || t("waitingQuestionBadge")
+			: statusKind === "error"
+				? (rowErrorTitle(rowFacts) ?? t("nativeCliSession.error"))
+				: undefined;
 
 	return (
 		<div
 			className={`lp-row${depth > 0 ? " lp-sub" : ""}${hasKids ? " lp-has-kids" : ""}`}
 			data-session-key={convSessionKey}
+			data-row-kind="conversation"
 			style={depth > 0 ? ({ "--depth": Math.min(depth, 4) } as CSSProperties) : undefined}
 			onMouseLeave={() => setConfirmDel((k) => (k === convKey ? null : k))}
 			onContextMenu={(e) => openSessionMenu(e, { id: c.id, kind: "running", label: c.title })}
@@ -408,6 +423,9 @@ export function ConversationRow({
 				aria-current={active ? "true" : undefined}
 				data-lp-nav=""
 				onClick={() => {
+					// 正在改这一行的名字时不接受「点行 = 切会话」（另一族行 `HistoryRows` 同口径）；
+					// 其它行照常响应，否则改一个名字就把整棵左栏的点击冻住。
+					if (renaming === `conv:${c.id}`) return;
 					clearConversationUnread(c.id);
 					if (c.sessionId) clearConversationUnread(c.sessionId);
 					if (c.sessionFile) clearConversationUnread(c.sessionFile);
@@ -472,33 +490,7 @@ export function ConversationRow({
 									onToggle={() => toggleSubagents(c.id)}
 								/>
 							)}
-							<ConversationRowIndicator time={convTime ? formatModified(convTime) : undefined}>
-								{hasQuestion || c.hasQuestion || isCliWaiting ? (
-									<span
-										className="status-question-right"
-										title={
-											cliPhase === "waiting_approval"
-												? t("nativeCliSession.waitingApproval")
-												: t("nativeCliSession.waitingInput") || t("waitingQuestionBadge")
-										}
-									>
-										?
-									</span>
-								) : isActuallyRunning ? (
-									<div className="status-spinner-right" title={t("streaming")} />
-								) : c.error || cliPhase === "error" ? (
-									<span
-										className="status-error-right"
-										title={c.error || c.nativeCli?.status?.error || t("nativeCliSession.error")}
-									>
-										!
-									</span>
-								) : isUnread ? (
-									<span className="status-unread-right" title={t("completedUnreadTooltip")}>
-										<FiCheck size={13} strokeWidth={3} aria-hidden="true" />
-									</span>
-								) : null}
-							</ConversationRowIndicator>
+							<RowStatusIndicator kind={statusKind} time={convTime} title={statusTitle} />
 						</span>
 					</div>
 					{(() => {

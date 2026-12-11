@@ -12,6 +12,7 @@ import type {
 	SessionSummary,
 } from "../../types";
 import type { UiSlotEntry } from "../../ui-slots";
+import { matchesUnreadKeys } from "../../unread-conversations";
 import type { WorkspaceTransitionState } from "../../use-chat";
 
 export interface LeftPanelProps {
@@ -31,7 +32,6 @@ export interface LeftPanelProps {
 	engine?: string;
 	/** 每次成功握手 +1：重连后侧栏重新拉历史（#1041）。 */
 	connectionEpoch?: number;
-	unreadConvKeys?: ReadonlySet<string>;
 	panelSend: (
 		msg:
 			| { type: "new_chat"; cwd?: string; engine?: EngineId }
@@ -106,13 +106,6 @@ export interface SessionMenuTarget {
 }
 
 export type LpWeights = Record<string, number>;
-export type ConvTabMode = "running" | "stream" | "split";
-
-export interface TimeGroupItem {
-	label: string;
-	key: string;
-	items: SessionSummary[];
-}
 
 const CHANNEL_PREFIX_RE = /^\[(微信|feishu|飞书|dingtalk|钉钉|wechat|qq|telegram)[^\]]*\]\s*(.*)$/i;
 
@@ -165,17 +158,28 @@ export function isRowUnread(
 	effectiveUnreadKeys: ReadonlySet<string> | undefined,
 	keys: { id?: string; sessionId?: string; sessionFile?: string; path?: string },
 ): boolean {
-	if (!effectiveUnreadKeys || effectiveUnreadKeys.size === 0) return false;
-	for (const k of [keys.id, keys.sessionId, keys.sessionFile, keys.path]) {
-		if (k && (effectiveUnreadKeys.has(k) || effectiveUnreadKeys.has(k.trim().toLowerCase()))) return true;
-	}
-	return false;
+	// 判据单源：`unread-conversations.ts` 的 `matchesUnreadKeys`（store 内部用的也是它）。
+	// 别在这里再写一份 trim/lower 的规则，两份一旦漂移就是「行上有蓝点、项目计数不动」。
+	return matchesUnreadKeys(effectiveUnreadKeys, keys);
 }
 
 export { isEditableTarget } from "../../editable-target";
 
+/**
+ * 行内插槽的并集：`leftpanel.sessions`（不分行族）+ 本行族的展示区 + 本行族的动作区。
+ * 顺序就是渲染顺序；`undefined` 一律当空数组（没有条目的行不多画占位）。
+ */
+export function rowInlineEntries(...groups: (UiSlotEntry[] | undefined)[]): UiSlotEntry[] {
+	return groups.flatMap((group) => group ?? []);
+}
+
 /** 每个项目默认先渲染这么多条历史会话，其余靠「显示更多」逐页展开。 */
 export const SESSION_ROWS_DEFAULT = 5;
+/**
+ * 折叠后仍保留子行挂载的项目数（只为让收起动画跑完）。
+ * 「曾经展开过就永久挂载」会让每个项目长期挂一整套子行，随面板存活时间线性增长。
+ */
+export const LP_KEEP_MOUNTED_PROJECTS = 8;
 /** 「显示更多」每点一次多渲染的条数。 */
 export const SESSION_ROWS_STEP = 10;
 /**
@@ -184,15 +188,6 @@ export const SESSION_ROWS_STEP = 10;
  * 服务端也只按这个数向前解析（约 80 个文件），不再无脑扫最新的 260 个。
  */
 export const SESSION_LIST_FIRST_PAGE = 20;
-
-try {
-	if (typeof localStorage !== "undefined") localStorage.removeItem("pi-web-ui:lp-visible-counts");
-} catch {}
-
-const LS_PROJECTS_ORDER_KEY = "pi-web-ui:projects-order";
-try {
-	if (typeof localStorage !== "undefined") localStorage.removeItem(LS_PROJECTS_ORDER_KEY);
-} catch {}
 
 export const LS_LP_SIZES = "pi-web-ui:lp-sizes";
 export const DEFAULT_LP_WEIGHTS: LpWeights = { projects: 1, groups: 1, convs: 1, sessions: 1 };
@@ -210,55 +205,4 @@ export function loadLpWeights(): LpWeights {
 	} catch {
 		return { ...DEFAULT_LP_WEIGHTS };
 	}
-}
-
-export const IS_TEST =
-	typeof process !== "undefined" && (Boolean(process.env.VITEST) || process.env.NODE_ENV === "test");
-
-export const LS_CONV_TAB = "pi.leftpanel.conv_tab";
-
-export function loadConvTab(): ConvTabMode {
-	try {
-		const val = localStorage.getItem(LS_CONV_TAB);
-		if (val === "running" || val === "stream" || val === "split") return val;
-	} catch {}
-	return IS_TEST ? "split" : "stream";
-}
-
-export function groupSessionsByTime(
-	list: readonly SessionSummary[],
-	labels: { today: string; yesterday: string; pastWeek: string; earlier: string },
-): TimeGroupItem[] {
-	const now = new Date();
-	const todayStr = now.toDateString();
-	const yesterday = new Date(now);
-	yesterday.setDate(now.getDate() - 1);
-	const yesterdayStr = yesterday.toDateString();
-	const sevenDaysAgo = now.getTime() - 7 * 86400 * 1000;
-
-	const today: SessionSummary[] = [];
-	const yest: SessionSummary[] = [];
-	const week: SessionSummary[] = [];
-	const earlier: SessionSummary[] = [];
-
-	for (const s of list) {
-		const d = new Date(s.modified);
-		const dateStr = d.toDateString();
-		if (dateStr === todayStr) {
-			today.push(s);
-		} else if (dateStr === yesterdayStr) {
-			yest.push(s);
-		} else if (s.modified >= sevenDaysAgo) {
-			week.push(s);
-		} else {
-			earlier.push(s);
-		}
-	}
-
-	const groups: TimeGroupItem[] = [];
-	if (today.length > 0) groups.push({ label: labels.today, key: "today", items: today });
-	if (yest.length > 0) groups.push({ label: labels.yesterday, key: "yesterday", items: yest });
-	if (week.length > 0) groups.push({ label: labels.pastWeek, key: "week", items: week });
-	if (earlier.length > 0) groups.push({ label: labels.earlier, key: "earlier", items: earlier });
-	return groups;
 }

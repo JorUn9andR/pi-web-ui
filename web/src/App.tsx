@@ -26,7 +26,6 @@ import { loadTtsSettings, type TtsSettings } from "./tts";
 import { useWideChat, useHideModelRow } from "./chat-width-settings";
 import { resolveProjectDisplayName, useProjectTitle } from "./title-settings";
 import { useFaviconSettings, resolveInstanceName, syncServerFaviconConfig } from "./favicon-settings";
-import { useUnreadConversationKeys } from "./unread-conversations";
 import { useTheme } from "./theme";
 import { useWallpaperEffect } from "./wallpaper";
 import { showBanner, dismissBanner, dismissBannersWhere } from "./banner-notice";
@@ -303,7 +302,6 @@ export function App() {
 		layoutRef,
 		isMobile,
 	} = usePanelLayout(view, setView);
-	const unreadConvKeys = useUnreadConversationKeys();
 	const [setupDismissed, setSetupDismissed] = useState(() => {
 		try {
 			return localStorage.getItem("pi_web_setup_dismissed") === "1";
@@ -672,7 +670,6 @@ export function App() {
 			wide={wide}
 			hideModelRow={hideModelRow}
 			isMinimalEmpty={isMinimalEmpty}
-			unreadConvKeys={unreadConvKeys}
 			activeGroupId={activeGroupId}
 			setActiveGroupId={setActiveGroupId}
 			presetNames={presetNames}

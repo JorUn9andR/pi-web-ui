@@ -185,13 +185,16 @@ describe("refreshSessions：扫目录 → 推一帧", () => {
 		expect(result.states.size).toBe(1);
 	});
 
-	it("目录不存在：不抛，发一帧空列表", async () => {
+	it("目录不存在：不抛，也不发「权威空帧」（读不到 ≠ 没有）", async () => {
 		const transport = new FakeTransport();
 		const result = await refreshSessions({ root: join(sessionsDir(), "no-such-dir"), cwd: CWD, transport });
 
 		expect(result.entries).toEqual([]);
 		expect(result.states.size).toBe(0);
-		expect(transport.sent).toEqual([{ type: "sessions", sessions: [], cwd: CWD }]);
+		expect(result.skipped).toBe(true);
+		// 空帧是**权威答案**（客户端收到会整片清掉已渲染的行）。读不到目录就必须一个字都不发，
+		// 让客户端走「超时 / 重试」而不是“这个项目突然没历史了”。
+		expect(transport.sent).toEqual([]);
 	});
 
 	it("states 能续用：第二轮扫到中途新增的文件，老条目也不丢", async () => {
@@ -272,5 +275,44 @@ describe("messageCount：透传与回落", () => {
 		const second = await scanHistory({ root: dir, state: states });
 
 		expect(second.entries[0]?.messageCount).toBe(0);
+	});
+});
+
+describe("扁平会话根：按 cwd 归属过滤", () => {
+	it("共用目录里只返回本项目的会话，limit 在过滤之后才截断", async () => {
+		const dir = sessionsDir();
+		writeFileSync(join(dir, "a.jsonl"), transcript({ id: "a", cwd: CWD, at: 3_000 }), "utf8");
+		writeFileSync(join(dir, "b.jsonl"), transcript({ id: "b", cwd: "/p/other", at: 2_000 }), "utf8");
+		writeFileSync(join(dir, "c.jsonl"), transcript({ id: "c", cwd: CWD, at: 1_000 }), "utf8");
+
+		const scanned = await scanHistory({ root: dir, matchCwd: CWD });
+		expect(scanned.entries.map((e) => e.id)).toEqual(["a", "c"]);
+		expect(scanned.total).toBe(2);
+
+		// 不过滤时三条都在（单项目目录的既有口径不变）
+		expect((await scanHistory({ root: dir })).entries).toHaveLength(3);
+
+		// limit 是「本项目的前 N 条」：别的项目的会话不占名额，`total` 也只数本项目的
+		const page = await scanHistory({ root: dir, matchCwd: CWD, limit: 1 });
+		expect(page.entries.map((e) => e.id)).toEqual(["a"]);
+		expect(page.total).toBe(2);
+	});
+
+	it("头里没写 cwd 的条目无法归属：过滤时丢弃（宁可少一行，也不挂到每个项目）", async () => {
+		const dir = sessionsDir();
+		writeFileSync(join(dir, "x.jsonl"), transcript({ id: "x", cwd: "", at: 1_000 }), "utf8");
+		const scanned = await scanHistory({ root: dir, matchCwd: CWD });
+		expect(scanned.entries).toEqual([]);
+	});
+
+	it("refreshSessions 的 hasMore 用过滤后的总数（别人的会话不算「还有」）", async () => {
+		const dir = sessionsDir();
+		writeFileSync(join(dir, "a.jsonl"), transcript({ id: "a", cwd: CWD, at: 2_000 }), "utf8");
+		writeFileSync(join(dir, "b.jsonl"), transcript({ id: "b", cwd: "/p/other", at: 1_000 }), "utf8");
+		const transport = new FakeTransport();
+		await refreshSessions({ root: dir, cwd: CWD, matchCwd: CWD, limit: 20, transport });
+		const frame = transport.sent.at(-1) as Extract<ServerMessage, { type: "sessions" }>;
+		expect(frame.sessions.map((s) => s.path)).toEqual([join(dir, "a.jsonl")]);
+		expect("hasMore" in frame).toBe(false);
 	});
 });

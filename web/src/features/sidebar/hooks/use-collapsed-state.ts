@@ -1,10 +1,27 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 export const LS_COLLAPSE_PROJECTS = "pi-web-ui:lp-collapse-projects";
 export const LS_COLLAPSE_CONVS = "pi-web-ui:lp-collapse-convs";
 export const LS_COLLAPSE_SESSIONS = "pi-web-ui:lp-collapse-sessions";
 export const LS_COLLAPSE_SUBAGENTS = "pi-web-ui:lp-collapse-subagents";
 export const LS_COLLAPSE_PLUGIN_SECTIONS = "pi-web-ui:lp-collapse-plugin-sections";
+
+/**
+ * 值变了就落盘，**但首次渲染不写**（不把默认值固化成用户偏好）。
+ * 写盘放在 effect 里而不是 setState updater 里：updater 必须是纯函数，StrictMode / 并发重放会调用两次。
+ */
+function usePersistOnChange<T>(value: T, write: (value: T) => void) {
+	const writeRef = useRef(write);
+	writeRef.current = write;
+	const first = useRef(true);
+	useEffect(() => {
+		if (first.current) {
+			first.current = false;
+			return;
+		}
+		writeRef.current(value);
+	}, [value]);
+}
 
 export function useCollapsedSubagents(): [Set<string>, (id: string) => void] {
 	const [collapsed, setCollapsed] = useState<Set<string>>(() => {
@@ -19,12 +36,14 @@ export function useCollapsedSubagents(): [Set<string>, (id: string) => void] {
 			const next = new Set(prev);
 			if (next.has(id)) next.delete(id);
 			else next.add(id);
-			try {
-				localStorage.setItem(LS_COLLAPSE_SUBAGENTS, JSON.stringify([...next]));
-			} catch {}
 			return next;
 		});
 	}, []);
+	usePersistOnChange(collapsed, (next) => {
+		try {
+			localStorage.setItem(LS_COLLAPSE_SUBAGENTS, JSON.stringify([...next]));
+		} catch {}
+	});
 	return [collapsed, toggle];
 }
 
@@ -37,15 +56,12 @@ export function useCollapsed(key: string, defaultCollapsed = false): [boolean, (
 		} catch {}
 		return defaultCollapsed;
 	});
-	const toggle = useCallback(() => {
-		setCollapsed((prev) => {
-			const next = !prev;
-			try {
-				localStorage.setItem(key, next ? "1" : "0");
-			} catch {}
-			return next;
-		});
-	}, [key]);
+	const toggle = useCallback(() => setCollapsed((prev) => !prev), []);
+	usePersistOnChange(collapsed, (next) => {
+		try {
+			localStorage.setItem(key, next ? "1" : "0");
+		} catch {}
+	});
 	return [collapsed, toggle];
 }
 
@@ -64,11 +80,13 @@ export function usePluginSectionCollapse(): [ReadonlySet<string>, (key: string) 
 			const next = new Set(prev);
 			if (next.has(key)) next.delete(key);
 			else next.add(key);
-			try {
-				localStorage.setItem(LS_COLLAPSE_PLUGIN_SECTIONS, JSON.stringify([...next]));
-			} catch {}
 			return next;
 		});
 	}, []);
+	usePersistOnChange(collapsed, (next) => {
+		try {
+			localStorage.setItem(LS_COLLAPSE_PLUGIN_SECTIONS, JSON.stringify([...next]));
+		} catch {}
+	});
 	return [collapsed, toggle];
 }

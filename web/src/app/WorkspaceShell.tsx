@@ -170,7 +170,6 @@ export interface WorkspaceShellProps {
 	wide: boolean;
 	hideModelRow: boolean;
 	isMinimalEmpty: boolean;
-	unreadConvKeys: ReadonlySet<string>;
 	activeGroupId: string | null;
 	setActiveGroupId: Dispatch<SetStateAction<string | null>>;
 	presetNames: Record<string, string>;
@@ -315,7 +314,6 @@ export function WorkspaceShell({
 	wide,
 	hideModelRow,
 	isMinimalEmpty,
-	unreadConvKeys,
 	activeGroupId,
 	setActiveGroupId,
 	presetNames,
@@ -642,7 +640,6 @@ export function WorkspaceShell({
 									panelSend={panelSend}
 									onCreateCli={openNativeCliCreate}
 									active={!isMobile || drawer === "left"}
-									unreadConvKeys={unreadConvKeys}
 									sessionFile={
 										activeGroupId ||
 										(chat.activeConversationId && chat.state?.conversationId !== chat.activeConversationId)

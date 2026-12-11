@@ -276,7 +276,19 @@ export function useProjectTree({
 				initialRequestedRef.current.add(pNorm);
 			}
 		}
-	}, [effectiveProjects, expandedProjects, currentCwd, requestSessions, serverListLimit, ready, status, engine]);
+		// `connectionEpoch` 必须在这里：它变化时上面那个 effect 会清掉 `initialRequestedRef`，
+		// 但如果本 effect 不重跑，「清掉记忆」就不会换来「重新请求」——只能等某个 dep 偶然变化。
+	}, [
+		effectiveProjects,
+		expandedProjects,
+		currentCwd,
+		requestSessions,
+		serverListLimit,
+		ready,
+		status,
+		engine,
+		connectionEpoch,
+	]);
 
 	return {
 		effectiveProjects,
