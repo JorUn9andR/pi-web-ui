@@ -30,6 +30,25 @@ Web UI ──ws──> UniversalAgentService(engine: "pi-acp")
 - 服务实例与注册：`server/index.ts` 的 `piAcpServiceInstance` / `engineHolders()` / `ensureEngine("pi-acp")`。
 - 目录条目：`packages/keel/src/engine-catalog.ts`（`acpPackageName: "pi-acp"`，`cliCommand: null` —— 它不是一个给用户直接开的原生 CLI，`pi` 自己已经在列表里）。
 
+## 一次呈报的收场（别再退回旧形态）
+
+ACP 连接是**每轮一份**，所以「这一次生既归谁」是这一层唯一的生命周期事实。三条不变量，全部有守卫：
+
+- **收场只在 `finally`**：`finishTurn()` 里 sink 的回调（`onTurnComplete` / `onError`）包在 `try`，`finish()`
+  在 `finally`。宿主 `finalizeTurn` 里的落盘 / 快照 / `onRunEvent` 抛错时 `run.done` 仍会 resolve；
+  否则 `stopRun` 的关闭回调（`await run.done`）永远等不到，槽停在 sealed，**之后每一轮都堵在
+  `closeBarrier()`**，连接与子进程也收不掉。
+- **停止在「还没登记 run」的窗口里也生效**：`abortRequested` 在入口清零、在 `closeBarrier` 与
+  `resolveLaunchAsync`（首次缺适配器时是 `npm i -g`，最长 180s）之后各查一次，命中就**不起进程**、
+  并以一次 `onError` 给调用方一个终态；最后一次检查到 `this.active = run` 之间没有 await，所以不需要再防。
+  只等收场回调的调用方（SCM 提交信息推断）否则会等一个永远不来的 `onTurnComplete`。
+- **会话恢复一律有降级**：`session/load` 失败（不限于 `-32601`）→ `session/resume` → `session/new`，
+  任何一步失败都不让对话永久不可用；`-32601` 是「二进制没有这个方法」的事实，记进 `loadSupported`
+  （单向不可回涨），实时回合与历史重放读同一份，不再各自白起一次进程。`session/load` 超时是
+  `SESSION_LOAD_TIMEOUT_MS`（120s）单源，两个入口不许各写一个值。
+- **关闭只有 `stop()` 一个出口**：`AcpConnection.close()` 只拒 pending、清缓冲，不发 kill。
+  探测/探针类调用（`dsh` 的 `listModels`）用 `close()` 就会每列一次模型漏一个常驻进程。
+
 ## 与内置 `pi` 引擎的区别（别再混为一谈）
 
 |          | `pi`（主引擎）                                                                                              | `pi-acp`（本引擎）                                                              |
@@ -109,9 +128,13 @@ Web UI ──ws──> UniversalAgentService(engine: "pi-acp")
 - `tests/unit/pi-acp-driver.test.ts`：形态声明（`mcpTransport: "none"`、无 fork/历史编辑、档位集合）、
   `session/new` 不带 `mcpServers`、`PI_CODING_AGENT_DIR` 透传、模型/档位在下一轮 `configureSession` 落到
   `session/set_model` / `session/set_mode`、开题前的横幅不进 transcript、`pi --list-models` 解析、探测不谎报。
+- `tests/unit/acp-layer.test.ts`：除既有协议映射外，收场与降级四条——宿主收场回调抛错仍必须收场且下一轮照常开、
+  解析适配器期间点停止（不起进程、不出文本、以 `onError` 收口）、`session/load` 非 `-32601` 回落 `session/new`
+  并换到新会话 id、`-32601` 之后后续回合与重放都不再试。
 - `tests/unit/injected-prompt.test.ts`：三种注入形态（横幅 / skill 块 / 并行简报）的生成方 ↔ 识别方绑定
   （`MarkerService.buildGuidance` 真的能被剥掉）、注入上下文块不算用户内容、引用一段不被误切、
   导入侧 / 对话包 / 转录侧三条清洗口径不许分叉。
 - `tests/unit/session-list-scan.test.ts`：横幅截断出来的会话名要丢掉、首条消息只留人话、增量续扫与整份扫描同口径。
 - `tests/unit/engine-cli.test.ts`：从 npm 装的引擎清单（`pi-acp` 在其中）。
 - `tests/unit/env-registry.test.ts`：`PI_ACP_PI_COMMAND` 已登记（见 [`env-vars.md`](env-vars.md)）。
+- `tests/unit/dsh-acp-probe.test.ts`：`dsh` 的模型探针结束必须关掉子进程输入（`stop()` 是唯一收场出口）。

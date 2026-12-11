@@ -1431,4 +1431,176 @@ describe("AcpAgentDriver", () => {
 			{ id: "3", content: "Run tests", status: "pending" },
 		]);
 	});
+
+	/**
+	 * 收场不能挂在宿主回调「执行完」之后：`finalizeTurn` 里有落盘、快照、onRunEvent，
+	 * 任何一处抛错都不能让 `run.done` 悬着——它一悬，`stopRun` 的关闭回调就永远等不到，
+	 * 槽停在 sealed，之后每一轮都堵在 `closeBarrier()`，连接与子进程也收不掉。
+	 */
+	it("宿主收场回调抛错时仍必须收场，且下一轮照常开", async () => {
+		const children: Array<ReturnType<typeof makeFakeChild>> = [];
+		spawnMock.mockImplementation(() => {
+			const child = makeFakeChild((msg) => {
+				if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: {} };
+				if (msg.method === "session/new") return { sessionId: `acp-next-${children.length}` };
+				if (msg.method === "session/load") return { sessionId: msg.params?.sessionId };
+				if (msg.method === "session/prompt") return { stopReason: "end_turn" };
+				return undefined;
+			});
+			children.push(child);
+			return child;
+		});
+
+		const driver = new TestAcpDriver(process.cwd());
+		const firstSink = makeSink({
+			onTurnComplete: () => {
+				// 宿主侧收场抛错（落盘失败 / 快照异常）不应该把驱动拖死。
+				throw new Error("host finalize blew up");
+			},
+		});
+		const outcome = await Promise.race([
+			driver.sendPrompt("first", undefined, firstSink as unknown as AgentEventSink).then(() => "settled" as const),
+			new Promise<"hung">((resolve) => setTimeout(() => resolve("hung"), 1500)),
+		]);
+		expect(outcome).toBe("settled");
+
+		const secondSink = makeSink();
+		await driver.sendPrompt("second", undefined, secondSink as unknown as AgentEventSink);
+		expect(secondSink.onTurnComplete).toHaveBeenCalledTimes(1);
+		expect(secondSink.onError).not.toHaveBeenCalled();
+	});
+
+	/**
+	 * 「停止」必须在**起进程之前**就生效。等上一轮关闭、解析/自动安装适配器都可能要几秒到几分钟，
+	 * 这段时间里 `active` 还没登记，旧实现直接 return，于是用户点了停止、引擎照跑工具。
+	 */
+	it("解析适配器期间点停止：不起进程、不出文本，下一轮不受影响", async () => {
+		class DeferredLaunchDriver extends TestAcpDriver {
+			gate?: Promise<void>;
+			launchStarted = false;
+			protected override async resolveLaunchAsync(cwd: string): Promise<AcpLaunchSpec> {
+				this.launchStarted = true;
+				if (this.gate) await this.gate;
+				return this.resolveLaunch(cwd);
+			}
+		}
+
+		const child = makeFakeChild((msg) => {
+			if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: {} };
+			if (msg.method === "session/new") return { sessionId: "acp-1" };
+			if (msg.method === "session/prompt") return { stopReason: "end_turn" };
+			return undefined;
+		});
+		spawnMock.mockReturnValue(child);
+
+		const driver = new DeferredLaunchDriver(process.cwd());
+		let releaseLaunch!: () => void;
+		driver.gate = new Promise<void>((resolve) => {
+			releaseLaunch = resolve;
+		});
+		const sink = makeSink();
+		const running = driver.sendPrompt("hi", undefined, sink as unknown as AgentEventSink);
+		await vi.waitFor(() => expect(driver.launchStarted).toBe(true));
+		await driver.abort();
+		releaseLaunch();
+		await running;
+
+		expect(spawnMock).not.toHaveBeenCalled();
+		expect(sink.onTextDelta).not.toHaveBeenCalled();
+		expect(sink.onTurnComplete).not.toHaveBeenCalled();
+		// 这一代没起回合，但必须给一个终态：只等 onTurnComplete/onError 的调用方不能等挂。
+		expect(sink.onError).toHaveBeenCalledTimes(1);
+		expect(String((sink.onError as any).mock.calls[0][0]?.message)).toContain("stopped before the turn started");
+
+		// 停止只属于被它打断的那一代，不能连坐下一次呈报。
+		const nextSink = makeSink();
+		await driver.sendPrompt("after stop", undefined, nextSink as unknown as AgentEventSink);
+		expect(spawnMock).toHaveBeenCalledTimes(1);
+		expect(nextSink.onTurnComplete).toHaveBeenCalledTimes(1);
+	});
+
+	/**
+	 * 存量 `sessionId` 失效（适配器升级 / 会话文件被清 / 换机恢复）不能把对话永久打死：
+	 * `-32601` 只是其中一种，其余错误同样要回落 `session/new`。
+	 */
+	it("session/load 失败（非 -32601）回落 session/new，会话自动换到新 id", async () => {
+		const methods: string[] = [];
+		let created = 0;
+		spawnMock.mockImplementation(() =>
+			makeFakeChild((msg) => {
+				methods.push(msg.method);
+				if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+				if (msg.method === "session/new") {
+					created += 1;
+					return { sessionId: `acp-${created}` };
+				}
+				if (msg.method === "session/load") {
+					if (msg.params?.sessionId === "acp-gone")
+						return { __rpcError: { code: -32000, message: "session not found: acp-gone" } };
+					return { sessionId: msg.params?.sessionId };
+				}
+				if (msg.method === "session/prompt") return { stopReason: "end_turn" };
+				return undefined;
+			}),
+		);
+
+		const driver = new TestAcpDriver(process.cwd());
+		await driver.resumeSession("acp-gone");
+		const sink = makeSink();
+		await driver.sendPrompt("hi", undefined, sink as unknown as AgentEventSink);
+
+		expect(sink.onError).not.toHaveBeenCalled();
+		expect(sink.onTurnComplete).toHaveBeenCalledTimes(1);
+		expect(methods).toContain("session/load");
+		expect(methods).toContain("session/new");
+		// 对话必须落到新建出来的引擎会话上，否则下一轮还在拿一个不存在的 id 重试。
+		expect(driver.getActiveSessionId()).toBe("acp-1");
+
+		methods.length = 0;
+		const nextSink = makeSink();
+		await driver.sendPrompt("again", undefined, nextSink as unknown as AgentEventSink);
+		expect(nextSink.onError).not.toHaveBeenCalled();
+		expect(methods).not.toContain("session/new");
+	});
+
+	/**
+	 * 「这个二进制没有 load」是二进制级事实：一旦运行期证伪，实时回合与历史重放读同一份记忆，
+	 * 不许各自再推一遍，也不许再为它白起一次进程。
+	 */
+	it("load 方法不存在（-32601）后，后续回合与重放都不再试", async () => {
+		spawnMock.mockImplementation(() =>
+			makeFakeChild((msg) => {
+				if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+				if (msg.method === "session/new") return { sessionId: "acp-1" };
+				if (msg.method === "session/load") return { __rpcError: { code: -32601, message: "method not found" } };
+				if (msg.method === "session/prompt") return { stopReason: "end_turn" };
+				return undefined;
+			}),
+		);
+
+		const driver = new TestAcpDriver(process.cwd());
+		await driver.resumeSession("acp-1");
+		await driver.sendPrompt("first", undefined, makeSink() as unknown as AgentEventSink);
+		const spawnsAfterFirstTurn = spawnMock.mock.calls.length;
+
+		const messages: any[] = [];
+		const child = makeFakeChild((msg) => {
+			messages.push(msg);
+			if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+			if (msg.method === "session/new") return { sessionId: "acp-2" };
+			if (msg.method === "session/prompt") return { stopReason: "end_turn" };
+			return undefined;
+		});
+		spawnMock.mockReturnValueOnce(child);
+		const sink = makeSink();
+		await driver.sendPrompt("second", undefined, sink as unknown as AgentEventSink);
+		expect(sink.onError).not.toHaveBeenCalled();
+		expect(messages.some((m) => m.method === "session/load")).toBe(false);
+
+		// 重放同样不该为一个已证伪的方法再起一次进程。
+		const spawnsBeforeReplay = spawnMock.mock.calls.length;
+		expect(await driver.replaySession("acp-2", makeSink() as unknown as AgentEventSink)).toBe(false);
+		expect(spawnMock.mock.calls.length).toBe(spawnsBeforeReplay);
+		expect(spawnsAfterFirstTurn).toBeGreaterThan(0);
+	});
 });

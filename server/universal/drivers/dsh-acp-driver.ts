@@ -403,7 +403,9 @@ export class DshAcpDriver extends AcpAgentDriver {
 					await connection.request("session/close", { sessionId: sessionResult.sessionId }, 2_000).catch(() => {});
 				}
 			} finally {
-				connection.close();
+				// 探测完必须收掉子进程：`close()` 只拒 pending、清缓冲，不发 kill，
+				// 用它会每次列模型都留一个常驻 `dsh acp`（`stop()` 是唯一收场出口）。
+				await connection.stop();
 			}
 		} catch (err) {
 			probeError = err instanceof Error ? err.message : String(err);

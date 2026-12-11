@@ -255,13 +255,15 @@ export class AcpConnection {
 		if (this.closed) return;
 		try {
 			this.buffer += this.decoder.write(chunk);
-			if (this.buffer.length > MAX_LINE_BUFFER_BYTES) throw new Error(`${this.label} event exceeds limit`);
 			let newline: number;
 			while ((newline = this.buffer.indexOf("\n")) >= 0) {
 				const line = this.buffer.slice(0, newline);
 				this.buffer = this.buffer.slice(newline + 1);
 				this.handle(line);
 			}
+			// 上限只管「一条还没收到换行的残留行」：放到切行之前判，会把一条刚好接近上限、
+			// 但已经在本次 chunk 里合法结束的消息当成超限，直接关连接。
+			if (this.buffer.length > MAX_LINE_BUFFER_BYTES) throw new Error(`${this.label} event exceeds limit`);
 		} catch (error) {
 			this.close(error instanceof Error ? error : new Error(String(error)));
 		}
