@@ -37,7 +37,6 @@ const SKIP = [
 	"/plugins/legado-web/client/",
 	"/plugins/vscode-editor/client/",
 	"/plugins/db-client/client/",
-	"/plugins/mermaid/client/",
 	"/plugins/run-trace/client/",
 	"/plugins/wechat-ilink/client/",
 	"/plugins/page-picker/extension/",
