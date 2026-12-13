@@ -5,13 +5,15 @@
 }
 
 .notif-badge {
+	position: absolute;
+	top: -3px;
+	right: -4px;
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	min-width: 16px;
-	height: 16px;
+	min-width: 15px;
+	height: 15px;
 	padding: 0 4px;
-	margin-left: 4px;
 	border-radius: 999px;
 	background: var(--accent);
 	color: var(--accent-contrast);
@@ -19,6 +21,23 @@
 	font-weight: 600;
 	line-height: 1;
 	font-variant-numeric: tabular-nums;
+	pointer-events: none;
+	box-shadow: 0 0 0 1.5px var(--bg);
+}
+
+.plugin-topbar-menu.portal .notif-badge {
+	position: static;
+	margin-left: auto;
+	box-shadow: none;
+}
+
+.statusbar .notif-badge,
+.footer .notif-badge {
+	position: static;
+	margin-left: 2px;
+	height: 14px;
+	min-width: 14px;
+	box-shadow: none;
 }
 
 .notif-popover.dd-menu {

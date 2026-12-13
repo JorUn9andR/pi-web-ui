@@ -78,6 +78,14 @@ backgroundExecutors.register({
 内置定时任务也从「模块顶层直接 `scheduler.start()`」改为注册成 `kind: "boot"` 的执行者，
 于是它的启用时机、失败与健康快照与插件一致。
 
+它的 health 不只看「有几个任务」：判据在 `schedulerHealth()`（`server/scheduler-tasks.ts`），
+**到期了、也没在跑**才算调度器坏了（定时器停摆 / 时间跳变）；超过 `SCHEDULER_OVERDUE_GRACE_MS`
+（默认单轮预算 ×2）才报，避免「合法长跑把别的任务挤在并发上限后面」被当成故障。
+另一条是**在飞太久没收尾**：预算到点只请求停止（`abort`），不能证明执行器真停了，所以按
+`runningSince` 判 `SCHEDULER_STUCK_MS`（60min，`stats.stuck`）——只看「到期未触发」看不见一个卡死的轮次
+（它正是在跑，能让调度器永远报 ok）。任务自己失败（目标项目没了 / 引擎不支持）另算 `stats.lastRunFailed`：
+那是任务坏了，不是调度坏了。
+
 ## 3. 观测：`/api/health`
 
 ```jsonc
@@ -98,7 +106,11 @@ backgroundExecutors.register({
 			"id": "scheduler",
 			"kind": "boot",
 			"state": "running",
-			"health": { "ok": true, "detail": "3 task(s), 2 enabled" },
+			"health": {
+				"ok": true,
+				"detail": "3 task(s), 2 enabled, 0 running",
+				"stats": { "tasks": 3, "enabled": 2, "running": 0, "overdue": 0, "stuck": 0, "lastRunFailed": 0 },
+			},
 		},
 	],
 	"unhealthy": [], // 只列 boot 类里 pending/failed/unhealthy 的，运维脚本看这个就够
@@ -119,12 +131,12 @@ backgroundExecutors.register({
 ### 4.1 提问与审批不再永久挂起
 
 无人值守会话 = 伪客户端会话：`plugin:<id>:<account>`、`scheduler:<id>`、`canvas*`（判定唯一来源是
-`packages/keel/src/client-id-utils.ts` 的 `isPseudoClientId`）。这类会话没有人在看 UI，所以：
+`server/core/runtime/client-id-utils.ts` 的 `isPseudoClientId`）。这类会话没有人在看 UI，所以：
 
-| 场景                | 行为                                                                                                                | 事实源                                                         |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
-| `ask_user_question` | 按 `questionTimeoutSeconds`（默认 240s，设置面板可调）超时，返回 `{status:"timed_out"}`                             | `packages/keel/src/pending-question.ts` · `askUser()`          |
-| 工具审批            | `unattendedApprovalTimeoutMs()` 返回超时（默认 120s，`KEEL_UNATTENDED_APPROVAL_TIMEOUT` 可覆盖，上限 1h）→ **拒绝** | `packages/keel/src/tool-approval.ts` · `requestToolApproval()` |
+| 场景                | 行为                                                                                                                | 事实源                                                           |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| `ask_user_question` | 按 `questionTimeoutSeconds`（默认 240s，设置面板可调）超时，返回 `{status:"timed_out"}`                             | `server/core/runtime/pending-question.ts` · `askUser()`          |
+| 工具审批            | `unattendedApprovalTimeoutMs()` 返回超时（默认 120s，`KEEL_UNATTENDED_APPROVAL_TIMEOUT` 可覆盖，上限 1h）→ **拒绝** | `server/core/runtime/tool-approval.ts` · `requestToolApproval()` |
 
 两条硬约定：
 

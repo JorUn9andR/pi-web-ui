@@ -11,12 +11,23 @@ import {
 	FiRefreshCw,
 	FiSave,
 	FiSearch,
+	FiTag,
 	FiTrash2,
 	FiX,
 } from "react-icons/fi";
 import { requestJson } from "../api-client";
+import { HostIcon } from "../host-icon";
 import { useT } from "../i18n";
 import { useOverlayZIndex } from "../overlay-stack";
+import {
+	botIdOfMemoryPath,
+	memoryNodeLabel,
+	memoryPathLabels,
+	splitMemoryScopePath,
+	type MemoryLabelSources,
+	type MemoryNodeKind,
+} from "../memory-label";
+import { BotMemoryDialog } from "./BotMemoryDialog";
 import "./memory-explorer.css";
 
 interface MemoryDocMeta {
@@ -75,6 +86,11 @@ const SLASH_COMMANDS: SlashCommand[] = [
 
 export interface MemoryExplorerModalProps {
 	onClose: () => void;
+	/**
+	 * 打开后要落到的路径（相对 `<dataDir>/memory`）：`bot/<id>` 落到该 Bot 的第一篇，
+	 * `bot/<id>/MEMORY.md` 落到那一篇；空 = 打开第一篇（顶栏入口的旧行为）。
+	 */
+	initialPath?: string;
 }
 
 function renderInlineMarkdown(text: string): string {
@@ -89,33 +105,28 @@ function renderInlineMarkdown(text: string): string {
 		.replace(/`([^`]+)`/g, "<code>$1</code>");
 }
 
-function splitScopeAndRelPath(raw: string): { scope: string; path: string } | null {
-	const cleaned = raw.trim().replace(/\\/g, "/").replace(/^\/+/, "");
-	if (!cleaned) return null;
-	const parts = cleaned.split("/").filter(Boolean);
-	if (parts.length === 1) {
-		const file = parts[0].toLowerCase().endsWith(".md") ? parts[0] : `${parts[0]}.md`;
-		return { scope: "global", path: file };
-	}
-	const fileRaw = parts[parts.length - 1];
-	const file = fileRaw.toLowerCase().endsWith(".md") ? fileRaw : `${fileRaw}.md`;
-	const multiNs = new Set(["bot", "plugin", "workspace"]);
-	if (multiNs.has(parts[0]) && parts.length >= 3) {
-		return { scope: `${parts[0]}/${parts[1]}`, path: [...parts.slice(2, -1), file].join("/") };
-	}
-	return { scope: parts[0], path: [...parts.slice(1, -1), file].join("/") };
+/** 文档的 memory 相对路径（别名键、定位、面包屑共用同一种写法）。 */
+function fullDocPath(doc: { scope: string; path: string }): string {
+	return `${doc.scope}/${doc.path}`;
 }
 
-function findFirstDoc(folders: MemoryTreeFolder[], docs: MemoryDocMeta[]): MemoryDocMeta | null {
-	if (docs.length > 0) return docs[0];
-	for (const f of folders) {
-		const hit = findFirstDoc(f.folders, f.docs);
+/** 深度优先找第一篇满足条件的文档；`full` 是 memory 相对路径。 */
+function findDocWhere(
+	folders: MemoryTreeFolder[],
+	docs: MemoryDocMeta[],
+	match: (full: string) => boolean,
+): MemoryDocMeta | null {
+	for (const doc of docs) {
+		if (match(fullDocPath(doc))) return doc;
+	}
+	for (const folder of folders) {
+		const hit = findDocWhere(folder.folders, folder.docs, match);
 		if (hit) return hit;
 	}
 	return null;
 }
 
-export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
+export function MemoryExplorerModal({ onClose, initialPath }: MemoryExplorerModalProps) {
 	const t = useT();
 	const zIndex = useOverlayZIndex();
 
@@ -123,6 +134,13 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 	const [treeDocs, setTreeDocs] = useState<MemoryDocMeta[]>([]);
 	const [collapsedFolders, setCollapsedFolders] = useState<Set<string>>(new Set());
 	const [stats, setStats] = useState<MemoryIndexStats | null>(null);
+	// 显示别名（服务端 `<dataDir>/memory/.aliases.json` 的投影）：只换标签，不换路径。
+	const [aliases, setAliases] = useState<Record<string, string>>({});
+	// `bot/<id>` 这一级的显示名来自注册表；读不到就回落到 id，面板不因此失败。
+	const [botNames, setBotNames] = useState<Record<string, string>>({});
+	const [aliasDraft, setAliasDraft] = useState<{ kind: MemoryNodeKind; path: string; value: string } | null>(null);
+	// 结构化记忆条目（来源/置信度/命中/晋升）仍住 `BotMemoryDialog`：入口从 Bot 行搬到面板里。
+	const [botEntriesId, setBotEntriesId] = useState<string | null>(null);
 
 	const [activeDoc, setActiveDoc] = useState<{ scope: string; path: string } | null>(null);
 	const [content, setContent] = useState("");
@@ -157,7 +175,8 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 
 	const saveTimerRef = useRef<number | null>(null);
 	const activeLineRef = useRef<HTMLTextAreaElement | null>(null);
-	const autoOpenedRef = useRef(false);
+	const focusAppliedRef = useRef(false);
+	const pendingScrollRef = useRef<string | null>(null);
 
 	const openDoc = useCallback(async (targetScope: string, path: string, range?: { start: number; end: number }) => {
 		try {
@@ -176,35 +195,112 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 		}
 	}, []);
 
+	/**
+	 * 打开时落到哪里：给了 `initialPath` 就落到它（`bot/<id>` 落到该 Bot 第一篇，
+	 * 文章路径就落那一篇，空文件夹就只展开、不抢着打开别人的文档）。
+	 */
+	const applyInitialFocus = useCallback(
+		async (folders: MemoryTreeFolder[], docs: MemoryDocMeta[]) => {
+			const target = String(initialPath ?? "")
+				.trim()
+				.replace(/\\/g, "/")
+				.replace(/^\/+|\/+$/g, "");
+			if (!target) {
+				const first = findDocWhere(folders, docs, () => true);
+				if (first) await openDoc(first.scope, first.path);
+				return;
+			}
+			// 展开到目标：目标可能是文件夹（含它的祖先），也可能是文章。
+			const parts = target.split("/").filter(Boolean);
+			const prefixes: string[] = [];
+			for (let i = 1; i <= parts.length; i++) prefixes.push(parts.slice(0, i).join("/"));
+			setCollapsedFolders((prev) => {
+				const next = new Set(prev);
+				for (const prefix of prefixes) next.delete(prefix);
+				return next;
+			});
+			pendingScrollRef.current = target;
+			const exact = findDocWhere(folders, docs, (full) => full === target);
+			if (exact) {
+				await openDoc(exact.scope, exact.path);
+				return;
+			}
+			const inside = findDocWhere(folders, docs, (full) => full.startsWith(`${target}/`));
+			if (inside) await openDoc(inside.scope, inside.path);
+		},
+		[initialPath, openDoc],
+	);
+
 	const loadTree = useCallback(async () => {
 		try {
 			const [treeRes, statsRes] = await Promise.all([
-				requestJson<{ ok: boolean; folders: MemoryTreeFolder[]; docs: MemoryDocMeta[] }>("/api/memory/tree?scope=*"),
+				requestJson<{
+					ok: boolean;
+					folders: MemoryTreeFolder[];
+					docs: MemoryDocMeta[];
+					aliases?: Record<string, string>;
+				}>("/api/memory/tree?scope=*"),
 				requestJson<{ ok: boolean; stats: MemoryIndexStats }>("/api/memory/stats"),
 			]);
 			const folders = treeRes.folders ?? [];
 			const docs = treeRes.docs ?? [];
 			setTreeFolders(folders);
 			setTreeDocs(docs);
+			setAliases(treeRes.aliases ?? {});
 			if (statsRes.stats) setStats(statsRes.stats);
-			if (!autoOpenedRef.current) {
-				autoOpenedRef.current = true;
-				const first = findFirstDoc(folders, docs);
-				if (first) void openDoc(first.scope, first.path);
+			if (!focusAppliedRef.current) {
+				focusAppliedRef.current = true;
+				void applyInitialFocus(folders, docs);
 			}
 		} catch {
 			setTreeFolders([]);
 			setTreeDocs([]);
 		}
-	}, [openDoc]);
+	}, [applyInitialFocus]);
 
 	useEffect(() => {
 		void loadTree();
 	}, [loadTree]);
 
+	// Bot 名字：`bot/<id>` 这一级要显示"谁"，事实源是注册表投影；失败就留空，标签回落到 id。
+	useEffect(() => {
+		let alive = true;
+		void requestJson<{ bots?: { id?: string; name?: string }[] }>("/api/device-center/local-bots")
+			.then((res) => {
+				if (!alive) return;
+				const next: Record<string, string> = {};
+				for (const bot of res.bots ?? []) {
+					if (typeof bot?.id === "string" && typeof bot?.name === "string" && bot.name.trim()) {
+						next[bot.id] = bot.name.trim();
+					}
+				}
+				setBotNames(next);
+			})
+			.catch(() => {
+				// 注册表读不到只影响标签，不影响记忆本身
+			});
+		return () => {
+			alive = false;
+		};
+	}, []);
+
+	// 定位到目标行（jsdom 没有 scrollIntoView，取不到就跳过）。
+	useEffect(() => {
+		const target = pendingScrollRef.current;
+		if (!target) return;
+		const row = Array.from(document.querySelectorAll<HTMLElement>("[data-mem-path]")).find(
+			(el) => el.getAttribute("data-mem-path") === target,
+		);
+		if (!row) return;
+		row.scrollIntoView?.({ block: "nearest" });
+		pendingScrollRef.current = null;
+	}, [treeFolders, treeDocs, activeDoc]);
+
 	useEffect(() => {
 		const onKey = (e: KeyboardEvent) => {
 			if (e.key === "Escape") {
+				// 嵌套的结构化记忆面板自己会收 Esc；别把外层记忆面板一起关掉。
+				if (botEntriesId) return;
 				if (pendingDelete) setPendingDelete(null);
 				else if (ctxMenu) setCtxMenu(null);
 				else onClose();
@@ -217,7 +313,7 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 			window.removeEventListener("keydown", onKey);
 			window.removeEventListener("click", onClickAway);
 		};
-	}, [onClose, ctxMenu]);
+	}, [botEntriesId, onClose, ctxMenu, pendingDelete]);
 
 	const persistDoc = useCallback(
 		async (targetScope: string, path: string, nextContent: string) => {
@@ -288,7 +384,7 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 			await loadTree();
 			return;
 		}
-		const parsed = splitScopeAndRelPath(combined);
+		const parsed = splitMemoryScopePath(combined);
 		if (!parsed) return;
 		const title = parsed.path.split("/").pop()?.replace(/\.md$/i, "") ?? "Note";
 		const template = `---\ntitle: ${title}\ntags: []\n---\n\n# ${title}\n\n`;
@@ -397,6 +493,53 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 		await loadTree();
 	};
 
+	const labelSources: MemoryLabelSources = useMemo(() => ({ aliases, botNames }), [aliases, botNames]);
+
+	/** 单个节点（文件夹/文章）的显示名：别名 > Bot 名 > 原名，规则住在 `../memory-label`。 */
+	const labelOf = useCallback(
+		(node: { kind: MemoryNodeKind; path: string; name: string }) => memoryNodeLabel(node, labelSources),
+		[labelSources],
+	);
+
+	/** 面包屑/搜索结果/确认框里的整条路径标签（同一规则逐级套用）。 */
+	const labelLine = useCallback(
+		(path: string) =>
+			memoryPathLabels({ path, kind: "doc" }, labelSources)
+				.map((part) => part.label)
+				.join(" / "),
+		[labelSources],
+	);
+
+	/** 设置/清除显示别名（空串 = 清除，回退原名）。只换标签，不碰文档与索引。 */
+	const commitAlias = useCallback(async (kind: MemoryNodeKind, path: string, value: string) => {
+		setAliasDraft(null);
+		try {
+			const res = await requestJson<{ ok: boolean; aliases?: Record<string, string> }>("/api/memory/alias", {
+				method: "PUT",
+				body: { kind, path, alias: value },
+			});
+			setAliases(res.aliases ?? {});
+		} catch (err) {
+			setSaveState("error");
+			setSaveNote(err instanceof Error ? err.message : String(err));
+		}
+	}, []);
+
+	/** 就地改别名：先把祖先展开，再把该行的名字换成输入框。 */
+	const startAliasEdit = useCallback(
+		(kind: MemoryNodeKind, path: string) => {
+			const parts = path.split("/").filter(Boolean);
+			setCollapsedFolders((prev) => {
+				const next = new Set(prev);
+				for (let i = 1; i <= parts.length; i++) next.delete(parts.slice(0, i).join("/"));
+				return next;
+			});
+			setAliasDraft({ kind, path, value: aliases[path] ?? "" });
+			setCtxMenu(null);
+		},
+		[aliases],
+	);
+
 	const lines = useMemo(() => content.replace(/\r\n/g, "\n").split("\n"), [content]);
 
 	const filteredSlash = useMemo(() => {
@@ -462,14 +605,37 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 
 	const renderDocRow = (doc: MemoryDocMeta) => {
 		const isActive = activeDoc?.scope === doc.scope && activeDoc?.path === doc.path;
+		const full = fullDocPath(doc);
+		const editing = aliasDraft?.kind === "doc" && aliasDraft.path === full;
 		return (
 			<div
 				key={`${doc.scope}:${doc.path}`}
+				data-mem-path={full}
 				className={`doc-row ${isActive ? "active" : ""}`}
 				onClick={() => void openDoc(doc.scope, doc.path)}
 				onContextMenu={(e) => openContextMenu(e, { kind: "doc", scope: doc.scope, path: doc.path, name: doc.name })}
 			>
-				<span title={`${doc.scope}/${doc.path}`}>{doc.name}</span>
+				{editing ? (
+					<input
+						autoFocus
+						aria-label={t("memoryAliasSet")}
+						className="inline-input alias-input"
+						placeholder={t("memoryAliasPlaceholder", { name: doc.name })}
+						value={aliasDraft.value}
+						onChange={(e) => setAliasDraft({ kind: "doc", path: full, value: e.target.value })}
+						onClick={(e) => e.stopPropagation()}
+						onBlur={() => setAliasDraft((cur) => (cur?.path === full ? null : cur))}
+						onKeyDown={(e) => {
+							if (e.key === "Enter") void commitAlias("doc", full, aliasDraft.value);
+							if (e.key === "Escape") {
+								e.stopPropagation();
+								setAliasDraft(null);
+							}
+						}}
+					/>
+				) : (
+					<span title={full}>{labelOf({ kind: "doc", path: full, name: doc.name })}</span>
+				)}
 				<button
 					type="button"
 					className="doc-del"
@@ -488,7 +654,7 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 	const renderFolder = (folder: MemoryTreeFolder) => {
 		const isCollapsed = collapsedFolders.has(folder.path);
 		return (
-			<div key={folder.path}>
+			<div key={folder.path} data-mem-path={folder.path}>
 				<div
 					className="folder-row"
 					onClick={() =>
@@ -503,7 +669,27 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 				>
 					<div className="folder-left">
 						<FiFolder size={13} />
-						<span title={folder.path}>{folder.name}</span>
+						{aliasDraft?.kind === "folder" && aliasDraft.path === folder.path ? (
+							<input
+								autoFocus
+								aria-label={t("memoryAliasSet")}
+								className="inline-input alias-input"
+								placeholder={t("memoryAliasPlaceholder", { name: folder.name })}
+								value={aliasDraft.value}
+								onChange={(e) => setAliasDraft({ kind: "folder", path: folder.path, value: e.target.value })}
+								onClick={(e) => e.stopPropagation()}
+								onBlur={() => setAliasDraft((cur) => (cur?.path === folder.path ? null : cur))}
+								onKeyDown={(e) => {
+									if (e.key === "Enter") void commitAlias("folder", folder.path, aliasDraft.value);
+									if (e.key === "Escape") {
+										e.stopPropagation();
+										setAliasDraft(null);
+									}
+								}}
+							/>
+						) : (
+							<span title={folder.path}>{labelOf({ kind: "folder", path: folder.path, name: folder.name })}</span>
+						)}
 					</div>
 					<button
 						type="button"
@@ -737,7 +923,10 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 		return nodes;
 	};
 
-	const crumbParts = activeDoc ? [...activeDoc.scope.split("/"), ...activeDoc.path.split("/")] : [];
+	// 面包屑与搜索结果都用同一条标签规则：定位照旧认路径，显示名可以是别名或 Bot 名。
+	const crumbParts = activeDoc ? memoryPathLabels({ path: fullDocPath(activeDoc), kind: "doc" }, labelSources) : [];
+	// 当前视野属于哪个 Bot：优先看打开的文章，其次看这次打开时定位的目标（空记忆目录也要能进结构化面板）。
+	const botIdInView = botIdOfMemoryPath(activeDoc ? fullDocPath(activeDoc) : String(initialPath ?? "").trim());
 
 	return (
 		<div className="mem-backdrop" style={{ zIndex }}>
@@ -831,8 +1020,8 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 										onClick={() => void openDoc(hit.scope, hit.path, { start: hit.startLine, end: hit.endLine })}
 									>
 										<div className="hit-meta">
-											<span>
-												{hit.scope}/{hit.path}#L{hit.startLine}
+											<span title={`${hit.scope}/${hit.path}#L${hit.startLine}`}>
+												{labelLine(`${hit.scope}/${hit.path}`)}#L{hit.startLine}
 											</span>
 											<span>{hit.score}</span>
 										</div>
@@ -855,10 +1044,12 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 					<header className="topbar">
 						<div className="crumb">
 							<span>{t("memoryModalTitle")}</span>
-							{crumbParts.map((seg, i) => (
-								<span key={`${seg}-${i}`} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+							{crumbParts.map((part, i) => (
+								<span key={part.path} style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
 									<span>/</span>
-									<span className={i === crumbParts.length - 1 ? "cur" : ""}>{seg}</span>
+									<span className={i === crumbParts.length - 1 ? "cur" : ""} title={part.path}>
+										{part.label}
+									</span>
 								</span>
 							))}
 						</div>
@@ -929,6 +1120,17 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 										<FiTrash2 size={13} />
 									</button>
 								</>
+							)}
+							{botIdInView && (
+								<button
+									type="button"
+									className="top-btn"
+									title={t("memoryBotEntriesTip")}
+									onClick={() => setBotEntriesId(botIdInView)}
+								>
+									<HostIcon name="brain" />
+									{t("memoryBotEntries")}
+								</button>
 							)}
 							<button type="button" className="icon-btn" onClick={onClose} title={t("close")}>
 								<FiX size={16} />
@@ -1044,6 +1246,16 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 								<div className="ctx-sep" />
 								<button
 									type="button"
+									className="ctx-item"
+									title={t("memoryAliasTip")}
+									onClick={() => startAliasEdit("folder", ctxMenu.path)}
+								>
+									<FiTag size={13} />
+									{t("memoryAliasSet")}
+								</button>
+								<div className="ctx-sep" />
+								<button
+									type="button"
 									className="ctx-item danger"
 									onClick={() => {
 										setPendingDelete({ kind: "folder", path: ctxMenu.path, label: ctxMenu.path });
@@ -1077,6 +1289,15 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 								>
 									<FiDownload size={13} />
 									{t("memoryExportMd")}
+								</button>
+								<button
+									type="button"
+									className="ctx-item"
+									title={t("memoryAliasTip")}
+									onClick={() => startAliasEdit("doc", `${ctxMenu.scope}/${ctxMenu.path}`)}
+								>
+									<FiTag size={13} />
+									{t("memoryAliasSet")}
 								</button>
 								<div className="ctx-sep" />
 								<button
@@ -1116,6 +1337,13 @@ export function MemoryExplorerModal({ onClose }: MemoryExplorerModalProps) {
 					</div>
 				)}
 			</div>
+			{botEntriesId && (
+				<BotMemoryDialog
+					botId={botEntriesId}
+					botName={botNames[botEntriesId] ?? botEntriesId}
+					onClose={() => setBotEntriesId(null)}
+				/>
+			)}
 		</div>
 	);
 }

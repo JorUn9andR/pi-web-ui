@@ -13,6 +13,7 @@ import { FiCpu, FiEye, FiRefreshCw, FiSearch, FiSettings, FiZap } from "react-ic
 import type { ModelInfo, ProviderKeyInfo } from "../types";
 import { DropdownItem } from "./Dropdown";
 import { useT } from "../i18n";
+import { bareModelId } from "../model-key";
 import { fetchModelUsage, loadModelUsage, sortByUsage } from "../model-usage";
 import { appSend } from "../app-globals";
 
@@ -64,25 +65,20 @@ export function resolveCurrentModelRef(
 	const splitAt = ref.indexOf("/");
 	const rawProvider = splitAt > 0 ? ref.slice(0, splitAt) : "";
 	const rawModelId = splitAt > 0 ? ref.slice(splitAt + 1) : ref;
-	const bareId = (id: string) => (id.includes("/") ? id.slice(id.indexOf("/") + 1) : id);
 	const hit =
 		models.find((m) => m.id === ref) ??
-		models.find((m) => `${m.provider}/${bareId(m.id)}` === ref) ??
-		models.find((m) => m.provider === rawProvider && bareId(m.id) === rawModelId) ??
+		models.find((m) => `${m.provider}/${bareModelId(m.id)}` === ref) ??
+		models.find((m) => m.provider === rawProvider && bareModelId(m.id) === rawModelId) ??
 		null;
 	const provider = hit?.provider || rawProvider;
 	const keys = provider ? providerKeys?.[provider] : undefined;
 	return {
 		modelName: hit?.name || rawModelId,
-		modelId: hit ? bareId(hit.id) : rawModelId,
+		modelId: hit ? bareModelId(hit.id) : rawModelId,
 		provider,
 		providerLabel: providerLabel(provider, providers),
 		keyName: keys && keys.length > 1 ? (keys.find((k) => k.active)?.name ?? null) : null,
 	};
-}
-
-function bareModelId(id: string): string {
-	return id.includes("/") ? id.slice(id.indexOf("/") + 1) : id;
 }
 
 export interface UniversalModelPickerProps {

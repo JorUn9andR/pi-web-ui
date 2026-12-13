@@ -2,21 +2,21 @@
  * 回归：面板底部「自动清理」对**已结束的后台任务**曾经无效。
  *
  * 症状：面板攒到 200 条「已完成 · exit=0」，设置成「闲置 30 分钟」也一条都不掉。
- * 根因：`bgAutoCleanupMin` 只被 `BgServerTracker.cleanStale()` 消费，而它只扫**端口行**；
+ * 根因：`bgAutoCleanupMin` 只被端口行的 `cleanStale()` 消费（那套已删除），
  * 面板上的已完成行是 `BgTaskRegistry` 的终态 job 行（只有条数上限 `maxRetained` 兜底），
  * 从不参与时间阈值清理。同一个面板、同一个闲置语义，就不该有两套阈值。
  *
  * 这里钉住三件事：
  *   1. 注册表按**结束时间**过期终态记录（运行中的不动、文件一起删、批量只触发一次 onChange）；
  *   2. 视图层只过期**本客户端看得见**的记录（别人的任务不许被我的清理扫掉）；
- *   3. `BgServerTracker.cleanup()` 是自动清理的唯一入口：job 行与端口行吃同一个阈值，一条 notice 说清两件事。
+ *   3. `BackgroundRows.cleanup()` 是自动清理的唯一入口：删到期终态记录，一条 notice 说清。
  */
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { BgTaskRegistry, ClientJobs } from "../../server/bg-tasks/index.js";
-import { BgServerTracker } from "../../server/bg-servers.js";
+import { BackgroundRows } from "../../server/bg-servers.js";
 import type { ServerMessage } from "../../server/protocol.js";
 
 const dirs: string[] = [];
@@ -112,11 +112,11 @@ describe("ClientJobs.pruneTerminalOlderThan（按客户端收窄）", () => {
 	});
 });
 
-describe("BgServerTracker.cleanup 是自动清理的唯一入口", () => {
+describe("BackgroundRows.cleanup 是自动清理的唯一入口", () => {
 	function makeTracker(pruneFinishedJobs?: (thresholdMs: number) => string[]) {
 		const frames: ServerMessage[] = [];
 		const notices: ServerMessage[] = [];
-		const tracker = new BgServerTracker({
+		const tracker = new BackgroundRows({
 			emit: (msg) => (msg.type === "notice" ? notices.push(msg) : frames.push(msg)),
 			flushSnapshot: () => {},
 			isDisposed: () => false,
@@ -129,27 +129,27 @@ describe("BgServerTracker.cleanup 是自动清理的唯一入口", () => {
 		return notices.flatMap((m) => (m.type === "notice" && m.level === "info" ? [m.text] : []));
 	}
 
-	it("job 行与端口行吃同一个阈值，一条 notice 说清两件事", async () => {
+	it("按阈值删已结束的 job 记录：返回 job: 前缀标识，并推一帧", async () => {
 		const calls: number[] = [];
 		const { tracker, frames, notices } = makeTracker((thresholdMs) => {
 			calls.push(thresholdMs);
 			return ["job-1", "job-2"];
 		});
 
-		expect(await tracker.cleanup(30 * 60_000, { manual: false })).toEqual([]);
+		expect(await tracker.cleanup(30 * 60_000, { manual: false })).toEqual(["job:job-1", "job:job-2"]);
 		expect(calls).toEqual([30 * 60_000]);
-		// 只有 job 行过期也要推帧，否则面板不会掉行（这正是原来「看起来无效」的一半）。
+		// 有行被删就要推帧，否则面板不会掉行（这正是原来「看起来无效」的一半）。
 		expect(frames.some((m) => m.type === "bg_servers")).toBe(true);
 		const text = infoTexts(notices).join("|");
-		expect(text).toContain("2 条已完成任务");
+		expect(text).toContain("2 条已完成后台任务");
 		expect(text).toContain("30 分钟");
 	});
 
-	it("手动清理没有可清的东西也要说清楚（含 job 行的口径）", async () => {
+	it("手动清理没有可清的东西也要说清楚", async () => {
 		const { tracker, notices } = makeTracker(() => []);
 		expect(await tracker.cleanup(15 * 60_000, { manual: true })).toEqual([]);
 		const text = infoTexts(notices).join("|");
 		expect(text).toContain("没有需要清理的后台任务");
-		expect(text).toContain("运行中的任务都不算");
+		expect(text).toContain("运行中的任务不算");
 	});
 });

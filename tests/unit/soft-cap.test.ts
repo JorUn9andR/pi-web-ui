@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { statsOfSession } from "../../server/core/runtime/adapters/sdk/session-stats.js";
 import { createCoreSettingsAdapter } from "../../server/core-settings-adapter.js";
 import {
 	DEFAULT_COMPACTION_RESERVE_TOKENS,
@@ -64,6 +65,53 @@ describe("effectiveSoftCap", () => {
 		expect(effectiveSoftCap(0, { "xai/grok-4": 190000 }, "xai/grok-4")).toBe(190000);
 		expect(effectiveSoftCap(0, {}, "x")).toBe(0);
 		expect(effectiveSoftCap(300000, {}, null)).toBe(300000);
+	});
+	it("旧配置 provider 大小写写错时，唯一匹配仍生效", () => {
+		expect(effectiveSoftCap(0, { "stepplan/step-5": 400000 }, "StepPlan/step-5")).toBe(400000);
+		expect(effectiveSoftCap(0, { "StepPlan/step-5": 400000 }, "stepplan/step-5")).toBe(400000);
+	});
+	it("精确匹配优先；大小写匹配有歧义时回退全局", () => {
+		expect(effectiveSoftCap(300000, { "StepPlan/step-5": 400000, "stepplan/step-5": 180000 }, "StepPlan/step-5")).toBe(
+			400000,
+		);
+		expect(effectiveSoftCap(300000, { "StepPlan/step-5": 400000, "stepplan/step-5": 180000 }, "STEPPLAN/STEP-5")).toBe(
+			300000,
+		);
+	});
+	it("精确键存在时就到此为止，不被只改大小写的另一行顶掉", () => {
+		expect(effectiveSoftCap(300000, { "StepPlan/step-5": 0, "stepplan/step-5": 180000 }, "StepPlan/step-5")).toBe(
+			300000,
+		);
+		expect(effectiveSoftCap(300000, { "StepPlan/step-5": 180000, "stepplan/step-5": 0 }, "StepPlan/step-5")).toBe(
+			180000,
+		);
+	});
+});
+
+describe("按模型软上限：两条引擎路径共用一份查表", () => {
+	const session = {
+		model: { provider: "StepPlan", id: "step-5", contextWindow: 1_000_000 },
+		messages: [],
+		getSessionStats: () => ({
+			totalMessages: 0,
+			tokens: {},
+			cost: 0,
+			contextUsage: { tokens: 1_000, contextWindow: 1_000_000 },
+		}),
+	};
+	const keelCap = (settings: { softCapTokens?: number; softCapByModel?: Record<string, number> }) =>
+		statsOfSession(session, settings)?.contextUsage?.softCap;
+
+	it("keel 原生路径与通用路径对同一个设置给出同一个上限（含手写的旧键）", () => {
+		const settings = { softCapTokens: 300_000, softCapByModel: { "stepplan/step-5": 400_000 } };
+		expect(keelCap(settings)).toBe(400_000);
+		expect(keelCap(settings)).toBe(effectiveSoftCap(300_000, settings.softCapByModel, "StepPlan/step-5"));
+	});
+
+	it("认不出这个模型时两边都回退全局上限", () => {
+		const settings = { softCapTokens: 300_000, softCapByModel: { "openai/gpt-4o": 120_000 } };
+		expect(keelCap(settings)).toBe(300_000);
+		expect(keelCap(settings)).toBe(effectiveSoftCap(300_000, settings.softCapByModel, "StepPlan/step-5"));
 	});
 });
 

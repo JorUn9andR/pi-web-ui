@@ -26,12 +26,10 @@ import { loadTtsSettings, type TtsSettings } from "./tts";
 import { useWideChat, useHideModelRow } from "./chat-width-settings";
 import { resolveProjectDisplayName, useProjectTitle } from "./title-settings";
 import { useFaviconSettings, resolveInstanceName, syncServerFaviconConfig } from "./favicon-settings";
-import { useUnreadConversationKeys } from "./unread-conversations";
 import { useTheme } from "./theme";
 import { useWallpaperEffect } from "./wallpaper";
 import { showBanner, dismissBanner, dismissBannersWhere } from "./banner-notice";
-import { registerAttachmentSink, registerSessionSwitchSink, composeToComposer, focusComposer } from "./composer-bridge";
-import { appendDraftAttachments } from "./composer-draft";
+import { registerSessionSwitchSink, composeToComposer, focusComposer } from "./composer-bridge";
 import { useInlineToolContinue } from "./features/messages/use-inline-tool-continue";
 
 type ViewName = import("./components/BarItem").ViewName;
@@ -79,10 +77,6 @@ export function App() {
 		document.title = instanceName ? `[${instanceName}] ${base}` : base;
 	}, [cwd, chat.projects, projectTitle, instanceName, t]);
 	const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
-	useEffect(() => {
-		registerAttachmentSink((items) => setAttachments((prev) => appendDraftAttachments(prev, items)));
-		return () => registerAttachmentSink(null);
-	}, []);
 	const [viewChosen, setView] = useState<ViewName>(() =>
 		new URLSearchParams(window.location.search).get("view") === "devices" ? "devices" : "chat",
 	);
@@ -308,7 +302,6 @@ export function App() {
 		layoutRef,
 		isMobile,
 	} = usePanelLayout(view, setView);
-	const unreadConvKeys = useUnreadConversationKeys();
 	const [setupDismissed, setSetupDismissed] = useState(() => {
 		try {
 			return localStorage.getItem("pi_web_setup_dismissed") === "1";
@@ -677,7 +670,6 @@ export function App() {
 			wide={wide}
 			hideModelRow={hideModelRow}
 			isMinimalEmpty={isMinimalEmpty}
-			unreadConvKeys={unreadConvKeys}
 			activeGroupId={activeGroupId}
 			setActiveGroupId={setActiveGroupId}
 			presetNames={presetNames}

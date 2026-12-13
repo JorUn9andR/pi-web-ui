@@ -83,3 +83,16 @@ describe("标记能力门", () => {
 		expect(notices.some((n) => n.text.includes("提示一下"))).toBe(true);
 	});
 });
+
+describe("标记参数校验", () => {
+	it("只有标点的占位标题不算重命名（模型把注入内容的占位符当真名时要拒掉）", async () => {
+		const { svc, renamed } = createService(true);
+		await svc.handleAssistantText("conv-1", "[[conv:rename:...]]");
+		expect(renamed).toEqual([]);
+		await svc.handleAssistantText("conv-1", "[[conv:rename:——]]");
+		expect(renamed).toEqual([]);
+		// 真标题照常生效（中文 / 英文 / 数字混排都行）。
+		await svc.handleAssistantText("conv-1", "[[conv:rename:排障 pi-acp 起手横幅]]");
+		expect(renamed).toEqual(["排障 pi-acp 起手横幅"]);
+	});
+});

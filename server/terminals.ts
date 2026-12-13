@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { sleep } from "./async-utils.js";
 import { resolveDefaultDataDir } from "../shared/data-dir.js";
+import { resolveWindowsBash } from "./windows-bash.js";
 import { chmodSync, existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -28,11 +29,13 @@ import { BASH_DESCRIPTION, BASH_PARAMETERS, BASH_PROMPT_GUIDELINES, BASH_PROMPT_
 import { withDefaultBashTimeout } from "./bash-timeout.js";
 import { splitConptyDa1, stripTerminalQueryRequests, isTerminalQueryResponse } from "./terminal-query.js";
 import { pick, type ServerLang } from "./i18n.js";
+import { applyHeadTail } from "./core/runtime/adapters/tools/bash-output.js";
 import {
 	loadCommands as keelLoadCommands,
 	saveCommandsFile as keelSaveCommandsFile,
-} from "../packages/keel/src/commands-file.js";
-import { isInsideRoots, realPathOrNearest } from "../packages/keel/src/path-boundary.js";
+} from "./core/runtime/commands-file.js";
+import { isInsideRoots, realPathOrNearest } from "./core/runtime/path-boundary.js";
+import { Scope } from "./core/runtime/scope.js";
 import { armDelay } from "./plugin-schedule.js";
 import {
 	getGlobalRemoteSshService,
@@ -54,7 +57,7 @@ export function commandsFilePath(workspaceRoot: string): string {
 }
 
 /**
- * 命令文件的读写单源在 keel（`packages/keel/src/commands-file.ts`）：这里只把「落哪」绑上去
+ * 命令文件的读写单源在 keel（`server/core/runtime/commands-file.ts`）：这里只把「落哪」绑上去
  * （远程工作区落会话目录，本地落 `<workspace>/.pi`）。
  */
 export async function loadCommands(
@@ -114,6 +117,11 @@ interface TermEntry {
 	used: boolean;
 	locale?: string;
 	agentPendingLine: string;
+	/**
+	 * 这条终端的资源作用域：pty 订阅、两个定时器、watch/waiter、native-cli 清理全挂在它上面。
+	 * 拆解只走 `teardownEntry()`（= `scope.dispose(reason)`），不再由 exit/retire/killAll 各写一遍。
+	 */
+	scope?: Scope;
 	/** 本地 ConPTY：启动期的 DA1 由服务端自己回（一问一答），界面拿不到这条查询。 */
 	conptyHandshake?: boolean;
 	conptyHandshakePending?: string;
@@ -520,46 +528,20 @@ function bashArgs(shell: string): string[] {
 
 function resolveShell(): { shell: string; args: string[] } {
 	if (isWindows) {
+		// `KEEL_SHELL` 可以是 pwsh / cmd（用户显式选的终端壳），所以先原样尊重，再谈 bash 候选。
 		const explicit = process.env.KEEL_SHELL;
 		if (explicit) return { shell: explicit, args: bashArgs(explicit) };
-		const she = process.env.SHELL;
-		if (she && existsSync(she)) return { shell: she, args: bashArgs(she) };
-		const pf = process.env.ProgramFiles;
-		const pf86 = process.env["ProgramFiles(x86)"];
-		for (const cand of [
-			pf ? join(pf, "Git", "bin", "bash.exe") : "",
-			pf86 ? join(pf86, "Git", "bin", "bash.exe") : "",
-		]) {
-			if (cand && existsSync(cand)) return { shell: cand, args: ["-i"] };
-		}
-		const busybox = join(resolveDefaultDataDir(), "bin", "bash.exe");
-		if (existsSync(busybox)) return { shell: busybox, args: ["-i"] };
+		const bash = resolveWindowsBash();
+		if (bash) return { shell: bash, args: ["-i"] };
 		return { shell: process.env.COMSPEC || "powershell.exe", args: [] };
 	}
 	return { shell: process.env.SHELL || "bash", args: ["-i"] };
 }
 
 function resolveBashShell(): { shell: string; args: string[] } {
-	if (isWindows) {
-		const explicit = process.env.KEEL_SHELL;
-		if (explicit && existsSync(explicit)) return { shell: explicit, args: ["-i"] };
-		const she = process.env.SHELL;
-		if (she && existsSync(she) && she.toLowerCase().includes("bash")) return { shell: she, args: ["-i"] };
-		const pf = process.env.ProgramFiles;
-		const pf86 = process.env["ProgramFiles(x86)"];
-		for (const cand of [
-			pf ? join(pf, "Git", "bin", "bash.exe") : "",
-			pf86 ? join(pf86, "Git", "bin", "bash.exe") : "",
-		]) {
-			if (cand && existsSync(cand)) return { shell: cand, args: ["-i"] };
-		}
-		const busybox = join(resolveDefaultDataDir(), "bin", "bash.exe");
-		if (existsSync(busybox)) return { shell: busybox, args: ["-i"] };
-	}
-	const she = process.env.SHELL;
-	if (she && (she.endsWith("bash") || she.endsWith("bash.exe")) && existsSync(she)) {
-		return { shell: she, args: ["-i"] };
-	}
+	// 候选顺序单源在 `windows-bash.ts`（含桌面随包与 busybox 兜底），这里只负责给它加交互参数。
+	const bash = isWindows ? resolveWindowsBash() : (process.env.SHELL ?? null);
+	if (bash && existsSync(bash)) return { shell: bash, args: ["-i"] };
 	return { shell: "bash", args: ["-i"] };
 }
 
@@ -1472,25 +1454,36 @@ export class TerminalManager {
 			conptyHandshake: conptyHandshake || undefined,
 		};
 		this.terms.set(id, entry);
-		pty.onData((data) => {
-			if (this.terms.get(id) !== entry || entry.retired) return;
-			if (entry.conptyHandshake === false) {
-				const step = splitConptyDa1(entry.conptyHandshakePending ?? "", data);
-				entry.conptyHandshakePending = step.pending;
-				data = step.pass;
-				if (step.reply) {
-					entry.conptyHandshake = true;
-					entry.conptyHandshakePending = undefined;
-					try {
-						pty.write(step.reply);
-					} catch {}
+		const ptySubs: { dispose: () => void }[] = [];
+		ptySubs.push(
+			pty.onData((data) => {
+				if (this.terms.get(id) !== entry || entry.retired) return;
+				if (entry.conptyHandshake === false) {
+					const step = splitConptyDa1(entry.conptyHandshakePending ?? "", data);
+					entry.conptyHandshakePending = step.pending;
+					data = step.pass;
+					if (step.reply) {
+						entry.conptyHandshake = true;
+						entry.conptyHandshakePending = undefined;
+						try {
+							pty.write(step.reply);
+						} catch {}
+					}
+					if (!data) return;
 				}
-				if (!data) return;
-			}
-			this.appendOutput(entry, data);
-			if (entry.nativeCli) this.reportNativeCliActivity(id, entry);
-			this.queueOut(entry, data);
-		});
+				this.appendOutput(entry, data);
+				if (entry.nativeCli) this.reportNativeCliActivity(id, entry);
+				this.queueOut(entry, data);
+			}),
+		);
+		ptySubs.push(
+			pty.onExit(({ exitCode }) => {
+				if (this.terms.get(id) !== entry || entry.retired) return;
+				if (entry.nativeCliRun?.persistent) this.detachNativeCli(id);
+				else this.exit(id, exitCode);
+			}),
+		);
+		this.scopeFor(entry, ptySubs);
 		if (conptyHandshake) {
 			// ConPTY 没发 DA1（旧版 conhost / DLL 回退）：不能把后续的真实查询一直当握手扣住。
 			const timer = setTimeout(() => {
@@ -1504,11 +1497,6 @@ export class TerminalManager {
 			}, CONPTY_HANDSHAKE_TIMEOUT_MS);
 			timer.unref?.();
 		}
-		pty.onExit(({ exitCode }) => {
-			if (this.terms.get(id) !== entry || entry.retired) return;
-			if (entry.nativeCliRun?.persistent) this.detachNativeCli(id);
-			else this.exit(id, exitCode);
-		});
 	}
 
 	noteAgentActivity(id: string): void {
@@ -1937,19 +1925,16 @@ export class TerminalManager {
 	private exit(id: string, exitCode: number): void {
 		const entry = this.terms.get(id);
 		if (!entry || entry.exited) return;
-		this.disarmIdleWatch(entry);
+		// 先把缓冲冲出去，退出标记才会落在最后一行（teardown 里还会再冲一次，幂等）。
 		this.flushPending(entry);
 		const marker = `\r\n[pi-term-exit:${exitCode}]\r\n`;
 		this.appendOutput(entry, marker);
 		this.emit({ type: "terminal_output", terminalId: id, data: marker });
 		entry.exited = true;
 		entry.exitCode = exitCode;
-		this.cleanupNativeCli(entry);
-		const pendingWatches = entry.watches;
-		entry.watches = [];
-		for (const w of pendingWatches) w.cb(null);
+		// 自然退出和被杀是同一件事的资源收尾，只是 reason 不同。
+		this.teardownEntry(entry, "exit");
 		this.terms.delete(id);
-		this.killNative(entry);
 		while (this.history.size >= MAX_TERMINAL_HISTORY) {
 			const oldest = this.history.keys().next().value;
 			if (typeof oldest !== "string") break;
@@ -1994,6 +1979,51 @@ export class TerminalManager {
 		void Promise.allSettled(cleanups.map((cleanup) => Promise.resolve().then(cleanup)));
 	}
 
+	/**
+	 * 一条终端的**唯一拆解出口**：`scope.dispose(reason)`。
+	 *
+	 * 以前 exit / retireTaskEntry / killAll 各手写一遍「要收掉什么」，三份清单已经漂了
+	 * （killAll 漏唤等待者、exit 同样漏，两条路都没退订 pty 订阅）。现在「收掉什么」只在
+	 * `scopeFor()` 里登记一次，这里只剩「结束它」。
+	 */
+	private teardownEntry(entry: TermEntry, reason: "exit" | "retire" | "shutdown"): void {
+		this.scopeFor(entry).dispose(reason);
+	}
+
+	/** 懒建：测试里直接塞进 `terms` 的假 entry 也走同一份清理清单，没有第二套实现。 */
+	private scopeFor(entry: TermEntry, ptySubs: { dispose: () => void }[] = []): Scope {
+		if (entry.scope) return entry.scope;
+		const scope = new Scope(undefined, `terminal:${entry.id}`);
+		entry.scope = scope;
+		// 逆序回滚：后登记的先生效，所以这里按「期望执行顺序」倒着登记。
+		// 期望顺序 = 停表 → 冲缓冲 → native-cli 清理 → 通知观察者终态 → 杀进程 → 退订 pty。
+		scope.effect(() => () => {
+			for (const sub of ptySubs) sub.dispose();
+		});
+		scope.effect(() => () => this.killNative(entry, scope.disposeReason === "shutdown"));
+		scope.effect(() => () => {
+			entry.sentinelPending = false;
+			const watches = entry.watches;
+			entry.watches = [];
+			for (const wake of [...entry.waiters]) wake();
+			entry.waiters.clear();
+			for (const watch of watches) watch.cb(null);
+		});
+		scope.effect(() => () => this.cleanupNativeCli(entry));
+		scope.effect(() => () => this.flushPending(entry));
+		scope.effect(() => () => {
+			if (entry.flushTimer) {
+				clearTimeout(entry.flushTimer);
+				entry.flushTimer = null;
+			}
+			if (entry.idleTimer) {
+				clearTimeout(entry.idleTimer);
+				entry.idleTimer = null;
+			}
+		});
+		return scope;
+	}
+
 	private retireTaskEntry(entry: TermEntry, shutdown = false): void {
 		if (entry.retired) return;
 		entry.retired = true;
@@ -2001,16 +2031,7 @@ export class TerminalManager {
 			entry.nativeCliRun.stopping = true;
 			if (!entry.nativeCliRun.persistent) this.releaseNativeCliRun(entry.id, entry.nativeCliRun);
 		}
-		this.cleanupNativeCli(entry);
-		this.disarmIdleWatch(entry);
-		this.flushPending(entry);
-		this.killNative(entry, shutdown);
-		entry.sentinelPending = false;
-		const watches = entry.watches;
-		entry.watches = [];
-		for (const wake of entry.waiters) wake();
-		entry.waiters.clear();
-		for (const watch of watches) watch.cb(null);
+		this.teardownEntry(entry, shutdown ? "shutdown" : "retire");
 	}
 
 	kill(id: string): void {
@@ -2102,10 +2123,7 @@ export class TerminalManager {
 						})
 						.finally(() => this.releaseNativeCliRun(entry.id, run));
 				entry.retired = true;
-				entry.nativeCliLifetime?.abort();
-				this.disarmIdleWatch(entry);
-				this.flushPending(entry);
-				this.killNative(entry, shutdown);
+				this.teardownEntry(entry, shutdown ? "shutdown" : "retire");
 			} else {
 				this.retireTaskEntry(entry, shutdown);
 				if (run) this.releaseNativeCliRun(entry.id, run);
@@ -2215,34 +2233,11 @@ export function cleanBashOutput(raw: string, nonce: string, command = "", inject
 
 let oneShotBashSeq = 0;
 
-const MAX_HEAD_TAIL_LINES = 5000;
-
-export function applyHeadTail(text: string, head?: number, tail?: number, lang: ServerLang = "en"): string {
-	const headN = head && head > 0 ? Math.min(Math.floor(head), MAX_HEAD_TAIL_LINES) : 0;
-	const tailN = tail && tail > 0 ? Math.min(Math.floor(tail), MAX_HEAD_TAIL_LINES) : 0;
-	let data = text.split("\n");
-	let headNote: string | null = null;
-	let tailNote: string | null = null;
-	if (headN && data.length > headN) {
-		const n = data.length - headN;
-		headNote = pick(lang, `…（后 ${n} 行已省略）`, `…[${n} lines omitted below]…`, "terminals.headtail.omitted.below", {
-			n,
-		});
-		data = data.slice(0, headN);
-	}
-	if (tailN && data.length > tailN) {
-		const n = data.length - tailN;
-		tailNote = pick(lang, `…（前 ${n} 行已省略）`, `…[${n} lines omitted above]…`, "terminals.headtail.omitted.above", {
-			n,
-		});
-		data = data.slice(-tailN);
-	}
-	const parts: string[] = [];
-	if (tailNote) parts.push(tailNote);
-	parts.push(...data);
-	if (headNote) parts.push(headNote);
-	return parts.join("\n");
-}
+/**
+ * `head` / `tail` 截断的**单源在内核**（`server/core/runtime/adapters/tools/bash-output.ts`）：
+ * 生产 bash 在 `guarded` 里也用它，宿主这里只转出（终端接管与原生两条路的截断行为必须一样）。
+ */
+export { applyHeadTail };
 
 export function makeTerminalBashTool(
 	terminals: TerminalManager,

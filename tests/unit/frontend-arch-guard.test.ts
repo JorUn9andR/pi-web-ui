@@ -14,10 +14,12 @@ const FILE_LINE_RATCHET: Record<string, number> = {
 	// 本轮重构（后台任务通知卡 / 用量面板 / 安静模式折叠）后按实际行数重设基线，此后只许降。
 	"web/src/styles.css": 6764,
 	"web/src/components/SettingsModal.tsx": 661,
-	"web/src/App.tsx": 799,
-	"web/src/components/LeftPanel.tsx": 495,
+	"web/src/App.tsx": 794,
+	// 迁移带进「交接给其它引擎」：状态 / 发送 / 菜单渲染已抽成 `hooks/use-handoff-menu`（-27），
+	// 内建分区也收进 `sectionNodes`（groups 不再另写 if）；宿主侧净 +5，按拆分后的实际值重设基线。
+	"web/src/components/LeftPanel.tsx": 498,
 	"web/src/use-chat.ts": 50,
-	"web/src/components/ChatInput.tsx": 1493,
+	"web/src/components/ChatInput.tsx": 1393,
 	"web/src/components/Message.tsx": 794,
 	"web/src/components/MessageList.tsx": 1125,
 	"web/src/components/RightPanel.tsx": 1120,

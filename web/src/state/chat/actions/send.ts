@@ -4,7 +4,10 @@ import { notifySessionSwitch } from "../../../composer-bridge";
 import { recordUserPrompt } from "../../../conversation-order";
 import type { QuestionSource } from "../../../pending-question";
 import { attachIntentCwd, noteSent, type PendingCwd } from "../../../pending-workspace";
+import { clearConversationUnread } from "../../../unread-conversations";
+import { isSessionMatchingProject, normalizeSessionPathKey } from "../session-cache";
 import type { ClientMessage } from "../../../types";
+import type { NavigationOps } from "../navigation-ops/ops";
 import { clearCachedProject, markProjectRemoved, unmarkProjectRemoved } from "../project-removal";
 import type { Action, ChatState } from "../types";
 
@@ -18,13 +21,38 @@ export interface SendMessageDeps {
 	pendingNewChatPromoteRef: MutableRefObject<{ prevConvId?: string } | null>;
 	answeredQuestionsRef: MutableRefObject<Set<string>>;
 	questionSourceRef: MutableRefObject<QuestionSource>;
+	/** 导航 op 的唯一拥有者：这里只负责「起一个 op」，收尾与兜底全在它手里。 */
+	ops: NavigationOps;
 	dispatch: Dispatch<Action>;
+}
+
+/** 当前对话的身份基线：只用来判「换没换」，不参与别的判断。 */
+function baselineOf(state: ChatState["state"]): {
+	conversationId?: string;
+	sessionId?: string;
+	sessionFile?: string;
+	cwd?: string;
+} {
+	return {
+		...(state?.conversationId ? { conversationId: state.conversationId } : {}),
+		...(state?.sessionId ? { sessionId: state.sessionId } : {}),
+		...(state?.sessionFile ? { sessionFile: state.sessionFile } : {}),
+		...(state?.cwd ? { cwd: state.cwd } : {}),
+	};
 }
 
 /** 发送客户端消息到服务端，并同步执行乐观更新、过渡态启动与群组导航退出。 */
 export function sendClientMessage(deps: SendMessageDeps, msg: ClientMessage, context?: AppSendContext): boolean {
-	const { wsRef, chatApi, pendingCwdRef, pendingNewChatPromoteRef, answeredQuestionsRef, questionSourceRef, dispatch } =
-		deps;
+	const {
+		wsRef,
+		chatApi,
+		pendingCwdRef,
+		pendingNewChatPromoteRef,
+		answeredQuestionsRef,
+		questionSourceRef,
+		ops,
+		dispatch,
+	} = deps;
 	const ws = wsRef.current;
 	if (!isWsOpen(ws)) {
 		return false;
@@ -72,9 +100,19 @@ export function sendClientMessage(deps: SendMessageDeps, msg: ClientMessage, con
 		notifySessionSwitch();
 	}
 	if (msg.type === "delete_session" && msg.path) {
+		// 删掉的会话不该再留未读（否则蓝点要等 7 天淘汰才消失）。
+		clearConversationUnread(msg.path);
 		dispatch({ type: "optimistic_delete_session", path: msg.path });
 	}
 	if (msg.type === "delete_project_sessions" && msg.path) {
+		// 项目内所有会话的未读一起清：这些行删除后不会再出现，留着就是永久残留。
+		const doomed = [
+			...currentChat.sessions,
+			...(currentChat.projectSessions?.[normalizeSessionPathKey(msg.path)] ?? []),
+		];
+		for (const session of doomed) {
+			if (isSessionMatchingProject(session, msg.path)) clearConversationUnread(session.path);
+		}
 		dispatch({ type: "optimistic_delete_project_sessions", cwd: msg.path });
 	}
 	if (msg.type === "remove_project" || msg.type === "destroy_sandbox") {
@@ -93,13 +131,11 @@ export function sendClientMessage(deps: SendMessageDeps, msg: ClientMessage, con
 			.replace(/[\\/]+$/, "")
 			.toLowerCase();
 		if (tgt && tgt !== cur) {
-			dispatch({
-				type: "transition_start",
+			ops.start({
 				kind: "cwd",
 				target: msg.path,
-				progress: 14,
-				textKey: "transitionSwitchWorkspace",
-				textVars: { path: msg.path },
+				baseline: baselineOf(curState),
+				retry: () => void sendClientMessage(deps, msg),
 			});
 		}
 	} else if (msg.type === "switch_session" && (msg.path || msg.sessionId)) {
@@ -130,12 +166,11 @@ export function sendClientMessage(deps: SendMessageDeps, msg: ClientMessage, con
 			if (cachedHit) {
 				dispatch({ type: "switch_cached_state", conversationId: cachedHit.conversationId });
 			} else {
-				dispatch({
-					type: "transition_start",
+				ops.start({
 					kind: "session",
 					target: msg.path || msg.sessionId || "",
-					progress: 14,
-					textKey: "transitionStreamingSession",
+					baseline: baselineOf(curState),
+					retry: () => void sendClientMessage(deps, msg),
 				});
 			}
 		}
@@ -146,12 +181,12 @@ export function sendClientMessage(deps: SendMessageDeps, msg: ClientMessage, con
 			curState &&
 			(msg.type === "new_cli_chat" || curState.nativeCli || curState.messages.length > 0 || curState.isStreaming)
 		) {
-			dispatch({
-				type: "transition_start",
+			ops.start({
 				kind: "new_chat",
-				target: curState.cwd,
-				progress: 22,
-				textKey: "transitionNewChat",
+				// 新建对话没有「目标身份」可等：确认信号是活动对话换了身份（发出前那条记在 baseline）。
+				target: "",
+				baseline: baselineOf(curState),
+				retry: () => void sendClientMessage(deps, msg),
 			});
 		}
 	} else if (msg.type === "switch_conversation" && msg.id) {
@@ -159,12 +194,11 @@ export function sendClientMessage(deps: SendMessageDeps, msg: ClientMessage, con
 			if (currentChat.cachedStates?.[msg.id]) {
 				dispatch({ type: "switch_cached_state", conversationId: msg.id });
 			} else {
-				dispatch({
-					type: "transition_start",
+				ops.start({
 					kind: "conversation",
 					target: msg.id,
-					progress: 35,
-					textKey: "transitionSwitchConversation",
+					baseline: baselineOf(curState),
+					retry: () => void sendClientMessage(deps, msg),
 				});
 			}
 		}

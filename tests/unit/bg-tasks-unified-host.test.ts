@@ -106,8 +106,8 @@ describe("后台任务：面板 / bash / 脚本共用一份真值", () => {
 		})();
 		expect(jobId).toBeTypeOf("string");
 		const view = service.registryFor("client-1");
-		await waitFor(() => view.get(jobId!)?.state === "exited");
-		expect(view.get(jobId!)).toMatchObject({ state: "exited", exitCode: 0, reason: "exit" });
+		await waitFor(() => view.get(jobId!)?.status !== "running");
+		expect(view.get(jobId!)).toMatchObject({ status: "completed", exitCode: 0, reason: "exit" });
 		// 运行中视图空了，但面板行还在 —— 只是状态变成终态（回看「刚才跑完的是什么」）。
 		expect(view.list().map((j) => j.id)).not.toContain(jobId);
 		expect(service.rows("client-1").find((row) => row.id === jobId)).toMatchObject({
@@ -151,12 +151,75 @@ describe("后台任务：面板 / bash / 脚本共用一份真值", () => {
 		expect(details.job.status).toBe("completed");
 	});
 
+	it("HTTP 面板路由用的 transientView 与工具面同一套隔离（别人的任务读不到）", async () => {
+		handleHostBackgroundTaskMessage({ type: "start_bg_script", script: "tick" }, "client-1", () => {}, service);
+		await waitFor(() => service.rows("client-1").length === 1);
+		const jobId = service.rows("client-1")[0].id!;
+
+		// 面板 /log 与 /input 两条路由走的就是这个入口：必须给 clientId，且只看得到自己的任务。
+		expect(service.transientView("client-1").get(jobId)).toBeTruthy();
+		expect(service.transientView("client-2").get(jobId)).toBeUndefined();
+		expect(service.transientView("client-2").writeInput(jobId, "x\n").ok).toBe(false);
+	});
+
+	it("重启 = 先停稳再起：旧任务先退出，新任务继承硬超时与进度提醒", async () => {
+		const longRunning = `${NODE} -e "setTimeout(()=>{}, 30000)"`;
+		const jobs = service.registryFor("client-1");
+		const first = jobs.start({
+			command: longRunning,
+			cwd: dir,
+			label: "svc",
+			timeoutSec: 7,
+			notificationTimeoutSec: 30,
+		});
+		try {
+			await waitFor(() => jobs.get(first.id)?.status === "running");
+			service.restartJob("client-1", `job:${first.id}`);
+
+			await waitFor(() => jobs.listAll().filter((job) => job.id !== first.id).length === 1, 15_000);
+			const second = jobs.listAll().find((job) => job.id !== first.id)!;
+			// spec 必须跟着快照走：以前重启会把硬超时改回「不限时」。
+			expect(second).toMatchObject({ status: "running", timeoutSec: 7, notificationTimeoutSec: 30 });
+			// 先停稳：新进程起来时旧进程已经退出（端口类服务不会 EADDRINUSE）。
+			expect(jobs.get(first.id)?.status).toBe("killed");
+			expect(jobs.get(first.id)?.reason).toBe("killed");
+			await jobs.killAndWait(second.id);
+		} finally {
+			await jobs.killAndWait(first.id);
+		}
+	}, 30_000);
+
+	it("killJob 缺 job: 前缀时 fail-closed：不发通知给错的 id、也不误伤别的任务", async () => {
+		const notices: Array<{ level: string; text: string }> = [];
+		const longRunning = `${NODE} -e "setTimeout(()=>{}, 30000)"`;
+		const spied = {
+			cwd: dir,
+			activeConversationId: () => "conv-1",
+			listBgServers: vi.fn(async () => {}),
+			emitNotice: vi.fn((level: string, text: string) => notices.push({ level, text })),
+		} as unknown as DispatchSession;
+		service = new BackgroundTaskService({ dataDir: dir, getSession: () => spied });
+		const job = service.registryFor("client-1").start({ command: longRunning, cwd: dir, origin: "conv-1" });
+		try {
+			// 旧实现直接 slice(4)：`"<id>"` 会被截成另一条 id，可能停到别人身上。
+			await expect(service.killJob("client-1", job.id)).resolves.toBe(false);
+			expect(notices.at(-1)?.text).toContain("job:");
+			expect(service.registryFor("client-1").get(job.id)?.status).toBe("running");
+
+			// 正确形态照旧能停。
+			await expect(service.killJob("client-1", `job:${job.id}`)).resolves.toBe(true);
+			await waitFor(() => service.registryFor("client-1").get(job.id)?.status !== "running", 15_000);
+		} finally {
+			await service.registryFor("client-1").killAndWait(job.id);
+		}
+	});
+
 	it("引擎不支持结构化旁述时只发 notice，不假装成功", async () => {
 		const noteStructured = vi.fn(async () => {});
 		// 没有 noteStructured 的会话：只应该发 notice，不应该抛错。
 		service = new BackgroundTaskService({ dataDir: dir, getSession: () => session(dir) });
 		const job = service.registryFor("client-1").start({ command: `${NODE} -e "1"`, cwd: dir, origin: "conv-1" });
-		await waitFor(() => service.registryFor("client-1").get(job.id)?.state === "exited", 15_000);
+		await waitFor(() => service.registryFor("client-1").get(job.id)?.status !== "running", 15_000);
 		expect(noteStructured).not.toHaveBeenCalled();
 	});
 });

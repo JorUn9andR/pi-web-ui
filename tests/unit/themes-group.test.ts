@@ -8,20 +8,35 @@ const BUILTIN_DIR = join(__dirname, "../../themes");
 const NON_EXISTENT_USER_DIR = join(__dirname, "../../tests/fixtures/non-existent");
 
 describe("主题分组与默认内置主题测试", () => {
-	it("listThemes 能够扫描出默认内置主题 极简行文·苏黎世纯黑 (flow-zurich)", () => {
+	it("listThemes 能够扫描出默认内置主题 极简行文·丝绸白 与 极简行文·曜石炭灰", () => {
 		const themes = listThemes(BUILTIN_DIR, NON_EXISTENT_USER_DIR);
 		const byId = new Map(themes.map((t) => [t.id, t]));
-		expect(byId.has("flow-zurich")).toBe(true);
-		expect(byId.get("flow-zurich")?.builtin).toBe(true);
-		expect(byId.get("flow-zurich")?.group).toBe("builtin");
-		expect(byId.get("flow-zurich")?.scheme).toBe("dark");
-		expect(byId.get("flow-zurich")?.name).toBe("极简行文 · 苏黎世纯黑");
+		expect(byId.has("flow-silk-light")).toBe(true);
+		expect(byId.get("flow-silk-light")?.builtin).toBe(true);
+		expect(byId.get("flow-silk-light")?.group).toBe("builtin");
+		expect(byId.get("flow-silk-light")?.scheme).toBe("light");
+		expect(byId.get("flow-silk-light")?.name).toBe("极简行文 · 丝绸白");
+
+		expect(byId.has("flow-silk-dark")).toBe(true);
+		expect(byId.get("flow-silk-dark")?.builtin).toBe(true);
+		expect(byId.get("flow-silk-dark")?.group).toBe("builtin");
+		expect(byId.get("flow-silk-dark")?.scheme).toBe("dark");
+		expect(byId.get("flow-silk-dark")?.name).toBe("极简行文 · 曜石炭灰");
+
+		expect(byId.has("flow-silk-eye")).toBe(true);
+		expect(byId.get("flow-silk-eye")?.builtin).toBe(true);
+		expect(byId.get("flow-silk-eye")?.group).toBe("builtin");
+		expect(byId.get("flow-silk-eye")?.scheme).toBe("light");
+		expect(byId.get("flow-silk-eye")?.name).toBe("极简行文 · 护眼松烟");
 	});
 
-	it("resolveThemeFile 能解析 flow-zurich 以及用户目录安装的社区主题", () => {
-		const zurich = resolveThemeFile(BUILTIN_DIR, NON_EXISTENT_USER_DIR, "flow-zurich");
-		expect(zurich).toBeTruthy();
-		expect(zurich).toContain("flow-zurich.css");
+	it("resolveThemeFile 能解析默认亮暗主题以及用户目录安装的社区主题", () => {
+		const light = resolveThemeFile(BUILTIN_DIR, NON_EXISTENT_USER_DIR, "flow-silk-light");
+		expect(light).toBeTruthy();
+		expect(light).toContain("flow-silk-light.css");
+		const dark = resolveThemeFile(BUILTIN_DIR, NON_EXISTENT_USER_DIR, "flow-silk-dark");
+		expect(dark).toBeTruthy();
+		expect(dark).toContain("flow-silk-dark.css");
 
 		const userDir = mkdtempSync(join(tmpdir(), "pi-user-themes-"));
 		try {

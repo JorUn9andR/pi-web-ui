@@ -55,13 +55,18 @@ describe("提示词只走结构化槽位（issue #999）", () => {
 
 	it("平台/模式约束：文本生产只允许在 platform-constraints.ts（加上各自的定义处）", () => {
 		const allowed = ["platform-constraints.ts", "delegate-mode.ts", "plan-mode.ts", "remote-ssh-service.ts"];
-		const producers = sources()
-			.filter((file) => {
-				const text = stripComments(readFileSync(file, "utf8"));
-				return /(DELEGATION_SYSTEM_PROMPT|buildPlanModePrompt|buildRemoteWorkspacePersona)/.test(text);
-			})
-			.map((file) => file.split(/[\\/]/).pop());
-		expect(producers.filter((name) => !(name && allowed.includes(name)))).toEqual([]);
+		// 宿主的两个窄口（`delegate-bridge.ts` / `plan-mode-bridge.ts`）只转发符号，不算生产点；
+		// 但它们自己一条文案也不许有——所以「去注释后出现模板字符串」同样算违规（否则帮助信息会从桥上冒出来）。
+		const bridges = new Set(["delegate-bridge.ts", "plan-mode-bridge.ts"]);
+		const producers: string[] = [];
+		for (const file of sources()) {
+			const name = file.split(/[\\/]/).pop() ?? "";
+			const text = stripComments(readFileSync(file, "utf8"));
+			const namesPrompt = /(DELEGATION_SYSTEM_PROMPT|buildPlanModePrompt|buildRemoteWorkspacePersona)/.test(text);
+			if (namesPrompt && !bridges.has(name)) producers.push(name);
+			if (!namesPrompt && bridges.has(name) && /`/.test(text)) producers.push(`${name} ← 桥接层自带文案`);
+		}
+		expect(producers.filter((name) => !allowed.includes(name))).toEqual([]);
 		expect(producers).toContain("platform-constraints.ts");
 	});
 

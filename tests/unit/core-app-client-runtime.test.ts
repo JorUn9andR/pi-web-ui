@@ -1,10 +1,12 @@
 ﻿import { describe, expect, it, vi } from "vitest";
-import { ClientRuntime, type ClientRuntimeOptions } from "../../packages/keel/src/app/client-runtime.js";
-import { CoreEngineNotReadyError } from "../../packages/keel/src/app/core-engine.js";
-import { applyQueueUpdateEvent } from "../../packages/keel/src/app/session-compaction.js";
-import type { ClockPort } from "../../packages/keel/src/contracts/ports.js";
+import { ClientRuntime, type ClientRuntimeOptions } from "../../server/core/runtime/app/client-runtime.js";
+import { CoreEngineNotReadyError } from "../../server/core/runtime/app/core-engine.js";
+import { applyQueueUpdateEvent } from "../../server/core/runtime/app/session-compaction.js";
+import type { ClockPort } from "../../server/core/runtime/contracts/ports.js";
 import type { ServerMessage } from "../../server/protocol.js";
-import type { SnapshotBuilders } from "../../packages/keel/src/domains/snapshots/index.js";
+import type { SnapshotProductBuilder } from "../../server/core/runtime/domains/snapshots/index.js";
+import { WebUIContext } from "../../server/webui-context.js";
+import { fakeUiBridgePort } from "../helpers/ui-bridge.js";
 
 function fakeClock(): ClockPort & { advance(ms: number): void } {
 	let now = 1_000;
@@ -47,10 +49,20 @@ function fakeTransport() {
 	};
 }
 
-function builders(): SnapshotBuilders & { full: ReturnType<typeof vi.fn>; delta: ReturnType<typeof vi.fn> } {
-	const full = vi.fn(() => ({ type: "notice", level: "info", text: "full" }) as unknown as ServerMessage);
-	const delta = vi.fn(() => ({ type: "notice", level: "info", text: "delta" }) as unknown as ServerMessage);
-	return { full, delta } as never;
+function builders(): SnapshotProductBuilder & { product: ReturnType<typeof vi.fn> } {
+	// 生产者只产内容：帧（全量 / 增量 / 不发）由宿主侧出帧闸决定。
+	const product = vi.fn(
+		(frame: { conversationId: string; rev: number }) =>
+			({
+				conversationId: frame.conversationId,
+				rev: frame.rev,
+				contentKey: `k${frame.rev}`,
+				light: { rev: frame.rev, conversationId: frame.conversationId, messages: undefined },
+				messages: [],
+				ids: [],
+			}) as never,
+	);
+	return { product } as never;
 }
 
 function makeRuntime(overrides: Partial<ClientRuntimeOptions> = {}) {
@@ -295,7 +307,7 @@ describe("app · ClientRuntime 组合根", () => {
 		};
 		const { runtime } = makeRuntime({ sessions: sessions as never });
 		const conv = runtime.createConversation({ kind: "user" });
-		conv.setCompaction({ reason: "manual", startedAt: 1 });
+		conv.setCompaction({ reason: "manual", startedAt: 1, phase: "running" });
 
 		await runtime.feedTurn({
 			text: "first",
@@ -381,11 +393,11 @@ describe("app · ClientRuntime 组合根", () => {
 		const { runtime, transport, build } = makeRuntime();
 		const cs = runtime.handlers();
 		cs.flushSnapshot(true);
-		expect(build.full).toHaveBeenCalledTimes(1);
+		expect(build.product).toHaveBeenCalledTimes(1);
 		expect(transport.sent).toHaveLength(1);
 		runtime.dispose();
 		cs.flushSnapshot(true);
-		expect(build.full).toHaveBeenCalledTimes(1);
+		expect(build.product).toHaveBeenCalledTimes(1);
 		expect(transport.sent).toHaveLength(1);
 	});
 
@@ -884,7 +896,7 @@ describe("app · 结构化旁述（noteConversation 带 structured）", () => {
 		const sendCustomMessage = vi.fn(async (_msg: unknown, _opts?: unknown) => {});
 		const runtime = runtimeWithSession({ sendCustomMessage });
 		const conv = runtime.registry.get("c1")!;
-		conv.setCompaction({ reason: "auto", startedAt: 10 });
+		conv.setCompaction({ reason: "auto", startedAt: 10, phase: "running" });
 
 		await runtime.noteConversation("c1", "job a1 completed", {
 			customType: "background-task-notification",
@@ -894,5 +906,71 @@ describe("app · 结构化旁述（noteConversation 带 structured）", () => {
 
 		expect(sendCustomMessage).toHaveBeenCalledTimes(1);
 		expect(sendCustomMessage.mock.calls[0]?.[1]).toEqual({ triggerTurn: false });
+	});
+});
+
+describe("app · ClientRuntime × 宿主桌面部（issue #1130：推帧不销毁扩展写的 UI）", () => {
+	it("切会话 / 摘出注册表 / 反复推帧都不删条目；只有会话关闭事件（releaseConversation）才收", () => {
+		const frames: ServerMessage[] = [];
+		const holder: { runtime?: ClientRuntime } = {};
+		// 真宿主实现（不是假体）：这条回归要证明的是「内核的推帧不会把宿主那份唯一副本删掉」。
+		const webUi = new WebUIContext((msg) => frames.push(msg), {
+			activeConversationId: () => holder.runtime?.activeConversationId() ?? null,
+		});
+		const lastStatuses = () => frames.filter((m) => m.type === "statuses").at(-1);
+		const { runtime } = makeRuntime({
+			uiBridge: () =>
+				({
+					...fakeUiBridgePort({ dialogs: webUi.dialogs, overlays: webUi.overlays }),
+					refresh: () => webUi.refresh(),
+					releaseConversation: (id: string) => webUi.releaseConversation(id),
+				}) as never,
+		});
+		holder.runtime = runtime;
+
+		runtime.createConversation({ id: "a", kind: "user", createdAt: 1 });
+		webUi.forConversation("a").setStatus("my-ext", "ready");
+		expect(lastStatuses()).toEqual({ type: "statuses", statuses: [{ key: "my-ext", text: "ready" }] });
+		expect(webUi.entryCount("a")).toBe(1);
+
+		// 切到 b：这一屏清空（#952 的契约），但 a 的条目还在
+		runtime.createConversation({ id: "b", kind: "user", createdAt: 2 });
+		runtime.pushConversations();
+		expect(lastStatuses()).toEqual({ type: "statuses", statuses: [] });
+		expect(webUi.entryCount("a")).toBe(1);
+
+		// 摘出注册表（过户离开 / 注册表换代的那个瞬间），会话本身没关：
+		// 旧实现正是在这里按「不在注册表里」把条目永久删掉；新契约一条都不许少。
+		runtime.registry.remove("a");
+		runtime.pushConversations();
+		runtime.pushConversations();
+		expect(webUi.entryCount("a")).toBe(1);
+
+		// 内核 onClosed → 端口 release：条目到此为止
+		webUi.releaseConversation("a");
+		expect(webUi.entryCount("a")).toBe(0);
+	});
+
+	it("dispose 收口每客户端一份的 UI 桥（同 clientId 再连不会复用指向死运行时的上下文）", () => {
+		const webUi = new WebUIContext(() => {});
+		const portDispose = vi.fn(() => webUi.dispose());
+		const { runtime } = makeRuntime({
+			uiBridge: () =>
+				({
+					...fakeUiBridgePort({ dialogs: webUi.dialogs, overlays: webUi.overlays }),
+					dispose: portDispose,
+				}) as never,
+		});
+		runtime.createConversation({ id: "c1", kind: "user", createdAt: 1 });
+		webUi.forConversation("c1").setStatus("my-ext", "ready");
+		expect(webUi.entryCount("c1")).toBe(1);
+
+		runtime.dispose();
+		expect(portDispose).toHaveBeenCalledTimes(1);
+		expect(webUi.entryCount("c1")).toBe(0);
+
+		// dispose 幂等：端口只收口一次
+		runtime.dispose();
+		expect(portDispose).toHaveBeenCalledTimes(1);
 	});
 });

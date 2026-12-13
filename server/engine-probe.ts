@@ -3,11 +3,12 @@ import { join } from "node:path";
 import { VERSION } from "@earendil-works/pi-coding-agent";
 import { runProcess } from "./run-process.js";
 import type { EngineStatus } from "./protocol.js";
-import { probeClaudeCode } from "./universal/drivers/claude-code.js";
-import { probeCodex } from "./universal/drivers/codex.js";
-import { probeAgy } from "./universal/drivers/agy.js";
+import { probeClaudeCode } from "./universal/drivers/claude-catalog.js";
+import { probeCodex } from "./universal/drivers/codex-catalog.js";
+import { probeAgy } from "./universal/drivers/agy-catalog.js";
 import { probeOpenCode } from "./universal/drivers/opencode-acp-driver.js";
 import { probeDsh } from "./universal/drivers/dsh-acp-driver.js";
+import { probePiAcp } from "./universal/drivers/pi-acp-driver.js";
 import {
 	compareVersions,
 	defaultFetcher,
@@ -203,6 +204,15 @@ export async function probeEngine(
 			version: probe.version,
 			packageName: ENGINE_PACKAGES.opencode.packageName,
 		};
+	} else if (id === "pi-acp") {
+		// 适配器（pi-acp）+ 它背后的 pi CLI：两个都齐才算可用。
+		const probe = await probePiAcp({});
+		result = {
+			id: "pi-acp",
+			installed: probe.available,
+			version: probe.version,
+			packageName: ENGINE_PACKAGES["pi-acp"].packageName,
+		};
 	} else if (id === "dsh") {
 		const probe = await probeDsh(undefined, force);
 		result = {
@@ -213,6 +223,8 @@ export async function probeEngine(
 		};
 	} else if (id === "durable") {
 		result = await probeDurable(force);
+	} else if (id === "keel") {
+		result = { id: "keel", installed: true, version: "0.1.0" };
 	} else {
 		result = { id: id as any, installed: false };
 	}
@@ -250,7 +262,7 @@ export async function probeAllEngines(force = false): Promise<EngineStatus[]> {
 	if (!force && allFresh && entries.length > 0) {
 		return entries.map(toPublicStatus);
 	}
-	await Promise.all([...Object.keys(ENGINE_PACKAGES), "agy"].map((id) => probeEngine(id, force)));
+	await Promise.all([...Object.keys(ENGINE_PACKAGES), "agy", "keel"].map((id) => probeEngine(id, force)));
 	return Array.from(engineRegistry.values()).map(toPublicStatus);
 }
 

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { FiChevronDown, FiChevronRight, FiLayers, FiRefreshCw, FiSquare, FiX } from "react-icons/fi";
+import { JOB_TASK_PREFIX } from "../../../server/core/runtime/protocol-background.js";
 import type { BgServer, UiPluginInfo } from "../types";
 import type { BgTaskEntry } from "../bg-task-entry";
 import { bgTaskStatusDotClass, bgTaskStatusKey } from "../bg-task-entry";
@@ -8,13 +9,17 @@ import { requestJson } from "../api-client";
 import { openFilePreview } from "../file-preview-bridge";
 import { useI18n, useT } from "../i18n";
 import { appSend } from "../app-globals";
-import { HostIcon } from "../host-icon";
 import { buildUiSlots, withPluginViewItems, type UiSlotEntry } from "../ui-slots";
 import { Modal } from "./Modal";
 import { PluginPage } from "./PluginPage";
 
 interface BgTasksModalProps {
 	servers: BgServer[];
+	/**
+	 * 本连接的客户端 id：日志 / stdin 两条 HTTP 路由的隔离判据（服务端按 `ClientJobs` 视图过滤）。
+	 * 缺省 = 拿不到身份，实时日志不轮询（不发无主请求）。
+	 */
+	clientId?: string;
 	/** `pi-background-tasks` 在本对话里的任务（运行中 + 未清除的终态），由转录派生。 */
 	tasks?: BgTaskEntry[];
 	onClearFinished?: () => void;
@@ -37,13 +42,20 @@ function formatSince(since: number, t: ReturnType<typeof useT>): string {
 	return t("bgTaskDays", { n: Math.floor(hr / 24) });
 }
 
-/** 行类别：帧里没写 `kind` 的老行只能按 `taskId` 有无推断（端口行没有 taskId）。 */
-function kindOf(s: BgServer): NonNullable<BgServer["kind"]> {
-	return s.kind ?? (s.taskId ? "plugin" : "port");
+/** 行类别：帧里没写 `kind` 的老行按 `job` 之外一律当插件行（端口行已删除，不再有第三类）。 */
+/** 面板行只有两种来源：插件自报（plugin）与宿主注册表（job）。 */
+function kindOf(s: BgServer): "plugin" | "job" {
+	return s.kind === "job" ? "job" : "plugin";
+}
+
+/** 行标识：job 行是 `job:<id>`，插件行是插件自报的 taskId（缺省退回名字，保证 React key 稳定）。 */
+function rowIdOf(s: BgServer): string {
+	return s.taskId ?? s.plugin ?? s.name ?? String(s.since);
 }
 
 export function BgTasksModal({
 	servers,
+	clientId,
 	tasks = [],
 	onClearFinished,
 	onClearTask,
@@ -62,7 +74,23 @@ export function BgTasksModal({
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, []);
 
-	const jobs = useMemo(() => servers.filter((s) => kindOf(s) === "job"), [servers]);
+	/**
+	 * 同一个任务不能画两行：转录段（本对话证据）已经有一条时，`servers` 段不再重复它。
+	 * 两段的真值来源不同（注册表帧 vs 转录派生），状态可能瞬时不一致；以「本对话」那条为准，
+	 * 属于别的对话 / 没有转录证据的 job 行仍留在下面这段（跨对话也要能看见）。
+	 */
+	const taskIds = useMemo(() => new Set(tasks.map((task) => task.id)), [tasks]);
+	const visibleServers = useMemo(
+		() =>
+			servers.filter((server) => {
+				if (kindOf(server) !== "job" || !server.taskId) return true;
+				const id = server.taskId.startsWith(JOB_TASK_PREFIX)
+					? server.taskId.slice(JOB_TASK_PREFIX.length)
+					: server.taskId;
+				return !taskIds.has(id);
+			}),
+		[servers, taskIds],
+	);
 	/** job 行的状态词（终态行也会留在面板上：回看「刚才跑完的是什么」）。 */
 	const jobStatusOf = (s: BgServer): BgTaskStatus =>
 		kindOf(s) === "job" ? (normalizeBgTaskStatus(s.status) ?? "running") : "running";
@@ -130,21 +158,23 @@ export function BgTasksModal({
 	};
 
 	useEffect(() => {
-		if (!liveLogTarget) return;
+		// 没有客户端身份就不发请求：服务端这两条路由按 `clientId` 做隔离，无主请求只会拿到 400。
+		if (!liveLogTarget || !clientId) return;
 		let cancelled = false;
 		liveLogOffsetRef.current = null;
 		setLiveLogText("");
 		setLiveLogStatus("running");
 		setLiveLogError(null);
 
+		const endpoint = `/api/bg-tasks/${encodeURIComponent(liveLogTarget.id)}/log`;
 		const poll = async () => {
 			try {
 				const offset = liveLogOffsetRef.current;
-				const url =
-					offset === null
-						? `/api/bg-tasks/${encodeURIComponent(liveLogTarget.id)}/log`
-						: `/api/bg-tasks/${encodeURIComponent(liveLogTarget.id)}/log?offset=${offset}`;
-				const res = await requestJson<{ text: string; next: number; status: string }>(url);
+				const params = new URLSearchParams({ clientId });
+				if (offset !== null) params.set("offset", String(offset));
+				const res = await requestJson<{ text: string; next: number; pending?: number; status: string }>(
+					`${endpoint}?${params.toString()}`,
+				);
 				if (cancelled) return;
 				liveLogOffsetRef.current = res.next;
 				setLiveLogStatus(res.status);
@@ -154,7 +184,8 @@ export function BgTasksModal({
 						return combined.length > 100_000 ? combined.slice(-100_000) : combined;
 					});
 				}
-				if (res.status !== "running") {
+				// 终态但还有没读完的尾巴（一次最多回一窗）：继续拉到 pending=0，否则尾部输出会整段丢掉。
+				if (res.status !== "running" && !res.pending) {
 					clearInterval(timer);
 				}
 			} catch (err) {
@@ -171,7 +202,7 @@ export function BgTasksModal({
 			cancelled = true;
 			clearInterval(timer);
 		};
-	}, [liveLogTarget]);
+	}, [liveLogTarget, clientId]);
 
 	useEffect(() => {
 		const el = liveLogPreRef.current;
@@ -183,9 +214,10 @@ export function BgTasksModal({
 		const payload = `${stdinInput}\n`;
 		setStdinInput("");
 		try {
-			await requestJson(`/api/bg-tasks/${encodeURIComponent(liveLogTarget.id)}/input`, {
-				body: { input: payload },
-			});
+			await requestJson(
+				`/api/bg-tasks/${encodeURIComponent(liveLogTarget.id)}/input?${new URLSearchParams({ clientId: clientId ?? "" }).toString()}`,
+				{ body: { input: payload } },
+			);
 		} catch (err) {
 			setLiveLogError(err instanceof Error ? err.message : String(err));
 		}
@@ -193,7 +225,7 @@ export function BgTasksModal({
 
 	/**
 	 * 停一条后台任务的**唯一实现**（服务行与「本对话的任务」行共用）。
-	 * `token` 是面板回传 token：job 行是 `job:<id>` 这样的 `taskId`，端口行只有 `:port`。
+	 * `token` 是面板回传 token：job 行是 `job:<id>`，插件行是插件自报的 `taskId`。
 	 */
 	const stopTask = (token: string, dispatch: () => void) => {
 		setStopping((prev) => new Set(prev).add(token));
@@ -214,12 +246,7 @@ export function BgTasksModal({
 		}, 8000);
 	};
 	const stopServer = (s: BgServer) => {
-		const token = s.taskId ?? String(s.port);
-		const kind = kindOf(s);
-		stopTask(token, () => {
-			if (kind === "plugin" || kind === "job") appSend({ type: "kill_background_server", taskId: s.taskId });
-			else appSend({ type: "kill_background_server", port: s.port });
-		});
+		stopTask(rowIdOf(s), () => appSend({ type: "kill_background_server", taskId: s.taskId }));
 	};
 
 	/** 终态行的「清除」：只是不再回看（走 `forget_bg_job`，不是停止）。 */
@@ -232,7 +259,7 @@ export function BgTasksModal({
 	};
 
 	/**
-	 * 底部「全部关闭」的**唯一实现**：先停（`kill_background_servers` 把端口行与 job 行一起收），
+	 * 底部「全部关闭」的**唯一实现**：先停（`kill_background_servers` 收所有 job 行），
 	 * 再把已经收场的 job 行 `forget` 掉——否则点完满屏还是那几行终态记录，按钮看起来像坏了
 	 * （全部都是终态时更是“点了什么也没发生”）。停不成的行由宿主发 notice 说明。
 	 */
@@ -244,7 +271,7 @@ export function BgTasksModal({
 		}
 		// 对话视角的终态任务（转录派生）也一起收，否则上半段还挂着“已完成”的行。
 		onClearFinished?.();
-		// 端口行要等进程真退出才会消失：立即 + 两次复查（与 `stopTask` 同一套节奏）。
+		// job 行要等进程真退出 / 终态落盘才会消失：立即 + 复查（与 `stopTask` 同一套节奏）。
 		appSend({ type: "list_bg_servers" });
 		setTimeout(() => appSend({ type: "list_bg_servers" }), 1500);
 		setTimeout(() => appSend({ type: "list_bg_servers" }), 4000);
@@ -281,7 +308,7 @@ export function BgTasksModal({
 			</div>
 
 			<div className="bg-task-body">
-				{servers.length === 0 && tasks.length === 0 ? (
+				{visibleServers.length === 0 && tasks.length === 0 ? (
 					<div className="bg-task-empty">
 						<FiLayers />
 						<span>{t("bgTasksEmpty")}</span>
@@ -396,16 +423,16 @@ export function BgTasksModal({
 					</div>
 				)}
 
-				{servers.length > 0 && (
+				{visibleServers.length > 0 && (
 					<div className="bg-task-running">
-						{servers.map((s) => {
+						{visibleServers.map((s) => {
 							const kind = kindOf(s);
 							const isPlugin = kind === "plugin";
 							const isJob = kind === "job";
 							const jobStatus = jobStatusOf(s);
 							const finishedJob = isJob && jobStatus !== "running";
-							const key = s.taskId ?? String(s.port);
-							const label = isPlugin ? s.plugin : isJob ? s.name || t("bgTaskJobKind") : `:${s.port}`;
+							const key = rowIdOf(s);
+							const label = isPlugin ? s.plugin : s.name || t("bgTaskJobKind");
 							const meta = [
 								s.name && !isJob ? s.name : null,
 								isPlugin && s.status ? s.status : null,
@@ -446,17 +473,6 @@ export function BgTasksModal({
 													{expanded ? <FiChevronDown /> : <FiChevronRight />}
 												</button>
 											)}
-											{kind === "port" && (
-												<button
-													type="button"
-													className={`bg-task-icon-btn ${s.keep ? "active" : ""}`}
-													title={s.keep ? t("bgTaskKeepOn") : t("bgTaskKeep")}
-													aria-pressed={!!s.keep}
-													onClick={() => appSend({ type: "set_bg_keep", port: s.port ?? 0, keep: !s.keep })}
-												>
-													<HostIcon name="pin" />
-												</button>
-											)}
 											{isJob && !finishedJob && (
 												<button
 													type="button"
@@ -480,10 +496,10 @@ export function BgTasksModal({
 												<button
 													type="button"
 													className="btn bg-task-btn danger sm"
-													disabled={stopping.has(s.taskId ?? String(s.port))}
+													disabled={stopping.has(rowIdOf(s))}
 													onClick={() => stopServer(s)}
 												>
-													{stopping.has(s.taskId ?? String(s.port)) ? t("bgTaskStopping") : t("bgTaskStop")}
+													{stopping.has(rowIdOf(s)) ? t("bgTaskStopping") : t("bgTaskStop")}
 												</button>
 											)}
 										</div>
@@ -549,7 +565,7 @@ export function BgTasksModal({
 				<button
 					type="button"
 					className="btn bg-task-btn ghost danger sm"
-					disabled={stoppingAll || (servers.length === 0 && tasks.length === 0)}
+					disabled={stoppingAll || (visibleServers.length === 0 && tasks.length === 0)}
 					title={t("bgTaskStopAll")}
 					onClick={stopAll}
 				>

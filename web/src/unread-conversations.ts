@@ -37,6 +37,27 @@ function persistEntries(entries: Iterable<UnreadConversationEntry>): void {
 	} catch {}
 }
 
+/** 「这一行是不是未读」的唯一判据：`unreadStore` 与侧栏行都读它。 */
+export function matchesUnreadKeys(
+	keys: ReadonlySet<string> | undefined,
+	probe: { id?: string; sessionId?: string; sessionFile?: string; path?: string },
+): boolean {
+	if (!keys || keys.size === 0) return false;
+	for (const value of [probe.id, probe.sessionId, probe.sessionFile, probe.path]) {
+		if (!value) continue;
+		const raw = value.trim();
+		if (raw && (keys.has(raw) || keys.has(raw.toLowerCase()))) return true;
+	}
+	return false;
+}
+
+/** 归一化后归属同一条会话的键：条目自带的四个键里任意一个命中即可。 */
+function entryKeys(entry: UnreadConversationEntry): string[] {
+	return [entry.id, entry.sessionId, entry.sessionFile, entry.path]
+		.map((value) => value?.trim().toLowerCase())
+		.filter((value): value is string => Boolean(value));
+}
+
 class UnreadStore {
 	private entries = new Map<string, UnreadConversationEntry>();
 	private keyToPrimaryId = new Map<string, string>();
@@ -109,8 +130,9 @@ class UnreadStore {
 	};
 
 	public markUnread(items: Array<{ id: string; sessionId?: string; sessionFile?: string; path?: string }>): void {
-		let changed = false;
 		const now = Date.now();
+		// 7 天淘汰只在加载时做过一次：开机后一直开着不刷新的页面会无限累积。
+		let changed = this.pruneExpired(now);
 		for (const item of items) {
 			if (!item.id) continue;
 			const existing = this.entries.get(item.id);
@@ -121,44 +143,67 @@ class UnreadStore {
 				path: item.path || existing?.path,
 				finishedAt: now,
 			};
+			// 只有键集真的变了才需要重渲染；仅 `finishedAt` 刷新的情况不必惊动订阅者。
+			const sameKeys =
+				Boolean(existing) &&
+				existing?.sessionId === entry.sessionId &&
+				existing?.sessionFile === entry.sessionFile &&
+				existing?.path === entry.path;
 			this.addEntryInternal(entry);
-			changed = true;
+			if (!sameKeys) changed = true;
 		}
 		if (changed) {
 			this.notify();
 		}
 	}
 
+	/**
+	 * 按**任意一个键**清未读。一条会话可能同时存在两条记录（运行态 id 与历史 path 各一条），
+	 * 而 `keyToPrimaryId` 只能记住后写入的那条：以前只删这一条后，前一条的映射已经被顶掉，
+	 * 它从此没有任何清除入口（蓝点最长卡 7 天）。这里改成「清掉所有命中的记录后再重建映射」。
+	 */
 	public clearUnread(idOrKey?: string | null): void {
 		if (!idOrKey) return;
 		const normKey = this.normalizeKey(idOrKey);
 		if (!normKey) return;
 
-		const primaryId = this.keyToPrimaryId.get(normKey) ?? (this.entries.has(idOrKey) ? idOrKey : null);
-		if (!primaryId) {
-			if (this.entries.delete(idOrKey)) {
-				this.rebuildKeyMap();
-				this.notify();
+		const pruned = this.pruneExpired(Date.now());
+		// 「清一条会话的未读」= 清掉这条会话的**所有表示**：运行态 id、历史 path、sessionId、
+		// 转录路径经常分属多条记录（`markUnread` 按传入的 id 建账）。只清命中的那一条会把
+		// 其他表示留在 `cachedKeySet` 里 —— 蓝点从此没有任何入口能清掉。
+		const keys = new Set<string>([normKey]);
+		const targets = new Set<string>();
+		let grew = true;
+		while (grew) {
+			grew = false;
+			for (const entry of this.entries.values()) {
+				if (targets.has(entry.id)) continue;
+				const own = entryKeys(entry);
+				if (!own.some((key) => keys.has(key))) continue;
+				targets.add(entry.id);
+				for (const key of own) keys.add(key);
+				grew = true;
 			}
+		}
+		if (targets.size === 0) {
+			if (pruned) this.notify();
 			return;
 		}
-
-		const entry = this.entries.get(primaryId);
-		this.entries.delete(primaryId);
-
-		if (entry) {
-			const kId = this.normalizeKey(entry.id);
-			if (kId) this.keyToPrimaryId.delete(kId);
-			const kSid = this.normalizeKey(entry.sessionId);
-			if (kSid) this.keyToPrimaryId.delete(kSid);
-			const kFile = this.normalizeKey(entry.sessionFile);
-			if (kFile) this.keyToPrimaryId.delete(kFile);
-			const kPath = this.normalizeKey(entry.path);
-			if (kPath) this.keyToPrimaryId.delete(kPath);
-		}
-		this.keyToPrimaryId.delete(normKey);
-
+		for (const id of targets) this.entries.delete(id);
+		this.rebuildKeyMap();
 		this.notify();
+	}
+
+	private pruneExpired(now: number): boolean {
+		let removed = false;
+		for (const [id, entry] of this.entries) {
+			if (now - (entry.finishedAt || 0) >= MAX_AGE_MS) {
+				this.entries.delete(id);
+				removed = true;
+			}
+		}
+		if (removed) this.rebuildKeyMap();
+		return removed;
 	}
 
 	private rebuildKeyMap(): void {
@@ -176,25 +221,7 @@ class UnreadStore {
 	}
 
 	public isUnread(keys: { id?: string; sessionId?: string; sessionFile?: string; path?: string }): boolean {
-		if (keys.id && (this.cachedKeySet.has(keys.id) || this.cachedKeySet.has(keys.id.trim().toLowerCase()))) {
-			return true;
-		}
-		if (
-			keys.sessionId &&
-			(this.cachedKeySet.has(keys.sessionId) || this.cachedKeySet.has(keys.sessionId.trim().toLowerCase()))
-		) {
-			return true;
-		}
-		if (
-			keys.sessionFile &&
-			(this.cachedKeySet.has(keys.sessionFile) || this.cachedKeySet.has(keys.sessionFile.trim().toLowerCase()))
-		) {
-			return true;
-		}
-		if (keys.path && (this.cachedKeySet.has(keys.path) || this.cachedKeySet.has(keys.path.trim().toLowerCase()))) {
-			return true;
-		}
-		return false;
+		return matchesUnreadKeys(this.cachedKeySet, keys);
 	}
 }
 

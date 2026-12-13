@@ -15,6 +15,8 @@ const approval = (id: string): UiToolApproval => ({
 	params: { command: `echo ${id}` },
 	conversationId: `conv-${id}`,
 	conversationTitle: `Conversation ${id}`,
+	// pi 内核的回执能把改后的参数套回工具调用，所以这里默认可编辑。
+	argsEditable: true,
 });
 let root: Root | undefined;
 afterEach(() => {
@@ -141,5 +143,19 @@ describe("concurrent tool approvals", () => {
 		act(() => root!.render(createElement(ToolApprovalDialog, { approvals: [] })));
 		expect(container.textContent).toBe("");
 		expect(document.querySelector(".approval-modal")).toBeNull();
+	});
+
+	// ACP 的 `session/request_permission` 只能回 optionId：编辑了也是按原参数跑，所以
+	// 对话框不露编辑器，也不露「编辑后执行」（它曾是唯一的 .btn-primary）。
+	it("引擎收不回改后参数时只读展示参数，不给编辑入口", () => {
+		const container = document.createElement("div");
+		document.body.append(container);
+		root = createRoot(container);
+		act(() =>
+			root!.render(createElement(ToolApprovalDialog, { approvals: [{ ...approval("x"), argsEditable: false }] })),
+		);
+		expect(document.querySelector("textarea")).toBeNull();
+		expect(document.querySelector(".approval-modal")?.textContent).toContain("echo x");
+		expect(document.querySelector(".approval-modal .btn-primary")).toBeNull();
 	});
 });

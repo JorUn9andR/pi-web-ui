@@ -988,6 +988,33 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		order: 45,
 	},
 	{
+		id: "host:conv-export-download",
+		slot: "contextmenu.session",
+		labelKey: "exportDownload",
+		icon: "save",
+		kind: "action",
+		context: "session",
+		order: 46,
+	},
+	{
+		id: "host:conv-export-md",
+		slot: "contextmenu.session",
+		labelKey: "exportMarkdown",
+		icon: "copy",
+		kind: "action",
+		context: "session",
+		order: 47,
+	},
+	{
+		id: "host:conv-handoff",
+		slot: "contextmenu.session",
+		labelKey: "handoffTo",
+		icon: "chat",
+		kind: "action",
+		context: "session",
+		order: 48,
+	},
+	{
 		id: "host:conv-quote",
 		slot: "contextmenu.session",
 		labelKey: "quoteConversation",
@@ -1705,6 +1732,10 @@ export interface UiSlotEntry {
 	value?: string;
 	progress?: number;
 	options?: { value: string; label: string }[];
+	/** `bare` = 宿主只出遮罩与叠层，弹窗外壳由插件自画。 */
+	chrome?: "bare";
+	/** 点击时改开这个 `modal.dialog` 条目（而非切视图）。 */
+	opens?: string;
 	when?: string[];
 	children?: UiSlotEntry[];
 	userOverrides: string[];
@@ -1789,6 +1820,8 @@ function toChildEntry(
 		...(progress !== undefined ? { progress } : {}),
 		...(item.when ? { when: item.when } : {}),
 		...(options ? { options } : {}),
+		...(item.chrome === "bare" ? { chrome: "bare" } : {}),
+		...(item.opens ? { opens: item.opens } : {}),
 		...(children.length > 0 ? { children } : {}),
 		userOverrides: [],
 		arrangedBy: [],
@@ -1859,6 +1892,8 @@ function toWorkingEntry(
 		...(typeof item.value === "string" ? { value: item.value } : {}),
 		...(progress !== undefined ? { progress } : {}),
 		...(options ? { options } : {}),
+		...(item.chrome === "bare" ? { chrome: "bare" } : {}),
+		...(item.opens ? { opens: item.opens } : {}),
 		...(item.when ? { when: item.when } : {}),
 		...(children.length > 0 ? { children } : {}),
 		userOverrides: [],

@@ -396,6 +396,11 @@
 	border-left-color: var(--red);
 	color: var(--red);
 }
+/* 代码已更新、内核还没重载：这是「要你做个动作」的提醒，不是错误，所以用 amber 而不是 red。 */
+.ip-note-warn {
+	border-left-color: var(--amber);
+	color: var(--text);
+}
 .ip-actions {
 	display: flex;
 	gap: 6px;

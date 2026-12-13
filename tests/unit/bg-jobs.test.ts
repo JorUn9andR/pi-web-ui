@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { BgServerTracker } from "../../server/bg-servers.js";
+import { BackgroundRows } from "../../server/bg-servers.js";
 import type { BgServer } from "../../server/protocol.js";
 
 function makeTracker(overrides: {
@@ -8,7 +8,7 @@ function makeTracker(overrides: {
 	pluginTasks?: () => BgServer[];
 }) {
 	const emit = vi.fn();
-	return new BgServerTracker({
+	return new BackgroundRows({
 		emit,
 		flushSnapshot: () => {},
 		isDisposed: () => false,
@@ -46,7 +46,7 @@ describe("后台任务面板接住 bash background 的 job 行", () => {
 		tracker.stop();
 	});
 
-	it("插件行补 kind=plugin，端口行补 kind=port（前端不再靠 taskId 猜）", () => {
+	it("插件行补 kind=plugin（前端不再靠 taskId 猜）", () => {
 		const tracker = makeTracker({
 			pluginTasks: () => [{ taskId: "notes", plugin: "notes", since: 1, name: "巡检", status: "next 12:15" }],
 		});

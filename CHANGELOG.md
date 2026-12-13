@@ -12,6 +12,59 @@
 
 暂无未发布内容。
 
+## [0.134.0] - 2026-12-13
+
+### Added
+
+- **ACP 连接跨回合保活**：父回合结束后不再杀连接，后台子代理与下一句复用同一个引擎进程（实测每句省掉 2.0–2.8s 的「起进程 + initialize + 会话协商」，也省掉每轮一次把根文本全量重放的 session/load）；空闲到期由 `KEEL_ACP_IDLE_REAP_MS` 回收。「回合结束但子代理还活着」的推迟结算归到子代理运行态，保活连接的活性 / 停止 / 重放只有一处判据。
+- **独立 pi ACP 引擎（`pi-acp`，#1160）**：引擎目录新增一条 ACP 通道（与 claude / codex / agy 同层），设置页可选，引擎身份由驱动声明。
+- **压缩正文单源 + 重启后补做**：模型自写的 checkpoint 直接成为压缩结果（不再二次请求摘要）；进程在「工具返回 → 压缩开始」之间被杀掉时，下次打开会话读回登记并补做，中断与补做各有一条用户可见提示。
+- **claude `/compact` 接上 ACP 压缩进度与摘要卡（#1171）**：压缩过程有进度，结束后出摘要卡；压缩卡标注折叠历史是否可取（`historyAvailable`）。
+- **定时任务拥有自己的对话**：任务可指定模型与执行引擎、可选「每次新建」、支持时区、一次性任务与材料附件；侧栏与任务面板都能旁观并按需接管（视图单源在 `protocol-scheduler.ts`）。
+- **交接给其它引擎（handoff）与对话导出 / 导入**：侧栏对话可移交给另一个引擎（直接 / 详细两种简报、可记住选择），对话支持导出 Markdown，也支持粘贴或选文件导入其它引擎的对话记录（含覆盖提示）。
+- **mermaid 图表内置为宿主组件**：`web/src/mermaid-render.ts` 单源渲染（缩放、平移、看源码、下载 SVG），插件市场的 mermaid 插件下线。
+- **软上限可按模型配置（#1181）**：设置里直接勾选模型并给每个模型一个上下文阈值；「模型键」与「按模型查表」各自收成单源。
+- **文件路径可点开预览，`edit` 直接定位到改动行（#1173）**。
+- **Claude ACP 支持轮中插队（#1138）**：流式吐字期的新指令按 `_session/steering` 投递，不再等回合结束。
+- **子代理可单独停止与批量子会话**：侧栏能取消一个原生 ACP 子会话（#1139），切历史会重建子行（#1141）；`subagents` 工具补齐批量 spawn、steer、dismiss、handoff 与结构化回执。
+- **插件自检红点**：插件「代码换了但内核没重载」会在插件页标红并给出处理说明。
+
+### Changed
+
+- **协议版本 v68 → v69**：`UiState.draft` 改为 `ComposerDraftValue`（草稿携带附件引用，切换会话与刷新一起恢复）、`UiMessage.historyAvailable`、定时任务视图 `SchedulerTaskInput / View / RunInfo`、后台任务按 `taskId` 清理。
+- **内核分层收敛（`packages/*` → `server/core/*`）**：keel 内核与宿主 runtime 统一到 `server/core/{contracts,runtime}`，协议、路径边界、工具目录、环境变量清单各自保留唯一事实源，`server/*` 只留薄垫片。
+- **引擎侧清死代码**：claude 只剩 ACP 一条路径（删掉 stream-json 传输）、codex 删掉 app-server 死传输、agy 目录抽成 `agy-catalog`、删掉 `AgentCapabilities.systemPromptChannel` 死字段；系统提示词改由适配器广告的 `sessionCapabilities.systemPrompt` 决定，没广告的照旧走 turn-prefix。
+- **服务端帧按域拆路由表（#1161）**：`connection.ts` 从 1066 行收回到 216 行。
+- **后台任务与终端 bash 收归单源**：命令解析、硬超时与 shim 解析只有一处实现。
+
+### Fixed
+
+- **Hub 在线升级不再装出一个起不来的服务**：`hub-upgrade` 以 `--omit=optional` 安装新版本，而 Hub 构建的模块图经记忆服务 barrel 在加载期 import 了 agent SDK（optionalDependency）→ 新版本一启动就 `ERR_MODULE_NOT_FOUND`、升级被回滚。现在 `memory/index.ts` 不再转出需要 SDK 的 `tools.ts`（改为宿主显式 import），Hub 入口模块图里 SDK import 归零。
+- **宿主工具通道不再被空实现饿死（#1184）**：`setInternalMcp` / `setInternalTools` 必须是真可选（只声明、不给空实现），否则每个驱动都「支持」进程内工具源，HTTP MCP 分支永远进不去。
+- **左栏对话管理**：行归属与行状态收成单源，排序持久化、历史列表加载与未读标记一致；新建对话过渡条按对话身份收尾，隐藏项目分区时群组仍置顶。
+- **审批与问卷跨刷新存活**：未决审批进快照（#1166）、问卷附言随答案回传（#1143），刷新恢复不再依赖重发帧。
+- **附件卡**：对话 / 终端引用卡补齐（#1150），画布引用不再给文件预览入口，图片卡可预览（#1144），文件引用带 size / upload 元数据（#1147）。
+- **拆解路径只留一条**：终端一条 Scope（#1167）、无头浏览器兜底生命周期收进 Scope（#1168）、插件卸载复用 `deactivateEntry` 且不留痕（#1163）。
+- **ACP 首轮不再把启动横幅当回答**，会话标题也不再取到注入内容；`session/load` 失败降级整链收口。
+- **QQ 桥接**：事件归属按会话身份匹配，工作台面板宽度按视口计算、行内容可收缩。
+- **主题与预览**：文件预览与工具调用卡片跟随当前主题（#1165）；交接菜单改用真实设计变量（`--panel-bg` / `--button-hover-bg`）。
+
+## [Unreleased]
+
+<!-- auto-i18n:start -->
+
+### i18n
+
+- 前端新增 key（70）：`settingsEnginePiAcpTitle`、`settingsEnginePiAcpDesc`、`settingsEngineKeelTitle`、`settingsEngineKeelDesc`、`attachmentDraftNotSaved`、`stopSubagent`、`pluginStaleCodeHint`、`settingsMemoryEmbeddingProvider`、`settingsMemoryEmbeddingProviderApi`、`settingsMemoryEmbeddingProviderLocal`、`settingsMemoryEmbeddingPresets`、`settingsMemoryEmbeddingHfMirror`、`settingsMemoryEmbeddingHfMirrorHint`、`settingsMemoryEmbeddingLocalReady`、`settingsMemoryEmbeddingLocalMissing`、`settingsMemoryEmbeddingInstallLocal`、`settingsMemoryEmbeddingInstalling`、`memoryAliasSet`、`memoryAliasPlaceholder`、`memoryAliasTip`、`memoryBotEntries`、`memoryBotEntriesTip`、`fileNotExpandedNoSize`、`softCapSelectModel`、`promptNavMain`、`promptNavGlobal`、`promptNavOther`、`promptTok_guidelines`、`promptTok_guidelines_desc`、`schedulerOneShot`、`schedulerOneShotHint`、`schedulerTimezone`、`schedulerTimezoneHint`、`schedulerTimezoneLocal`、`schedulerMaterials`、`schedulerMaterialsHint`、`schedulerMaterialsAdd`、`schedulerMaterialsRemove`、`schedulerMaterialsPlaceholder`、`schedulerRunDelivered`、`schedulerRebind`、`schedulerRebindTip`、`enginePluginEnabledDesc`、`enginePluginOffHint`、`mermaidDiagram`、`mermaidRendering`、`mermaidRenderFailed`、`mermaidViewSource`、`mermaidHideSource`、`mermaidDownloadSvg`、`mermaidPanHint`、`mermaidZoomHint`、`schedulerNewConversation`、`schedulerNewConversationHint`、`schedulerEngineLabel`、`handoffTo`、`handoffDirect`、`handoffDetailed`、`handoffDontAskAgain`、`handoffBack`、`handoffConfirm`、`handoffBadge`、`handoffFromTip`、`exportMarkdown`、`conversationImport.pastePlaceholder`、`conversationImport.pasteImport`、`conversationImport.pasting`、`conversationImport.pickFile`、`exportDownload`、`conversationImport.overwritten`
+- 前端删除 key（8）：`bgTaskKeep`、`bgTaskKeepOn`、`timeGroupToday`、`timeGroupYesterday`、`timeGroupPastWeek`、`timeGroupEarlier`、`settingsSwitchLightMode`、`settingsSwitchDarkMode`
+- 前端中文变更（3）：`preserveDraftAcrossConversations`、`preserveDraftAcrossConversationsDesc`、`wideChatDesc`
+- 前端英文变更（3）：`preserveDraftAcrossConversations`、`preserveDraftAcrossConversationsDesc`、`wideChatDesc`
+- 服务端新增 key（114）：`claimfiles.list.own.tail`、`delegate.validate.short`、`subagents.spawn.brief.template`、`loadtools.unknown`、`loadtools.always`、`loadtools.already`、`loadtools.disabled`、`loadtools.preset`、`markers.action.guidance`、`markers.action.cleared`、`markers.action.unknown.operation`、`markers.action.requires.text`、`markers.action.already.exists`、`markers.action.added`、`markers.notify.guidance`、`markers.notify.requires.message`、`markers.notify.notified`、`markers.rename.guidance`、`markers.rename.unknown.operation`、`markers.rename.requires.title`、`markers.rename.title.too.long`、`markers.rename.title.needs.words`、`markers.rename.not.supported`、`markers.rename.renamed.to`、`markers.rename.rename.failed`、`modelError.kind.gateway`、`modelError.kind.auth`、`modelError.kind.quota`、`modelError.kind.model`、`modelError.kind.unknown`、`subagents.spawn.task.missing.prompt`、`subagents.spawn.task.bad.key`、`subagents.spawn.template.unavailable`、`subagents.spawn.thinking.invalid`、`subagents.spawn.isolation.invalid`、`subagents.complete.evidence.not_object`、`subagents.complete.evidence.invalid_fields`、`subagents.complete.evidence.empty`、`subagents.action.missing`、`subagents.complete.rejected`、`subagents.complete.recorded`、`subagents.spawn.brief.batch`、`subagents.spawn.missing.prompt`、`subagents.spawn.batch.too.many`、`subagents.spawn.batch.duplicate.key`、`subagents.spawn.batch.rejected`、`subagents.spawn.batch.started`、`subagents.spawn.batch.wait.hint`、`subagents.spawn.failed`、`subagents.spawn.started`、`subagents.get.missing.runId`、`subagents.get.not.found`、`subagents.get.evidence`、`subagents.get.running`、`subagents.get.worktree.cleaned`、`subagents.get.worktree.preserved`、`subagents.get.done`、`subagents.resume.missing.runId`、`subagents.resume.failed`、`subagents.resume.transcript`、`subagents.resume.no.transcript`、`subagents.resume.ok`、`subagents.steer.missing.runId`、`subagents.steer.missing.message`、`subagents.steer.not.found`、`subagents.steer.queued`、`subagents.steer.restarted`、`subagents.steer.missed`、`subagents.steer.delivered`、`subagents.steer.injected`、`subagents.list.ledger.resumed`、`subagents.list.ledger.item`、`subagents.list.empty`、`subagents.list.ledger.head`、`subagents.stop.missing.runId`、`subagents.stop.not.found`、`subagents.stop.requested`、`subagents.wait.empty`、`subagents.wait.item.missing`、`subagents.wait.collected`、`subagents.wait.aborted`、`subagents.wait.timeout`、`subagents.templates.empty`、`subagents.templates.list`、`subagents.handoff.missing.toRunId`、`subagents.handoff.missing.payload`、`subagents.handoff.self`、`subagents.handoff.not.found`、`subagents.handoff.success`、`subagents.handoff.failed`、`subagents.dismiss.unsupported`、`subagents.dismiss.missing.target`、`subagents.dismiss.finished_all.empty`、`subagents.dismiss.not_found`、`subagents.dismiss.self`、`subagents.dismiss.active`、`subagents.dismiss.not_descendant`、`subagents.dismiss.persisted`、`subagents.dismiss.running`、`subagents.dismiss.worktree.dirty`、`subagents.dismiss.failed`、`subagents.dismiss.success.single`、`subagents.dismiss.none`、`subagents.dismiss.success.batch`、`subagents.action.unknown`、`subagents.verdict.error`、`subagents.verdict.canceled`、`subagents.verdict.error.detail`、`subagents.verdict.error.rerun`、`subagents.verdict.aborted`、`subagents.wait.pending`、`sched.update.empty.id`、`sched.update.not.found`、`sched.update.empty.patch`
+- 服务端文案变更（2）：`claimfiles.list.ttl`、`sched.action.missing`
+- 服务端删除 key（3）：`bash.bgTimeout`、`bash.bgNoTimeout`、`bash.bgStarted`
+
+<!-- auto-i18n:end -->
+
 ## [0.133.0] - 2026-12-08
 
 ### Added
@@ -2946,7 +2999,8 @@ when?, children?}`，也收 `topbar` / `settings` 这类简写别名）；宿主
 [0.90.1]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.90.1
 [0.90.0]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.90.0
 [0.89.0]: https://github.com/xing-shuyin/pi-web-ui/releases/tag/v0.89.0
-[Unreleased]: https://github.com/xing-shuyin/keel/compare/v0.133.0...main
+[Unreleased]: https://github.com/xing-shuyin/keel/compare/v0.134.0...main
+[0.134.0]: https://github.com/xing-shuyin/keel/releases/tag/v0.134.0
 [0.133.0]: https://github.com/xing-shuyin/keel/releases/tag/v0.133.0
 [0.132.0]: https://github.com/xing-shuyin/keel/releases/tag/v0.132.0
 [0.131.1]: https://github.com/xing-shuyin/keel/releases/tag/v0.131.1

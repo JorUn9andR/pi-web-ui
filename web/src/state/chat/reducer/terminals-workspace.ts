@@ -38,7 +38,7 @@ export function reduceTerminalsWorkspace(state: ChatState, action: Action): Chat
 		case "update_status_all":
 			return { ...state, updatesAll: action.items, updatesSdk: action.piSdk ?? null };
 		case "updates_check_started":
-			return { ...state, updatesAll: null };
+			return { ...state, updatesAll: null, updatesSdk: null };
 		case "terminal_cli_paste_result":
 			return { ...state, nativeCliPasteResult: action.result };
 		case "terminal_add":

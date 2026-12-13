@@ -1,4 +1,6 @@
+/** 软上限的归一与生效值；按模型查表本身在 `server/core/runtime/soft-cap-match.ts`（单源）。 */
 import { DEFAULT_COMPACTION_SETTINGS } from "@earendil-works/pi-coding-agent";
+import { resolveSoftCapOverride } from "./core/runtime/soft-cap-match.js";
 
 export const DEFAULT_COMPACTION_RESERVE_TOKENS = DEFAULT_COMPACTION_SETTINGS.reserveTokens;
 
@@ -58,11 +60,8 @@ export function effectiveSoftCap(
 	byModel: Record<string, number> | undefined,
 	modelId: string | null | undefined,
 ): number {
-	if (modelId) {
-		const per = byModel?.[modelId.trim()];
-		if (per !== undefined && per > 0) return per;
-	}
-	return globalCap > 0 ? globalCap : 0;
+	const per = resolveSoftCapOverride(byModel, modelId);
+	return per ?? (globalCap > 0 ? globalCap : 0);
 }
 
 export function softCapToReserve(contextWindow: number, cap: number): number | null {

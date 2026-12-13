@@ -2,9 +2,19 @@ import { pick, type ServerLang } from "./i18n.js";
 
 /**
  * 内置默认提示词配置的来源顺序（= 设置面板的行顺序 = DEFAULT_PROMPT_TEMPLATE 的拼装顺序）。
- * 与出厂默认一致：人格 → 项目上下文 → 工具 → 行内标记引导 → 技能 → 工作目录 → 追加段 → 插件开发指南（默认停用）。
+ * 与出厂默认一致：人格 → 行为要求 → 项目上下文 → 工具 → 行内标记引导 → 技能 → 工作目录 → 追加段 → 插件开发指南（默认停用）。
  */
-export const PROMPT_TOKENS = ["soul", "context", "tools", "markers", "skills", "cwd", "append", "plugin_dev"] as const;
+export const PROMPT_TOKENS = [
+	"soul",
+	"guidelines",
+	"context",
+	"tools",
+	"markers",
+	"skills",
+	"cwd",
+	"append",
+	"plugin_dev",
+] as const;
 
 export const READONLY_PROMPT_SOURCES = ["tools", "markers", "plugin_dev", "context", "skills", "cwd"] as const;
 
@@ -18,19 +28,11 @@ export function isReadonlyPromptSource(token: string): boolean {
 
 /**
  * 已下线的历史来源：
- * - `{{terminal}}`（终端工具引导）、`{{persona}}`（Windows 约束）；
- * - `{{guidelines}}`（行为准则：工具 promptGuidelines 汇总）、`{{pi_docs}}`（pi 文档指引）。
+ * - `{{terminal}}`（终端工具引导）、`{{persona}}`（平台/模式约束，改由 platform-constraints 无条件注入）、
+ * - `{{pi_docs}}`（pi 文档指引）。
  * 老模板/老预设里残留这些 token 时渲染为空——不留字面量，也不复活该段文本。
- *
- * `{{persona}}` 下线理由：平台/模式约束（沙盒 / 远程工作区 / 计划模式 / 审查者模式）由宿主
- * 在 persona hook 出口无条件追加（`server/platform-constraints.ts`，真实请求与预览同一入口），
- * 再挂一个可开关 token 只会让同一段文字注入两遍；设置面板也不该让用户去「启用」平台安全约束。
- * （仅 Windows 的 `WINDOWS_PERSONA` 已删除：它说的「bash 没有默认超时」已不成立，
- *  超时/后台/长任务的规矩统一在 bash 工具的 promptGuidelines 里。）
- * `{{guidelines}}` / `{{pi_docs}}` 下线理由：内置默认提示词配置不再输出这两段（产品决定），
- * 留空渲染以抵消存量模板里的引用，避免 `{{guidelines}}` 字面量直接漏进提示词。
  */
-export const LEGACY_PROMPT_TOKENS: readonly string[] = ["terminal", "persona", "guidelines", "pi_docs"];
+export const LEGACY_PROMPT_TOKENS: readonly string[] = ["terminal", "persona", "pi_docs"];
 
 export function isLegacyPromptToken(token: string): boolean {
 	return LEGACY_PROMPT_TOKENS.includes(token);
@@ -308,6 +310,19 @@ export function buildToolsSchemaText(tools: ToolSchemaEntry[]): string {
 		.join("\n\n");
 }
 
+const CLAIM_FILES_SYSTEM_GUIDELINES = [
+	"claim_files: reserve files you are about to edit (parallel-run guard)",
+] as const;
+
+/**
+ * `{{guidelines}}`：要求 AI 遵守的核心行为要求（保持精简、不倾倒全量工具准则）。
+ * 目前仅在启用 `claim_files` 时输出改文件前先声明的要求；未启用时返回空串（零上下文开销）。
+ */
+export function buildGuidelinesText(inputs: PromptComposerInputs): string {
+	if (!inputs.selectedTools.includes("claim_files")) return "";
+	return ["Guidelines:", ...CLAIM_FILES_SYSTEM_GUIDELINES.map((g) => `- ${g}`)].join("\n");
+}
+
 export function resolveSectionTexts(inputs: PromptComposerInputs): Record<PromptToken, string> {
 	const cwd = inputs.cwd.replace(/\\/g, "/");
 	const lang: ServerLang = inputs.lang ?? "en";
@@ -317,6 +332,7 @@ export function resolveSectionTexts(inputs: PromptComposerInputs): Record<Prompt
 	return {
 		soul,
 		tools: buildToolsText(inputs),
+		guidelines: buildGuidelinesText(inputs),
 		append: inputs.appendFiles.join("\n\n"),
 		markers: inputs.markersGuidance,
 		plugin_dev: buildPluginDevText(inputs, lang),

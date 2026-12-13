@@ -14,11 +14,13 @@ export {
 } from "./acp-driver.js";
 export {
 	acpElicitationContent,
+	acpUserNote,
 	buildAcpPromptContent,
 	extractAcpToolArgs,
 	extractAcpToolName,
 	extractAcpToolOutput,
 	formatAcpPermissionResponse,
+	formatAcpQuestionAnswersText,
 	handleAcpElicitationRequest,
 	parseAcpUsage,
 	pickAcpPermissionOption,

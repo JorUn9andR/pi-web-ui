@@ -4,10 +4,10 @@ import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
 
 const SDK = "@earendil-works/pi-coding-agent";
-const PREPARE = "../../packages/keel/src/transcript-prepare.js";
-const OPENER = "../../packages/keel/src/adapters/sdk/session-opener.js";
+const PREPARE = "../../server/core/runtime/transcript-prepare.js";
+const OPENER = "../../server/core/runtime/adapters/sdk/session-opener.js";
 
-type OpenerModule = typeof import("../../packages/keel/src/adapters/sdk/session-opener.js");
+type OpenerModule = typeof import("../../server/core/runtime/adapters/sdk/session-opener.js");
 
 interface FakeSession {
 	sessionFile?: string;
@@ -124,7 +124,15 @@ describe("openTurnSession：新建会话", () => {
 
 		expect(sdk.create).toHaveBeenCalledWith(resolve(cwd));
 		expect(sdk.open).not.toHaveBeenCalled();
-		expect(sdk.createAgentSessionServices).toHaveBeenCalledWith({ cwd: resolve(cwd), agentDir: resolve(agentDir) });
+		expect(sdk.createAgentSessionServices).toHaveBeenCalledWith({
+			cwd: resolve(cwd),
+			agentDir: resolve(agentDir),
+			// #1133：pi 的 MCP 暴露语义扩展随会话装配，`mcp` 由宿主桥独占。
+			resourceLoaderOptions: {
+				extensionFactories: expect.any(Array),
+				disabledBuiltinExtensions: ["mcp"],
+			},
+		});
 		const fromServicesArg = sdk.createAgentSessionFromServices.mock.calls[0][0] as {
 			services: unknown;
 			sessionManager: FakeManager;

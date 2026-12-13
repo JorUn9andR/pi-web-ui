@@ -12,12 +12,12 @@ import { ClientStateStore, normalizePromptDisabled, normalizePromptOverrides } f
 import { BUILTIN_SOUL, DEFAULT_PROMPT_DISABLED } from "../../server/prompt-composer.js";
 
 describe("normalizePromptDisabled — 剔除已下线来源", () => {
-	it("存量里的 guidelines / pi_docs 被剔除，其余保留", () => {
+	it("存量里的 pi_docs / terminal 被剔除，在册来源保留", () => {
 		const out = normalizePromptDisabled({
-			promptDisabled: ["plugin_dev", "pi_docs", "guidelines"],
+			promptDisabled: ["plugin_dev", "pi_docs", "terminal", "guidelines"],
 			_promptPluginDevConfigured: true,
 		});
-		expect(out).toEqual(["plugin_dev"]);
+		expect(out).toEqual(["plugin_dev", "guidelines"]);
 	});
 
 	it("没有存过 promptDisabled 时用出厂默认", () => {
@@ -27,13 +27,14 @@ describe("normalizePromptDisabled — 剔除已下线来源", () => {
 });
 
 describe("normalizePromptOverrides — 剔除死键与等于内置默认的 soul 覆盖", () => {
-	it("已下线来源键（guidelines / pi_docs）直接丢弃", () => {
+	it("已下线来源键（pi_docs / terminal）直接丢弃，在册来源保留", () => {
 		const out = normalizePromptOverrides({
-			guidelines: "旧行为准则",
+			terminal: "旧终端引导",
 			pi_docs: "旧文档指引",
+			guidelines: "自定义要求",
 			append: "使用uv fnm gh",
 		});
-		expect(out).toEqual({ append: "使用uv fnm gh" });
+		expect(out).toEqual({ guidelines: "自定义要求", append: "使用uv fnm gh" });
 	});
 
 	it("soul 覆盖与内置默认（纯英文）逐字相同 → 丢弃；不同则保留", () => {
@@ -73,7 +74,7 @@ describe("ClientStateStore 载入时跑收敛（老存档升级）", () => {
 					settings: {
 						promptTemplate: "{{soul}}\n\n{{context}}\n\n{{tools}}\n\n{{skills}}\n\n{{cwd}}\n\n{{append}}",
 						promptOverrides: { soul: BUILTIN_SOUL, append: "使用uv fnm gh" },
-						promptDisabled: ["plugin_dev", "pi_docs", "guidelines"],
+						promptDisabled: ["plugin_dev", "pi_docs", "terminal"],
 						_promptPluginDevConfigured: true,
 					},
 				},

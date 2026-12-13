@@ -221,4 +221,19 @@ describe("Universal multi-step stream / snapshot consistency (#801)", () => {
 			expect(JSON.stringify(ui.messages)).not.toContain("late thinking");
 		},
 	);
+
+	it("checkpoints completed tool results to disk mid-turn before onTurnComplete", async () => {
+		const convId = ui.conversationId!;
+		sink.onThinkingDelta("先想一步");
+		sink.onToolStart("cp-1", "bash", { command: "echo hi" });
+		sink.onToolEnd("cp-1", { output: "hi" });
+		await store.flush();
+
+		const savedMidTurn = store.loadConversation(dir, convId);
+		expect(savedMidTurn).not.toBeNull();
+		const assistant = savedMidTurn!.messages.find((m) => m.role === "assistant");
+		const toolRes = savedMidTurn!.messages.find((m) => m.role === "toolResult" && m.toolCallId === "cp-1");
+		expect(assistant?.content.some((b) => b.type === "toolCall" && b.id === "cp-1")).toBe(true);
+		expect(toolRes?.content[0]).toEqual({ type: "text", text: "hi" });
+	});
 });

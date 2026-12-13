@@ -93,7 +93,10 @@ describe("canvas 节点材料的投递（归 + 投）", () => {
 		orchestrator = new CanvasOrchestrator(tempDir, tempDir);
 	});
 
-	afterEach(() => {
+	afterEach(async () => {
+		// 运行时状态是**排队异步写**的：不先 flush 就删目录，写盘会和 rmdir 抢同一个目录
+		// （CI 上表现为 `ENOTEMPTY: directory not empty`，本地偶尔复现）。这是给测试用的公开出口。
+		await orchestrator.flushRuntimeWrites();
 		if (existsSync(tempDir)) rmSync(tempDir, { recursive: true, force: true });
 	});
 

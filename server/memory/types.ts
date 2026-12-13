@@ -117,6 +117,11 @@ export interface MemoryTreeResult {
 	scope: string;
 	folders: MemoryTreeFolder[];
 	docs: MemoryDocMeta[];
+	/**
+	 * 显示别名表：键 = 相对 `<dataDir>/memory` 的路径（文章带 `.md`，文件夹不带），值 = 人类可读名字。
+	 * 只给 UI 当标签用，**不参与定位**；节点自身不冗余一份（见 `server/memory/aliases.ts`）。
+	 */
+	aliases: Record<string, string>;
 }
 
 export interface MemoryChunk {

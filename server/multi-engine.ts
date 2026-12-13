@@ -259,7 +259,10 @@ export class MultiEngineBroker {
 				return;
 			}
 			const tagged: SessionSummary[] = msg.sessions.map((s) => ({ ...s, engine }));
-			this.options.sessionIndex?.syncEngineSessions(engine, rawCwd, tagged);
+			// `hasMore` 说明这一帧是被 `limit` 截过的一页：索引只能 upsert（删了就再也回不来）。
+			this.options.sessionIndex?.syncEngineSessions(engine, rawCwd, tagged, {
+				complete: msg.hasMore !== true,
+			});
 			this.sessionsByKey.set(key, {
 				engine,
 				cwdKey,
@@ -758,16 +761,28 @@ export class MultiEngineBroker {
 				}
 			}
 			if (this.bgMountPromise) await this.bgMountPromise.catch(() => {});
-			const targets = Array.from(this.attached.values())
-				.map((a) => a.cs)
-				.filter((c): c is DispatchSession => Boolean(c));
+			const targets = Array.from(this.attached.entries())
+				.map(([engine, entry]) => ({ engine, cs: entry.cs }))
+				.filter((target): target is { engine: EngineId; cs: DispatchSession } => Boolean(target.cs));
+			// 每个引擎各自兜底：一个引擎扫盘抛错不能拖住其他引擎的历史，也不能让整个请求没有答案
+			// （客户端那边是「20s 超时 = 失败」，一条都不回就是把整批引擎都判成失败）。
 			await Promise.all(
-				targets.map(async (cs) => {
-					if (typeof msg.limit === "number") cs.setSessionListLimit?.(msg.path ?? cs.cwd, msg.limit);
-					if (msg.path && normalizePathKey(msg.path) !== normalizePathKey(cs.cwd)) {
-						await cs.pushSessionsForCwd?.(msg.path);
-					} else {
-						await cs.refreshSessions();
+				targets.map(async ({ engine, cs }) => {
+					try {
+						if (typeof msg.limit === "number") cs.setSessionListLimit?.(msg.path ?? cs.cwd, msg.limit);
+						if (msg.path && normalizePathKey(msg.path) !== normalizePathKey(cs.cwd)) {
+							await cs.pushSessionsForCwd?.(msg.path);
+						} else {
+							await cs.refreshSessions();
+						}
+					} catch (error) {
+						const detail = error instanceof Error ? error.message : String(error);
+						this.options.send({
+							type: "notice",
+							level: "error",
+							text: `引擎 ${engine.toUpperCase()} 的历史会话读取失败：${detail}`,
+							textEn: `Failed to read session history for engine ${engine.toUpperCase()}: ${detail}`,
+						});
 					}
 				}),
 			);

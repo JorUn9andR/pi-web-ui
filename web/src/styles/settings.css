@@ -4,9 +4,21 @@
 	height: min(85vh, 820px);
 
 	overflow-y: hidden;
+
+	/* 背景换成毛玻璃，布局一律不动（宽度/高度/内边距/分区都没碰）：
+	   面板半透明 + 大圆角 + 内高光当"反射边"，去掉了 1px 边框外圈。 */
+	border-radius: 28px;
+	border-color: transparent;
 	box-shadow:
-		0 24px 64px rgba(0, 0, 0, 0.7),
-		0 0 0 1px var(--border-soft);
+		0 40px 90px -30px rgba(0, 0, 0, 0.7),
+		0 2px 8px rgba(0, 0, 0, 0.22),
+		inset 0 1px 0 color-mix(in oklab, var(--text) 12%, transparent);
+}
+
+/* 遮罩也换成 QQ 那一层（只作用于设置弹窗，别影响其它弹窗）：轻模糊 + 30% 底色。 */
+.modal-backdrop:has(> .modal.settings-modal) {
+	background: color-mix(in oklab, var(--bg) 30%, transparent);
+	backdrop-filter: blur(6px) saturate(1.06);
 }
 .settings-modal .modal-head,
 .settings-modal > .modal-close {
@@ -20,7 +32,8 @@
 	gap: 14px;
 	padding: 12px 18px;
 	border-bottom: 1px solid var(--border-soft);
-	background: var(--bg-elev);
+	/* 透明：让面板的玻璃透上来（同样只换底色，不动内边距与分隔线） */
+	background: transparent;
 }
 .settings-head-brand {
 	display: flex;
@@ -2490,7 +2503,9 @@ a.set-uninstall:hover {
 	--accent-contrast: #ffffff;
 	--warn: #eab308;
 	--danger: #f87171;
-	background: var(--bg);
+	/* 毛玻璃底：只换背景，布局与配色令牌一律不动 */
+	background: color-mix(in oklab, var(--bg-elev) 80%, transparent);
+	backdrop-filter: blur(42px) saturate(1.55);
 	color: var(--text);
 }
 
@@ -2508,7 +2523,9 @@ a.set-uninstall:hover {
 	--accent-contrast: #ffffff;
 	--warn: #b45309;
 	--danger: #dc2626;
-	background: var(--bg);
+	/* 毛玻璃底：只换背景，布局与配色令牌一律不动 */
+	background: color-mix(in oklab, var(--bg-elev) 80%, transparent);
+	backdrop-filter: blur(42px) saturate(1.55);
 	color: var(--text);
 }
 
@@ -2516,26 +2533,6 @@ a.set-uninstall:hover {
 	background: transparent;
 	border-bottom: 1px solid var(--border-soft);
 	padding: 12px 20px;
-}
-
-.settings-appearance-btn {
-	display: inline-flex;
-	align-items: center;
-	justify-content: center;
-	width: 28px;
-	height: 28px;
-	border-radius: 6px;
-	border: 1px solid var(--border-soft);
-	background: transparent;
-	color: var(--text-dim);
-	cursor: pointer;
-	transition:
-		color 0.15s,
-		background 0.15s;
-}
-.settings-appearance-btn:hover {
-	color: var(--text);
-	background: var(--bg-elev);
 }
 
 /* 左侧极简纯文字导航：去彩色方块，用左侧 2px 细竖条指示激活 */

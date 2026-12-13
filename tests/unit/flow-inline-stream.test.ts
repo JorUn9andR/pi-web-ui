@@ -23,6 +23,12 @@ describe("极简行文字级输入流布局契约", () => {
 		expect(turn).toContain("flex-wrap: wrap;");
 		expect(turn).toContain("align-items: center;");
 		expect(turn).toMatch(/gap: \d+px;/);
+
+		// 独立单条助手消息（如超长消息切片 single 单元）不经 .flow-turn 包裹，.msg-body 自身也必须保持 flex + wrap + gap
+		const singleBody = ruleBlock(".msg-assistant .msg-body {");
+		expect(singleBody).toContain("display: flex;");
+		expect(singleBody).toContain("flex-wrap: wrap;");
+		expect(singleBody).toMatch(/gap: \d+px;/);
 	});
 
 	it("非胶囊内容一律 100% 宽项（正文 / 附件 / 报错独占整行，前后必断行）", () => {

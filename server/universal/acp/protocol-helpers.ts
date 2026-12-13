@@ -55,6 +55,24 @@ export function buildAcpPromptContent(
 	return content;
 }
 
+/**
+ * 适配器广告了 `sessionCapabilities.systemPrompt` —— 按 ACP v1 schema，**广告存在即支持 `append`**
+ * （`mode` 只列额外模式，`append` 没有单独条目），而且只有广告了才允许发 `systemPrompt` 参数。
+ */
+export function supportsSessionSystemPrompt(initResult: { agentCapabilities?: unknown }): boolean {
+	const caps = initResult.agentCapabilities as Record<string, any> | undefined;
+	const sessionCaps = caps?.sessionCapabilities ?? caps?.session_caps;
+	const systemPrompt = sessionCaps?.systemPrompt;
+	return Boolean(systemPrompt && typeof systemPrompt === "object");
+}
+
+/** 把宿主提示词挂到 `session/new|load|resume` 的参数上；空串不加字段（空的 `content` 会被适配器拒）。 */
+export function withSessionSystemPrompt(params: Record<string, unknown>, appendix: string): Record<string, unknown> {
+	const text = appendix.trim();
+	if (!text) return params;
+	return { ...params, systemPrompt: { mode: "append", content: [{ type: "text", text }] } };
+}
+
 interface NormalizedOption {
 	label: string;
 	value: unknown;
@@ -208,12 +226,37 @@ export function questionsFromAcpElicitation(schema: Record<string, any>, message
 	return questions;
 }
 
+/**
+ * 用户「驳回并附言」的附言。
+ *
+ * ACP elicitation **只有 `accept` 会读 `content`**（协议原文："It is only meaningful for `accept`.
+ * Receivers ignore it for `decline` and `cancel`."），也没有 `reason` 字段 —— 把带附言的驳回映射成
+ * `cancel` 就等于把附言丢掉，模型只看到「问卷被取消」。所以这一种驳回必须伪装成「已提交的自由文本
+ * 答案」（与 CLI-stdio 路径 #1143 的 `allow` + `answers` 同一语义）。
+ *
+ * 无附言的取消 / 超时 / abort 不在此列，仍走 `cancel`。
+ */
+export function acpUserNote(result: QuestionResult): string {
+	if (!result || typeof result !== "object" || Array.isArray(result)) return "";
+	if (!("cancelled" in result) || result.userNote !== true) return "";
+	const reason = typeof result.reason === "string" ? result.reason.trim() : "";
+	return reason ? `[User dismissed with note] ${reason}` : "";
+}
+
 /** Maps a Keel `QuestionResult` back into an ACP `elicitation/create` `content` object. */
 export function acpElicitationContent(
 	questions: readonly UiQuestion[],
 	schema: Record<string, any>,
 	result: QuestionResult,
 ): Record<string, unknown> {
+	const note = acpUserNote(result);
+	if (note) {
+		const first = questions[0];
+		// 没有解析出问题就等于没有地方落笔：宁可让调用方回 cancel，也不要一个空的 accept。
+		if (!first) return {};
+		const properties = (schema?.properties ?? {}) as Record<string, any>;
+		return { [findCompanionNoteKey(first.id, properties) ?? first.id]: note };
+	}
 	if (result === null || (typeof result === "object" && !Array.isArray(result))) return {};
 	const content: Record<string, unknown> = {};
 	const properties = (schema?.properties ?? {}) as Record<string, any>;
@@ -255,6 +298,11 @@ export function acpElicitationContent(
 
 /** Formats Keel questionnaire answers as a plain-text follow-up reply for async elicitations. */
 export function formatAcpQuestionAnswersText(questions: readonly UiQuestion[], result: QuestionResult): string {
+	const note = acpUserNote(result);
+	if (note) {
+		const first = questions[0];
+		return first ? `> ${first.question}\n\n${note}` : note;
+	}
 	if (result === null || (typeof result === "object" && !Array.isArray(result))) return "";
 	const blocks: string[] = [];
 	for (const question of questions) {
@@ -299,7 +347,8 @@ export async function handleAcpElicitationRequest(
 ): Promise<AcpElicitationResult> {
 	const { questions, schema, result } = await askAcpElicitationQuestions(params, sink, controller);
 	if (result === null || (typeof result === "object" && !Array.isArray(result))) {
-		return { action: "cancel" };
+		const content = acpElicitationContent(questions, schema, result);
+		return Object.keys(content).length > 0 ? { action: "accept", content } : { action: "cancel" };
 	}
 	return { action: "accept", content: acpElicitationContent(questions, schema, result) };
 }
@@ -348,6 +397,16 @@ function renderAcpToolContentItem(item: any): string {
 		return item.resource.text;
 	}
 	return "";
+}
+
+/**
+ * Text of an ACP compaction summary (`CompactionUpdate.summary` or one
+ * `CompactionSummaryChunk.content`). Not every content block is displayable text;
+ * the same renderer as tool output decides what earns a place in the summary.
+ */
+export function acpCompactionSummaryText(blocks: unknown): string {
+	if (!Array.isArray(blocks)) return "";
+	return blocks.map(renderAcpToolContentItem).filter(Boolean).join("\n").trim();
 }
 
 function extractAcpMetaOutput(update: Record<string, any>): string {
@@ -483,8 +542,15 @@ export function pickAcpPermissionOption(
 		if (match) return match.optionId;
 	}
 	if (decision === "deny") return undefined;
-	const fallback = options.find((opt) => typeof opt.optionId === "string" && opt.optionId);
-	return fallback?.optionId;
+	// 批准也不兜到 reject_* 上：审核了放行、引擎却按拒绝执行，是同一种谎的两面。
+	// 只有「没说 kind」的选项（老适配器 / 自定义 kind）才允许当兜底。
+	return options.find(
+		(opt) =>
+			typeof opt.optionId === "string" &&
+			Boolean(opt.optionId) &&
+			opt.kind !== "reject_once" &&
+			opt.kind !== "reject_always",
+	)?.optionId;
 }
 
 /** Formats an ACP `session/request_permission` response from a host approval decision. */

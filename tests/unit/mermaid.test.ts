@@ -1,34 +1,29 @@
 import { describe, expect, it } from "vitest";
 import { createElement, type ReactNode } from "react";
 import {
+	DIAGRAM_MAX_SCALE,
+	DIAGRAM_MIN_SCALE,
+	DIAGRAM_ZOOM_STEPS,
+	MERMAID_FENCE_LANGUAGE,
 	childrenText,
+	clampDiagramScale,
+	clampDiagramView,
+	diagramScalePercent,
 	fenceLanguage,
-	isMermaidLanguage,
+	fitDiagramView,
+	parseMermaidSvgSize,
 	preserveMermaidSvgWidth,
-	routePreToMermaid,
 	singleCodeChild,
+	normalizeWheelDelta,
+	stepDiagramScale,
+	wheelZoomFactor,
+	zoomDiagramAt,
 } from "../../web/src/components/mermaid.js";
+import { hasFenceRenderer, syncFenceRenderers } from "../../web/src/plugin-fence.js";
 
 function code(className: string | undefined, children: ReactNode) {
 	return createElement("code", { className }, children);
 }
-
-describe("isMermaidLanguage", () => {
-	it("匹配 language-mermaid 单独 token", () => {
-		expect(isMermaidLanguage("language-mermaid")).toBe(true);
-	});
-
-	it("匹配多 class 中的 language-mermaid token", () => {
-		expect(isMermaidLanguage("hljs language-mermaid")).toBe(true);
-	});
-
-	it("不误匹配 language-mermaid2 / 子串", () => {
-		expect(isMermaidLanguage("language-mermaid2")).toBe(false);
-		expect(isMermaidLanguage("xlanguage-mermaid")).toBe(false);
-		expect(isMermaidLanguage("language-js")).toBe(false);
-		expect(isMermaidLanguage(undefined)).toBe(false);
-	});
-});
 
 describe("singleCodeChild", () => {
 	it("直接 code 元素与数组包装都能取到", () => {
@@ -73,14 +68,6 @@ describe("preserveMermaidSvgWidth", () => {
 	});
 });
 
-describe("routePreToMermaid", () => {
-	it("仅将严格匹配的 mermaid code 路由到图表组件", () => {
-		expect(routePreToMermaid([code("language-mermaid", "flowchart LR")])).toBe(true);
-		expect(routePreToMermaid([code("language-mermaid2", "source")])).toBe(false);
-		expect(routePreToMermaid(code("language-js", "source"))).toBe(false);
-	});
-});
-
 describe("childrenText", () => {
 	it("展平 react-markdown children 为原始源码", () => {
 		const el = code("language-mermaid", [
@@ -109,5 +96,92 @@ describe("fenceLanguage", () => {
 	it("提取完整语言名（mermaid2 是独立语言，不会截成 mermaid）", () => {
 		expect(fenceLanguage([code("language-mermaid2", "s")])).toBe("mermaid2");
 		expect(fenceLanguage([code("language-foo-bar", "s")])).toBe("foo-bar");
+	});
+});
+
+describe("宿主内建围栏：插件不得抢走 mermaid", () => {
+	const plugins = (ids: string[]) =>
+		ids.map((id) => ({
+			id,
+			renderers: [id === "legacy-mermaid" ? MERMAID_FENCE_LANGUAGE : id],
+		})) as unknown as Parameters<typeof syncFenceRenderers>[0];
+
+	it("插件认领 mermaid 被忽略，其它语言照常登记", () => {
+		syncFenceRenderers(plugins(["legacy-mermaid", "plantuml"]), 1);
+		expect(hasFenceRenderer(MERMAID_FENCE_LANGUAGE)).toBe(false);
+		expect(hasFenceRenderer("plantuml")).toBe(true);
+	});
+});
+
+describe("parseMermaidSvgSize", () => {
+	it("viewBox 优先", () => {
+		expect(parseMermaidSvgSize('<svg width="100%" viewBox="0 0 2358.8125 70"></svg>')).toEqual({
+			width: 2358.8125,
+			height: 70,
+		});
+	});
+
+	it("无 viewBox 时退回数值化的 width/height 属性", () => {
+		expect(parseMermaidSvgSize('<svg width="124" height="174"></svg>')).toEqual({ width: 124, height: 174 });
+	});
+
+	it("取不到有效尺寸时返回 null", () => {
+		for (const svg of ["not svg", '<svg width="100%"></svg>', '<svg viewBox="0 0 -20 70"></svg>']) {
+			expect(parseMermaidSvgSize(svg)).toBeNull();
+		}
+	});
+});
+
+describe("图表取景", () => {
+	const natural = { width: 400, height: 200 };
+	const box = { width: 800, height: 300 };
+
+	it("整图装进视口并居中，小图不放大", () => {
+		expect(fitDiagramView(natural, box)).toEqual({ scale: 1, x: 200, y: 50 });
+		expect(fitDiagramView(natural, { width: 200, height: 300 })).toMatchObject({ scale: 0.5, x: 0, y: 100 });
+	});
+
+	it("全屏允许把小图放大到上限", () => {
+		expect(fitDiagramView(natural, box, 2).scale).toBe(1.5);
+		expect(fitDiagramView({ width: 40, height: 20 }, box, 2).scale).toBe(2);
+	});
+
+	it("取景居中；内容溢出时不允许拖出视口", () => {
+		expect(clampDiagramView({ scale: 2, x: 9999, y: -9999 }, natural, box)).toEqual({ scale: 2, x: 0, y: -100 });
+		expect(clampDiagramView({ scale: 0.5, x: 9999, y: -9999 }, natural, box)).toEqual({
+			scale: 0.5,
+			x: 300,
+			y: 100,
+		});
+	});
+
+	it("以鼠标处为不动点缩放", () => {
+		const start = { scale: 1, x: 100, y: 50 };
+		const next = zoomDiagramAt(start, natural, box, 2, { x: 200, y: 150 });
+		// 光标下的内容点不动：(200 - 100) / 1 === (200 - next.x) / 2
+		expect(next.scale).toBe(2);
+		expect(next.x).toBe(0);
+		expect(next.y).toBeCloseTo(-50);
+	});
+
+	it("滚轮增量按 deltaMode 归一，向上滚放大", () => {
+		expect(normalizeWheelDelta(100, 0)).toBe(100);
+		expect(normalizeWheelDelta(3, 1)).toBe(48);
+		expect(normalizeWheelDelta(1, 2)).toBe(400);
+		expect(normalizeWheelDelta(Number.NaN)).toBe(0);
+		expect(wheelZoomFactor(-100, 0)).toBeGreaterThan(1);
+		expect(wheelZoomFactor(100, 0)).toBeLessThan(1);
+		// Firefox 的一格（3 行）与 Chromium 的一格（100 像素）手感接近
+		expect(Math.abs(wheelZoomFactor(3, 1) - wheelZoomFactor(48, 0))).toBeLessThan(1e-9);
+	});
+
+	it("档位缩放可预期，夹在上下限之间", () => {
+		expect(stepDiagramScale(1, 1)).toBe(DIAGRAM_ZOOM_STEPS[DIAGRAM_ZOOM_STEPS.indexOf(1) + 1]);
+		expect(stepDiagramScale(1, -1)).toBe(0.75);
+		expect(stepDiagramScale(DIAGRAM_MAX_SCALE, 1)).toBe(DIAGRAM_MAX_SCALE);
+		expect(stepDiagramScale(DIAGRAM_MIN_SCALE, -1)).toBe(DIAGRAM_MIN_SCALE);
+		expect(clampDiagramScale(0)).toBe(1);
+		expect(clampDiagramScale(99)).toBe(DIAGRAM_MAX_SCALE);
+		expect(diagramScalePercent(0.625)).toBe(63);
 	});
 });

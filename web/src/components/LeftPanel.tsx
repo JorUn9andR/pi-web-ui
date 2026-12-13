@@ -27,8 +27,9 @@ import { type ConvRowItem } from "../conv-groups";
 import { useConversationOrderVersion } from "../conversation-order";
 import { ProjectPicker } from "./ProjectPicker.js";
 import { sessionLookupKeys } from "../session-identity";
-import { isPinnedRowVisible, isRowUnread, type LeftPanelProps } from "../features/sidebar/model";
+import { isPinnedRowVisible, isRowUnread, rowInlineEntries, type LeftPanelProps } from "../features/sidebar/model";
 import { useCollapsedSubagents } from "../features/sidebar/hooks/use-collapsed-state";
+import { useHandoffMenu } from "../features/sidebar/hooks/use-handoff-menu";
 
 export { isPinnedRowVisible };
 export type { LeftPanelProps };
@@ -48,7 +49,6 @@ export const LeftPanel = memo(function LeftPanel({
 	projectSessionsPartial,
 	engine,
 	connectionEpoch,
-	unreadConvKeys,
 	panelSend,
 	active,
 	collapsible,
@@ -62,8 +62,8 @@ export const LeftPanel = memo(function LeftPanel({
 	uiContextProject,
 	uiProjectsActions,
 	uiLeftProject,
-	uiRunningActions: _uiRunningActions,
-	uiHistoryActions: _uiHistoryActions,
+	uiRunningActions,
+	uiHistoryActions,
 	uiSections,
 	renderPluginSectionBody,
 	uiPluginRunning,
@@ -77,8 +77,9 @@ export const LeftPanel = memo(function LeftPanel({
 	onCreateCli,
 }: LeftPanelProps) {
 	const capabilities = useEngineCapabilities();
-	const storeUnreadKeys = useUnreadConversationKeys();
-	const effectiveUnreadKeys = unreadConvKeys ?? storeUnreadKeys;
+	// 未读的单一来源：store 自己（`useSyncExternalStore`）。不再接受外部整份覆盖，
+	// 否则「未读谁说了算」就有两个答案（App 曾把同一份 store 再转发一次）。
+	const effectiveUnreadKeys = useUnreadConversationKeys();
 
 	const checkUnread = useCallback(
 		(keys: { id?: string; sessionId?: string; sessionFile?: string; path?: string }) =>
@@ -187,6 +188,9 @@ export const LeftPanel = memo(function LeftPanel({
 		projectSessionsPartial,
 	});
 
+	// 交接给其它引擎：右键菜单只给锚点，菜单本体与确认都在 hooks/use-handoff-menu 里。
+	const handoff = useHandoffMenu({ conversations, panelSend, currentEngine: engine });
+
 	const finishedSubagentCount = useCallback(
 		(list: Parameters<typeof finishedSubagentCountFor>[0], scopeId?: string) =>
 			finishedSubagentCountFor(list, activeConversationId, scopeId),
@@ -207,6 +211,8 @@ export const LeftPanel = memo(function LeftPanel({
 			setRenameDraft,
 			setRenaming,
 			onUiAction,
+			onHandoff: handoff.open,
+			sessionEngine: engine,
 		},
 	);
 
@@ -259,12 +265,12 @@ export const LeftPanel = memo(function LeftPanel({
 		],
 	);
 	const runningRowEntries = useMemo(
-		() => [...(uiLeftSessions ?? []), ...(uiLeftRunning ?? [])],
-		[uiLeftSessions, uiLeftRunning],
+		() => rowInlineEntries(uiLeftSessions, uiLeftRunning, uiRunningActions),
+		[uiLeftSessions, uiLeftRunning, uiRunningActions],
 	);
 	const historyRowEntries = useMemo(
-		() => [...(uiLeftSessions ?? []), ...(uiLeftHistory ?? [])],
-		[uiLeftSessions, uiLeftHistory],
+		() => rowInlineEntries(uiLeftSessions, uiLeftHistory, uiHistoryActions),
+		[uiLeftSessions, uiLeftHistory, uiHistoryActions],
 	);
 
 	useEffect(() => {
@@ -330,9 +336,6 @@ export const LeftPanel = memo(function LeftPanel({
 			key={item.c.id}
 			item={item}
 			projectPath={projectPath}
-			currentCwd={currentCwd}
-			sessions={sessions}
-			projectSessions={projectSessions}
 			conversations={conversations}
 			sharedConversationOwner={sharedConversationOwner}
 			activeConversationId={activeConversationId}
@@ -364,7 +367,7 @@ export const LeftPanel = memo(function LeftPanel({
 		/>
 	);
 
-	const sectionNodes: Record<"projects" | "convs" | "sessions", React.ReactNode> = {
+	const sectionNodes: Record<"groups" | "projects" | "convs" | "sessions", React.ReactNode> = {
 		projects: (
 			<ProjectsSection
 				hasGroupsSection={hasGroupsSection}
@@ -448,23 +451,22 @@ export const LeftPanel = memo(function LeftPanel({
 				renderPluginRunning={renderPluginRunning}
 			/>
 		),
+		// 内建分区全在这张表里：新增一段就加一个键，别再往 renderSection 里塞 if。
+		groups: (
+			<DeviceGroupSection
+				entry={uiSections?.find((entry) => entry.id === "host:lp-groups")}
+				active={active}
+				selectedRoomId={activeGroupId}
+				flex={effFlex("groups")}
+				onCollapsedChange={setCollapseGroups}
+			/>
+		),
 		convs: null,
 		sessions: null,
 	};
 
 	const renderSection = (key: LpSectionKey): React.ReactNode => {
-		if (key === "groups") {
-			return (
-				<DeviceGroupSection
-					entry={uiSections?.find((entry) => entry.id === "host:lp-groups")}
-					active={active}
-					selectedRoomId={activeGroupId}
-					flex={effFlex("groups")}
-					onCollapsedChange={setCollapseGroups}
-				/>
-			);
-		}
-		return key === "projects" || key === "convs" || key === "sessions"
+		return key === "groups" || key === "projects" || key === "convs" || key === "sessions"
 			? sectionNodes[key]
 			: renderPluginSection(key, sectionHeader);
 	};
@@ -477,6 +479,7 @@ export const LeftPanel = memo(function LeftPanel({
 					{sashAfter.get(key) ?? null}
 				</Fragment>
 			))}
+			{handoff.element}
 			<ProjectPicker
 				open={projectPickerOpen}
 				initialTab={projectPickerInitialTab}

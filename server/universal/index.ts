@@ -16,10 +16,17 @@ export {
 export { UniversalSessionStore } from "./session-store.js";
 export { UniversalSession } from "./universal-session.js";
 export { UniversalAgentService, type DriverFactory } from "./universal-service.js";
-export { CodexDriver, probeCodex } from "./drivers/codex.js";
+export { probeCodex } from "./drivers/codex-catalog.js";
 export { CodexAcpDriver, hasCodexAcpAdapter, type CodexAcpDriverOptions } from "./drivers/codex-acp-driver.js";
-export { probeAgy, type AgyDriverOptions } from "./drivers/agy.js";
+export { probeAgy, type AgyCatalogOptions } from "./drivers/agy-catalog.js";
 export { AgyAcpDriver } from "./drivers/agy-acp-driver.js";
+export {
+	PiAcpDriver,
+	parsePiListModelsOutput,
+	probePiAcp,
+	hasPiAcpAdapter,
+	type PiAcpDriverOptions,
+} from "./drivers/pi-acp-driver.js";
 export {
 	OpenCodeAcpDriver,
 	probeOpenCode,
@@ -46,6 +53,6 @@ export {
 	type AcpInitializeResult,
 } from "./acp/index.js";
 export { MockAgentDriver } from "./drivers/mock-driver.js";
-export { ClaudeCodeDriver, probeClaudeCode, type ClaudeCodeDriverOptions } from "./drivers/claude-code.js";
+export { probeClaudeCode } from "./drivers/claude-catalog.js";
 export { ClaudeAcpDriver, hasClaudeAcpAdapter, type ClaudeAcpDriverOptions } from "./drivers/claude-acp-driver.js";
 export type { UniversalConversation, ActiveTurnState } from "./universal-types.js";

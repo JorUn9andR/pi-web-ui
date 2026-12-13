@@ -8,7 +8,7 @@ import {
 	ConversationRegistry,
 	normalizeTitle,
 	transition,
-} from "../../packages/keel/src/kernel/conversation/index.js";
+} from "../../server/core/runtime/kernel/conversation/index.js";
 import { DEFAULT_CONV_TITLE } from "../../server/agent-formatters.js";
 
 const at = (ms: number) => ms;
@@ -57,6 +57,22 @@ describe("kernel/conversation · 聚合不变量", () => {
 		conv.endTurn(at(3_000));
 		expect(conv.phase).toBe("idle");
 		expect(conv.meta.lastActiveAt).toBe(3_000);
+	});
+
+	it("物化（打开已关闭的历史会话）不算编辑：lastEditedAt 只在用户真的写了东西时写", () => {
+		// 重新打开一份旧转录 = 新建对话对象 + createdAt=now，但那不是「这份转录刚被编辑过」。
+		const conv = makeConv("c9", { sessionFile: "/sessions/old.jsonl" });
+		expect(conv.meta.lastActiveAt).toBe(1_000); // 驻留/腾位判据：物化即算活跃
+		expect(conv.meta.lastEditedAt).toBeUndefined(); // 左栏的「修改时间」：打开不是编辑
+		conv.rename("新标题"); // 不带时间的改名也不动编辑时间
+		expect(conv.meta.lastEditedAt).toBeUndefined();
+		conv.beginTurn(at(2_000));
+		expect(conv.meta.lastEditedAt).toBe(2_000);
+		// 回合收尾只推进活跃时间：它是引擎把话说完了，不是用户编辑。
+		// 若这里也写 lastEditedAt，多个对话同时跑时每个回合结束都把那一行顶到最上面。
+		conv.endTurn(at(3_000));
+		expect(conv.meta.lastActiveAt).toBe(3_000);
+		expect(conv.meta.lastEditedAt).toBe(2_000);
 	});
 
 	it("退役后开回合直接抛，且排队被清空", () => {

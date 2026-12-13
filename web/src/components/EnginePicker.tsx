@@ -1,6 +1,6 @@
 import { useState, useRef } from "react";
 import { FiAperture, FiCheck, FiDownload, FiRefreshCw, FiTrash2 } from "react-icons/fi";
-import { ENGINE_CATALOG } from "../../../packages/keel/src/engine-catalog";
+import { ENGINE_CATALOG } from "../../../server/core/runtime/engine-catalog";
 import { appSend, useAppGlobals, useEngineStatuses } from "../app-globals";
 import { useI18n } from "../i18n";
 import type { EngineId } from "../types";
@@ -10,6 +10,8 @@ export interface EngineMeta {
 	id: string;
 	titleKey:
 		| "settingsEnginePiTitle"
+		| "settingsEnginePiAcpTitle"
+		| "settingsEngineKeelTitle"
 		| "settingsEngineDshTitle"
 		| "settingsEngineClaudeTitle"
 		| "settingsEngineCodexTitle"
@@ -20,6 +22,8 @@ export interface EngineMeta {
 	tagKey: "engineTagFull" | "engineTagFast" | "engineTagUniversal" | "engineTagDurable";
 	descKey:
 		| "settingsEnginePiDesc"
+		| "settingsEnginePiAcpDesc"
+		| "settingsEngineKeelDesc"
 		| "settingsEngineDshDesc"
 		| "settingsEngineClaudeDesc"
 		| "settingsEngineCodexDesc"
@@ -39,6 +43,22 @@ const ENGINE_UI_META: Array<Omit<EngineMeta, "id" | "packageName" | "installComm
 		badge: "PI",
 		tagKey: "engineTagFull",
 		descKey: "settingsEnginePiDesc",
+		colorClass: "engine-pi",
+	},
+	{
+		id: "pi-acp",
+		titleKey: "settingsEnginePiAcpTitle",
+		badge: "PI-ACP",
+		tagKey: "engineTagUniversal",
+		descKey: "settingsEnginePiAcpDesc",
+		colorClass: "engine-pi",
+	},
+	{
+		id: "keel",
+		titleKey: "settingsEngineKeelTitle",
+		badge: "KEEL",
+		tagKey: "engineTagFull",
+		descKey: "settingsEngineKeelDesc",
 		colorClass: "engine-pi",
 	},
 	{

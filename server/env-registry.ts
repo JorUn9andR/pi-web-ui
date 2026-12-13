@@ -54,6 +54,12 @@ export const ENV_SPECS: readonly EnvSpec[] = [
 	{ name: "PI_HUB_TEST_TMP", scope: "test" },
 	{ name: "KEEL_SUBAGENT_WAIT_CAP_SECONDS", scope: "test" },
 	{ name: "KEEL_TEST_TAKEOVER_FAIL_INSERT", scope: "test" },
+	// 手动联调脚本（`npm run verify:keel-live` / `verify:remote-ssh`）：不设就 SKIP，不是配置面。
+	{ name: "KEEL_MODEL", scope: "test" },
+	{ name: "KEEL_AGENT_DIR", scope: "test" },
+	{ name: "KEEL_SSH_URI", scope: "test" },
+	{ name: "KEEL_SSH_KEY", scope: "test" },
+	{ name: "KEEL_SSH_PASSWORD", scope: "test" },
 
 	// ── 插件私有 ─────────────────────────────────────────────────────────────
 	{ name: "PI_DB_CLIENT_NO_AUTOINSTALL", scope: "plugin" },
@@ -105,6 +111,11 @@ export const ENV_SPECS: readonly EnvSpec[] = [
 	{ name: "PI_DEVICE_HUB_INSTANCE_ID", scope: "internal" },
 	{ name: "PI_DEVICE_HUB_PACKAGE_ROOT", scope: "internal" },
 	{ name: "PI_DEVICE_HUB_SERVICE_CONFIG", scope: "internal" },
+	{
+		name: "KEEL_ACP_SUBAGENT_CENSUS",
+		scope: "internal",
+		note: "回合收尾的原生子代理普查：设 1/true 时每回合输出一行 JSON 日志；默认静默，不面向部署方。",
+	},
 	{ name: "KEEL_ASSET_AUTO_MIRROR", scope: "internal" },
 	{ name: "KEEL_ASSET_MIRROR", scope: "internal" },
 	{ name: "KEEL_ASYNC_SESSION_OPEN", scope: "internal" },
@@ -128,7 +139,9 @@ export const ENV_SPECS: readonly EnvSpec[] = [
 	{ name: "KEEL_SHOW_CONSOLE", scope: "internal" },
 
 	// ── 对外配置（用户/部署方真的要设）──────────────────────────────────────
+	{ name: "KEEL_ACP_IDLE_REAP_MS", scope: "public" },
 	{ name: "PI_CODING_AGENT_DIR", scope: "public" },
+	{ name: "PI_ACP_PI_COMMAND", scope: "public" },
 	{ name: "PI_DESKTOP_FFMPEG", scope: "public" },
 	{ name: "PI_DESKTOP_KERNEL_SERVICE_FIRST", scope: "public" },
 	{ name: "PI_DESKTOP_RUNTIME_AUTOAPPLY", scope: "public" },
@@ -163,6 +176,8 @@ export const ENV_SPECS: readonly EnvSpec[] = [
 	{ name: "KEEL_ALLOW_MULTI_INSTANCE", scope: "public" },
 	{ name: "KEEL_ALLOW_ORIGINS", scope: "public" },
 	{ name: "KEEL_BASH_TIMEOUT_SEC", scope: "public" },
+	/** 桌面安装包随附的 bash（由壳设定，用户一般不需要手动配；候选顺序在 `server/windows-bash.ts`）。 */
+	{ name: "KEEL_BUNDLED_BASH", scope: "internal" },
 	{ name: "KEEL_DATA_DIR", scope: "public" },
 	{ name: "KEEL_ENGINE", scope: "public" },
 	{ name: "KEEL_EXEC_LOOKUP", scope: "public" },

@@ -128,6 +128,9 @@ describe("ClaudeAcpDriver", () => {
 		expect(child.messages.find((m) => m.method === "initialize")?.params?.clientCapabilities).toMatchObject({
 			subagents: {},
 			plan: {},
+			// 声明了才走 compaction_update / compaction_summary_chunk；不声明适配器退回
+			// 「Compact conversation」合成工具卡，摘要正文永远拿不到。
+			session: { compaction: {} },
 		});
 		// 出口会把命令解析成绝对路径（Windows 上还可能是 node.exe），只断言"起的是 node"
 		expect(basename(String(spawnMock.mock.calls[0]?.[0]))).toMatch(/^node(\.exe)?$/);
@@ -321,6 +324,19 @@ describe("ClaudeAcpDriver", () => {
 		);
 		expect(sink.onPlanMarkdownUpdate).toHaveBeenNthCalledWith(2, null);
 
+		// 连接跨回合保活：同一对话的下一轮复用同一条连接，不再 `session/load` 重放。
+		await driver.resumeSession("claude-acp-plan");
+		const nextSink = makeSink();
+		await driver.sendPrompt("next", undefined, nextSink as unknown as AgentEventSink);
+		expect(nextSink.onError).not.toHaveBeenCalled();
+		expect(nextSink.onTurnComplete).toHaveBeenCalledTimes(1);
+		expect(spawnMock).toHaveBeenCalledTimes(1);
+		// 复用同一条连接：没有第二次 initialize / session/load，prompt 直接发在原连接上。
+		expect(child.messages.filter((m) => m.method === "session/load")).toHaveLength(0);
+		expect(child.messages.filter((m) => m.method === "session/prompt")).toHaveLength(2);
+		await driver.dispose();
+
+		// 历史重放仍走独立的 `session/load`（连接已关闭时才需要）。
 		const replayChild = makeFakeAcpChild((msg, c) => {
 			if (msg.method === "initialize") return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
 			if (msg.method === "session/load") {
@@ -342,12 +358,15 @@ describe("ClaudeAcpDriver", () => {
 		});
 		spawnMock.mockReturnValueOnce(replayChild);
 
-		await driver.resumeSession("claude-acp-plan");
+		const replayDriver = new ClaudeAcpDriver(process.cwd(), { acpExecutablePath: "claude-agent-acp" });
 		const replaySink = makeSink();
-		await driver.sendPrompt("next", undefined, replaySink as unknown as AgentEventSink);
+		expect(await replayDriver.replaySession("claude-acp-plan", replaySink as unknown as AgentEventSink)).toBe(
+			"replayed",
+		);
 		expect(replaySink.onPlanUpdate).toHaveBeenCalledWith([
 			{ id: "1", content: "Replayed step", status: "in_progress" },
 		]);
+		await replayDriver.dispose();
 	});
 
 	it("外部服务商模型不把 usage_update.size 当窗口（适配器对未知 id 只报 1M 兜底）", async () => {

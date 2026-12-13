@@ -1,12 +1,10 @@
 import type { AgentCapabilities, DriverModelInfo } from "../driver-base.js";
 import {
 	AcpAgentDriver,
-	DEFAULT_CLIENT_CAPABILITIES,
 	ensureAcpAdapterLaunch,
 	hasAcpAdapterAvailable,
 	resolveAcpAdapterLaunch,
 	type AcpConnection,
-	type AcpInitializeOptions,
 	type AcpInitializeResult,
 	type AcpLaunchSpec,
 } from "../acp/index.js";
@@ -17,7 +15,7 @@ import {
 	resolveProviderCredential,
 } from "../../model-resolver.js";
 import { startModelRewriteProxy, type ModelRewriteProxy } from "../acp/model-rewrite-proxy.js";
-import { CodexDriver, type CodexDriverOptions } from "./codex.js";
+import { CodexCatalog, type CodexCatalogOptions } from "./codex-catalog.js";
 
 const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 
@@ -26,7 +24,7 @@ const CODEX_ACP_INSTALL_PACKAGE = "@agentclientprotocol/codex-acp";
 const CODEX_ACP_PACKAGES = [CODEX_ACP_INSTALL_PACKAGE, "@zed-industries/codex-acp"] as const;
 const CODEX_ACP_INSTALL_HINT = `npm i -g ${CODEX_ACP_INSTALL_PACKAGE}`;
 
-export interface CodexAcpDriverOptions extends CodexDriverOptions {
+export interface CodexAcpDriverOptions extends CodexCatalogOptions {
 	/** Explicit path to the Codex ACP adapter binary (`codex-acp`). */
 	acpExecutablePath?: string;
 	/** Automatically install `@agentclientprotocol/codex-acp` via `npm i -g` when missing (default: true). */
@@ -57,10 +55,9 @@ export class CodexAcpDriver extends AcpAgentDriver {
 		nativeAskUser: true,
 		supportsSubagents: true,
 		mcpTransport: "http",
-		systemPromptChannel: "turn-prefix",
 	};
 
-	private readonly catalog: CodexDriver;
+	private readonly catalog: CodexCatalog;
 	private model = "default";
 	private thinkingLevel = "medium";
 	private activeProxy: ModelRewriteProxy | null = null;
@@ -70,23 +67,11 @@ export class CodexAcpDriver extends AcpAgentDriver {
 		private readonly options: CodexAcpDriverOptions = {},
 	) {
 		super(cwd, options);
-		this.catalog = new CodexDriver(cwd, options);
+		this.catalog = new CodexCatalog(cwd, options);
 	}
 
 	protected override get acpLabel(): string {
 		return "Codex ACP";
-	}
-
-	/**
-	 * codex-acp 看到的 `clientCapabilities.subagents` 是不是**对象**，决定它走哪条子代理协议：
-	 * 声明了就发 `subagent_update` 公告子会话（宿主才能建只读子会话行），没声明则退回 legacy
-	 * 「Start subagent / Complete subagent」工具卡片——子代理只活在 codex 进程里，左栏永远没有行。
-	 * Therefore every ACP driver that owns child sessions must declare it, not just claude/opencode/dsh.
-	 */
-	protected override getInitializeOptions(): AcpInitializeOptions {
-		return {
-			clientCapabilities: { ...DEFAULT_CLIENT_CAPABILITIES, subagents: {} },
-		};
 	}
 
 	/**
@@ -279,6 +264,5 @@ export class CodexAcpDriver extends AcpAgentDriver {
 	override async dispose(): Promise<void> {
 		await super.dispose();
 		await this.afterRunCleanup();
-		await this.catalog.dispose();
 	}
 }

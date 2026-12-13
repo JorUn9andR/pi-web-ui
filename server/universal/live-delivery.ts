@@ -1,6 +1,10 @@
 /**
  * 流式期间「再塞一段文字」的投递策略单源（#1138）。
  *
+ * 边界：本函数只回答「这一段文字进当前这一轮怎么进」（inject / enqueue / abort-resend），
+ * **不**回答「现在能不能投」——那是内核的门（`server/core/runtime/domains/turns/gate.ts`）
+ * 的事：压缩 / 退役已经在上游被挡住，能走到这里的只有「确实在一轮里」的输入。
+ *
  * 一个回合正在跑时，用户再发一段话有且只有三种去处：
  * - `inject`：真投进**当前这一轮**（引擎有 steering 通道，且现在投进去不会破坏当轮）；
  * - `enqueue-steer`：排到本回合的插队队列，回合结束/工具结束立刻跑（不掐断当轮）；
@@ -30,6 +34,8 @@ export interface LiveDeliveryInput {
 	steerQueueDepth: number;
 	/** 本回合排队跟随队列深度。 */
 	followUpQueueDepth: number;
+	/** 已有一次轮中注入在飞（异步 RPC / 技能扫描期间），禁止并发重入。 */
+	steeringInFlight?: boolean;
 }
 
 /**
@@ -40,7 +46,7 @@ export interface LiveDeliveryInput {
  * 与引入本函数之前完全一致。
  */
 export function planLiveDelivery(input: LiveDeliveryInput): LiveDeliveryPlan {
-	const backlogged = input.steerQueueDepth > 0 || input.followUpQueueDepth > 0;
+	const backlogged = input.steerQueueDepth > 0 || input.followUpQueueDepth > 0 || input.steeringInFlight === true;
 	const toolsInFlight = input.pendingToolCalls > 0;
 
 	if (input.canInject) {

@@ -58,7 +58,8 @@ function receive(message: object) {
 function mount(engine = "pi") {
 	localStorage.clear();
 	vi.stubGlobal("WebSocket", FakeSocket);
-	const scope = conversationOrderScope(engine, "/project");
+	// 左栏读的是项目作用域（`all`），不是「发送时所在引擎」：断言必须走同一条口径。
+	const scope = conversationOrderScope("all", "/project");
 	conversationOrder.sort(scope, conversations, (conversation) => conversation);
 	const container = document.createElement("div");
 	document.body.appendChild(container);

@@ -116,7 +116,9 @@ export class UniversalSessionStore {
 		const tail = next.catch(() => {});
 		this.writeChains.set(file, tail);
 		void tail.then(() => {
-			if (this.writeChains.get(file) === tail) this.writeChains.delete(file);
+			if (this.writeChains.get(file) === tail) {
+				this.writeChains.delete(file);
+			}
 		});
 		return next;
 	}

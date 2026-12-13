@@ -75,6 +75,21 @@ export function useSidebarLayout({
 	const [renameOverrides, setRenameOverrides] = useState<Record<string, string>>({});
 	const renameActiveRef = useRef<string | null>(null);
 	renameActiveRef.current = renaming;
+	/** 乐观标题的回滚定时器：必须可取消（响应已到 / 重复改名 / 卸载）。 */
+	const renameTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+	const clearRenameTimer = (key: string) => {
+		const timer = renameTimersRef.current.get(key);
+		if (!timer) return;
+		clearTimeout(timer);
+		renameTimersRef.current.delete(key);
+	};
+	useEffect(
+		() => () => {
+			for (const timer of renameTimersRef.current.values()) clearTimeout(timer);
+			renameTimersRef.current.clear();
+		},
+		[],
+	);
 
 	const cancelRename = () => {
 		renameActiveRef.current = null;
@@ -99,16 +114,23 @@ export function useSidebarLayout({
 		} else if (name === currentTitle) {
 			return;
 		}
-		panelSend({ ...msg, name });
+		// 发不出去就不装改：乐观覆盖以前无条件生效 10 秒然后悄悄回滚，用户拿不到任何失败回执，
+		// 只看到标题跳了一下又变回去。断线时直接不覆盖，下次重连由服务端帧对齐。
+		if (!panelSend({ ...msg, name })) return;
 		setRenameOverrides((prev) => ({ ...prev, [overrideKey]: name }));
-		setTimeout(() => {
-			setRenameOverrides((prev) => {
-				if (prev[overrideKey] !== name) return prev;
-				const next = { ...prev };
-				delete next[overrideKey];
-				return next;
-			});
-		}, 10_000);
+		clearRenameTimer(overrideKey);
+		renameTimersRef.current.set(
+			overrideKey,
+			setTimeout(() => {
+				renameTimersRef.current.delete(overrideKey);
+				setRenameOverrides((prev) => {
+					if (prev[overrideKey] !== name) return prev;
+					const next = { ...prev };
+					delete next[overrideKey];
+					return next;
+				});
+			}, 10_000),
+		);
 	};
 
 	useEffect(() => {
@@ -131,6 +153,9 @@ export function useSidebarLayout({
 				if ((conv && conv.title === prev[k]) || sessionName(k) === prev[k] || (proj && (proj.name ?? "") === prev[k])) {
 					delete next[k];
 					changed = true;
+					// 服务端已经确认了：回滚定时器不必再留着（否则它会到点再来一次 setState）。
+					clearTimeout(renameTimersRef.current.get(k));
+					renameTimersRef.current.delete(k);
 				}
 			}
 			return changed ? next : prev;
@@ -144,6 +169,9 @@ export function useSidebarLayout({
 	const [collapseGroups, setCollapseGroups] = useState(false);
 
 	const [weights, setWeights] = useState<LpWeights>(() => loadLpWeights());
+	/** 正在跑的 sash 拖拽的收尾函数：`pointerup` / `pointercancel` / 卸载三条路都要能拆除。 */
+	const sashCleanupRef = useRef<(() => void) | null>(null);
+	useEffect(() => () => sashCleanupRef.current?.(), []);
 	useEffect(() => {
 		try {
 			localStorage.setItem(LS_LP_SIZES, JSON.stringify(weights));
@@ -211,11 +239,17 @@ export function useSidebarLayout({
 			const onUp = () => {
 				window.removeEventListener("pointermove", onMove);
 				window.removeEventListener("pointerup", onUp);
+				window.removeEventListener("pointercancel", onUp);
 				target.classList.remove("dragging");
+				// `body` 上的全局态必须拆：删在窗口层，面板卸载/触摸被系统打断也走同一条路，
+				// 否则光标与选择行为永久卡在拖拽态（且 window 监听器泄漏）。
 				document.body.classList.remove("lp-resizing");
+				sashCleanupRef.current = null;
 			};
 			window.addEventListener("pointermove", onMove);
 			window.addEventListener("pointerup", onUp);
+			window.addEventListener("pointercancel", onUp);
+			sashCleanupRef.current = onUp;
 		},
 		[weights, flexKeys, collapsedOf, panelRef],
 	);

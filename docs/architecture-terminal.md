@@ -31,7 +31,7 @@
 ## 原生 CLI 工作台
 
 - 标准 Pi `ClientSession` 宿主内，每次创建 CLI 都新增独立 `Conversation`，与该宿主的普通聊天共用 `ConversationSummary` 列表、项目列表、文件树和预览；类型由当前对话快照决定，不保存为客户端全局标签。启动配置可选择 Pi、Claude Code、Codex、Antigravity（agy）等具备独立 CLI 的程序，这与当前聊天宿主引擎不同。DSH、Claude、Codex、Durable 等其他聊天宿主暂未适配 `new_cli_chat`，请求返回错误 notice 与失败回执；不会自动切换用户引擎，也未聚合跨引擎列表。`KEEL_TABS` 由 `terminal` 开关统一管控 CLI 与普通终端，服务端也拒绝禁用后的输入。
-- 事实源：`server/native-cli.ts`（启动配置、类型持久化、输入与文件准备）、`server/native-cli-model.ts`（运行时模型连接解析与子进程认证适配）、`server/native-cli-state.ts`（原生会话绑定与事件游标）、`server/native-cli-runtime.ts`（宿主/终端适配契约）、`server/native-cli-session.ts` / `native-cli-session-hooks.ts`（精确续接与官方事件）、`server/remote-cli-persistence.ts`（tmux 保活与实例控制）、`server/remote-native-cli.ts`（远端检测与安全启动数据）、`server/native-cli-routes.ts`（按需检测 API）、`server/native-cli-remote-files.ts`（远端引用与附件暂存）、`server/native-cli-remote-cleanup.ts`（离线清理重试）、`server/remote-ssh-service.ts`（共享 SSH 通道与租约）、`server/native-cli-references.ts`（页面、对话、画布引用内容物化）、`packages/keel/src/engine-catalog.ts`（引擎、包名与 CLI 能力单源）、`server/engine-cli.ts`（共用启动解析与版本探针）、`server/native-cli-discovery.ts`（本机 CLI 路径检测）、`server/terminals.ts`（真实 PTY 生命周期）、`server/dispatch-domain-handlers.ts`（创建与粘贴路由）、`web/src/components/NativeCliCreateModal.tsx`（新建自定义 CLI 表单）、`web/src/components/NativeCliPanel.tsx`（内嵌 TermXterm）、`web/src/native-cli-reference.ts`（引用计划与目标）、`web/src/native-cli.css`（主题样式）。
+- 事实源：`server/native-cli.ts`（启动配置、类型持久化、输入与文件准备）、`server/native-cli-model.ts`（运行时模型连接解析与子进程认证适配）、`server/native-cli-state.ts`（原生会话绑定与事件游标）、`server/native-cli-runtime.ts`（宿主/终端适配契约）、`server/native-cli-session.ts` / `native-cli-session-hooks.ts`（精确续接与官方事件）、`server/remote-cli-persistence.ts`（tmux 保活与实例控制）、`server/remote-native-cli.ts`（远端检测与安全启动数据）、`server/native-cli-routes.ts`（按需检测 API）、`server/native-cli-remote-files.ts`（远端引用与附件暂存）、`server/native-cli-remote-cleanup.ts`（离线清理重试）、`server/remote-ssh-service.ts`（共享 SSH 通道与租约）、`server/native-cli-references.ts`（页面、对话、画布引用内容物化）、`server/core/runtime/engine-catalog.ts`（引擎、包名与 CLI 能力单源）、`server/engine-cli.ts`（共用启动解析与版本探针）、`server/native-cli-discovery.ts`（本机 CLI 路径检测）、`server/terminals.ts`（真实 PTY 生命周期）、`server/dispatch-domain-handlers.ts`（创建与粘贴路由）、`web/src/components/NativeCliCreateModal.tsx`（新建自定义 CLI 表单）、`web/src/components/NativeCliPanel.tsx`（内嵌 TermXterm）、`web/src/native-cli-reference.ts`（引用计划与目标）、`web/src/native-cli.css`（主题样式）。
 - 从其他本地或 SSH 项目新建 CLI 时，启动成功后将窗口当前目录切到目标项目，停止旧项目的 Git 监听，再刷新工作区根目录、项目列表、会话、文件树与命令；页面快照使用目标目录。启动失败时保留原项目和活动对话。
 - **我的 CLI（自定义 CLI 启动配置）**：自定义 CLI 保存的是「可执行文件 + 参数」，不是会话。事实源 `server/custom-cli-store.ts`★（版本化单文档 `dataDir/custom-clis.json`，`openVersionedDoc` 判态：认不出就拒写，绝不把空库写回去）+ 端点 `server/custom-cli-routes.ts`（`/api/custom-clis` 列表 / 保存 / 删除，HTTP 而非 WS：一次性请求，不进会话快照）+ 客户端 `web/src/custom-clis.ts`★。创建弹窗（`NativeCliCreateModal.tsx`）就是「新建自定义 CLI」表单，默认勾选「记入我的 CLI」（可填显示名，留空取可执行文件名；保存失败不阻塞启动），存好的条目出现在左栏「新建对话」右侧引擎下拉的「我的 CLI」分组里，点一下即以同一份 `{ preset: "custom", executable, args }` 发 `new_cli_chat`，悬停可删。同一份配置（executable + args 相同）重复保存复用同一条（id 与创建时间沿用），不会在下拉里长出两个一模一样的项。存的是机器级配置、不挨 client-state：换浏览器打开不该少一半 CLI。该清单不参与会话快照，下拉每次打开重读一次。
 - 顶栏「＋」新建对话保持图标 + 「新对话」文字；顶栏不再挂 CLI 按钮（`host:new-cli` 已从 `BUILTIN_UI_ITEMS` 退役，布局页不会再出现这个条目）。新建 CLI 对话只有左栏两个入口：顶部「＋」新建菜单底部的「新建自定义 CLI」，以及左栏工作区菜单（📁）里的同名项；两处复用同一个表单并遵循 `terminal` 功能开关。**左栏「新建对话」右侧箭头打开的引擎下拉**是唯一的「按引擎/按 CLI 直接开」入口：上半列引擎（各带 `CLI` 药丸直接开该引擎的原生 CLI：预设引擎只有这一条开法，创建弹窗只收自定义命令），中段「我的 CLI」列已保存的自定义 CLI，底部依次是「新建自定义 CLI」与「导入对话」（`ImportConversationsModal` 的入口已从顶栏图标移到这里）。下拉限高 `min(70vh, 460px)` 并独立滚动（`overscroll-behavior: contain`），条目多了不会把页面顶下去。
@@ -100,6 +100,20 @@
 - **统一列表推送与路由**：服务端 `pushTerminals()` 自动合并用户终端与当前对话的 Agent 终端；`handleTerminalMessage` 对输入（`terminal_input`）、大小调整（`terminal_resize`）、关闭（`terminal_kill`）、重命名（`rename_terminal`）通过 `findTerminalManager` 全局索引匹配目标终端，跨对话操作无缝直达。
 - **所有 spawn 路径统一准入**：`terminal_create`（浏览器/agent）与 `run_command`（命令列表）共用 `validateId`（字母/数字/.-_:/≤80 字符）+ `ensureSpawnAllowed`（新 live PTY 需低于 `MAX_TERMINALS`；已在运行的同名终端原地重启不占新名额；**history 里的已退出终端不保留名额**——满员时重跑已退出终端同样拒绝，堵住"唯一 ID 无限生成 PTY"的洞）；失败统一走 `fail()`（notice + 终端内红色报错 + terminal_exit）。
 
+## 一条终端 = 一个 Scope：拆解只有一条路
+
+`server/terminals.ts` 里一条终端的资源有六样：pty 的 `onData`/`onExit` 订阅、输出微批的 `flushTimer`、agent 静默的 `idleTimer`、`watchOutput` 的观察者、`waitForOutput` 的等待者、native-cli 的 cleanup 栈。它们全登记在 `entry.scope`（`server/core/runtime/scope.ts`，`scopeFor()` 懒建），**收尾只调一次** `teardownEntry(entry, "exit" | "retire" | "shutdown")` = `scope.dispose(reason)`；`scope` 按「停表 → 冲缓冲 → native-cli 清理 → 通知观察者终态 → 杀进程 → 退订 pty」的顺序逆序回滚。
+
+改之前这套「收掉什么」被手写了三遍（`exit()` / `retireTaskEntry()` / `killAll()` 的 persistent 分支），三份已经漂了：`killAll()` 的常驻分支不唤醒 `waitForOutput` 等待者、`exit()` 同样不唤醒，两条路都没退订 pty 订阅（`pty.onData`/`pty.onExit` 的返回值以前直接被丢掉）。现在资源登记只写一处，收尾入口只剩「结束它」+ 记账（`terms`/`history` 的搬迁属于管理器状态，不进 scope）。
+
+守卫：`tests/unit/terminal-scope-residue.test.ts`
+
+- 行为：`kill` / `killAll({shutdown})` 之后 `list()` 为空、`vi.getTimerCount()===0`、watch 收到 `null`、等待者被唤醒、pty 订阅 `dispose` 计数为 2；重复 `kill` 幂等（不再杀进程、不再发 `terminal_exit`）。
+- 形状：`scope.dispose(` 全文只有一个调用点（`teardownEntry`）；`exit` / `retireTaskEntry` / `killAll` 的方法体里不许再出现 `killNative`/`cleanupNativeCli`/`disarmIdleWatch`/`pty.kill`——以后想在收尾里补一句手写清理，测试会红。
+- 例外：`exit()` 保留一次显式 `flushPending()`，那是**输出顺序**（缓冲要先于 `[pi-term-exit]` 标记落地），不是清理清单；teardown 里还会再冲一次，幂等。
+
+前端 `web/src/terminal-bridge.ts` 已经是「`register()` 返回 unregister + `reconcile()`/`clear()` 单点回收」，没有第二份清单，故不引入 scope。
+
 ## terminal_key 按键编码
 
 `encodeTerminalKey(key, modifiers)` 是纯函数（导出，字节级断言在 terminal-smoke-test.mjs）：命名键按名称路由，Ctrl/Alt 组合绝不回退成"Ctrl+首字母"——Ctrl+ArrowUp=`ESC[1;5A`（非 Ctrl+A）、Ctrl+Enter=`ESC[13;5u`（非 Ctrl+E）；方向键/F1–F4/Home/End 带修饰符时用 xterm 修饰序列 `ESC[1;<m>X`，其余命名键用 CSI-u `ESC[<code>;<m>u`，普通字符 Ctrl 映射 A–Z→0x01–0x1A、Shift 大写、Alt 前缀 ESC。
@@ -116,7 +130,7 @@
 
 - **单源**：`server/terminal-query.ts` 一处定义「查询请求」「回话形态」「ConPTY DA1 应答」。`TERMINAL_QUERY_RESPONSE_RE` / `isTerminalQueryResponse` 由 `terminals.ts` 再导出（判断「这段输入不是人敲的」用，不计入 `used`）。
 - **谁回答 ConPTY 的 DA1**：服务端。`registerPty` 的 `pty.onData` 在 `conptyHandshake === false` 期间用 `splitConptyDa1` 把 DA1 从输出里摘掉（含被切在两个 chunk 中间的半截前缀），并立刻 `pty.write("\x1b[?1;2c")` 回一次（与 xterm.js 的应答一致）。这条查询不再下发给任何界面：既不依赖浏览器此刻是否挂着 xterm，也不会因为「回放 + 实时流各回一次」而多出一句。只对本地 ConPTY 生效（远程虚拟 PTY / POSIX 无此握手）。
-- **历史回放只负责画**：`TerminalManager.attach()` / `replay()` 下发的是 `stripTerminalQueryRequests(entry.output)`，`web/src/terminal-bridge.ts` 的 reset 帧同样先剥再写。实时流保持原样——查询必须送到终端，否则没人回话。`server/bash-tool` 的 `read()` 仍返回原始历史（agent 看的是真实输出）。
+- **历史回放只负责画**：`TerminalManager.attach()` / `replay()` 下发的是 `stripTerminalQueryRequests(entry.output)`，`web/src/terminal-bridge.ts` 的 reset 帧同样先剥再写。实时流保持原样——查询必须送到终端，否则没人回话。`server/terminals.ts` 的 `read()` 仍返回原始历史（agent 看的是真实输出）。
 - **回归测试**：`tests/unit/terminal-query.test.ts`（剥查/切包/replay 与 attach 帧）、`tests/unit/terminal-bridge.test.ts`（实时原样、reset 剥查）。
 
 ## node-pty × Node `--watch` 兼容自愈
@@ -167,16 +181,29 @@
 
 ## 终端接管 bash（terminal-backed bash）
 
-bash 工具始终覆盖 SDK 内置 bash，并按设置开关 `terminalBash`（默认关）在两种实现间**动态分流**（agent-service 的 `makeAdaptiveBashTool`）：
+> **接线现状（0.133+）**：bash 只有一条注册点 —— 内核 `server/core/runtime/adapters/tools/guarded.ts`。
+> 设置 `terminalBash` 开着时，内核通过 `contracts/terminal-bash.ts` 的宿主工厂
+> （`server/core-terminal-bash-adapter.ts` → `server/terminals.ts` 的 `makeTerminalBashTool`）拿一个
+> 替代实现；模型可见面（description / schema / guidelines，单源 `adapters/tools/bash-prompt.ts`）
+> 与守卫、`bashKills` 中止句柄仍由内核统一包。关着 = SDK 原生 bash。
+>
+> 这段分流原本在宿主 `agent-service`（随该文件删除而丢失），导致设置、preset 字段、11 份语言包
+> 与 UI 开关全在、**实现却没人调用**（`persist` 因此也变成一句空话）。现在接线由
+> `tests/unit/terminal-bash-wiring.test.ts` 钉住：设置关 → 返回 `undefined` 退回原生；设置开 →
+> 终端实现；宿主建工厂与内核取用两处都在。两个毫秒阈值每次调用现读，改了即时生效。
 
-- **关（默认）**：`makeKillableBashTool` —— 用 SDK 原生 `createBashToolDefinition`（纯进程 spawn，**不开终端**），就是覆盖前的行为；`persist` 在此路径无效，`head`/`tail` 对返回行做后处理。
+bash 工具始终覆盖 SDK 内置 bash，并按设置开关 `terminalBash`（默认关）在两种实现间**动态分流**：
+
+- **关（默认）**：SDK 原生 `createBashToolDefinition`（纯进程 spawn，**不开终端**）—— 就是覆盖前的行为；`persist` 在此路径无效，`head`/`tail` 由内核出口统一截断。
 - **开**：`makeTerminalBashTool` —— 命令写进可见终端（全部脚本经 `$'...'` 转义成一个物理行的 eval，再在外层捕获 `$?` 并打印哨兵，避免交互程序把下一行哨兵读成输入），哨兵带每次调用随机的 12 位 hex nonce，只认本次注入的那一个（真实输出里的 `[pi-exit:42]` 不会被当成真退出码）；等哨兵行拿到**真实退出码**后返回完整输出（`stripAnsi` 清理；按注入位置删回显行与重绘行，不吞真实输出）。此路径下 `persist` 决定终端**生命周期**，`head`/`tail` 决定返回行数。
 
 原生 bash 包装层必须把 `execute` 的第 5 个参数（`ctx`）透传给 SDK 的 definition：SDK 用它在每条命令上注入 `PI_SESSION_ID`、`PI_SESSION_FILE`、`PI_PROVIDER`、`PI_MODEL`、`PI_REASONING_LEVEL`，子 shell 继承这些值。不透传 `ctx` 时，SDK 仍会**清掉**继承来的会话变量，却写不进当前值（子 shell 里读到的是缺失或过期值）。这条只针对原生 bash；终端路径不走 SDK 的会话环境注入。另外，以 SDK 嵌入方式运行时，SDK 也不会自动设置 CLI 专用的 `AI_AGENT` / `PI_CODING_AGENT` 标记。
 
-> 注意：`persist`/`head`/`tail` 始终出现在 bash 工具的参数 schema 里（双实现共用一份），关时 `persist` 被忽略，`head`/`tail` 仍生效。
+> 注意：`persist`/`head`/`tail` 始终出现在 bash 工具的参数 schema 里（两条实现共用一份，单源 `adapters/tools/bash-prompt.ts`），关时 `persist` 被忽略，`head`/`tail` 仍生效（内核出口统一 `applyHeadTail`）。
 >
-> **提示词单源**：description / promptSnippet / promptGuidelines / 参数说明不在这几条路径里各写一份 —— 唯一事实源是 `server/tool-prompts.ts`，由 `makeKillableBashTool`（同时也是参数 schema 的宿主）、`makeTerminalBashTool`、`makeAdaptiveBashTool` 共同取用。`makeAdaptiveBashTool` 只覆盖 `execute`（分流）。历史上它额外覆盖 description，于是终端那份文案整段写死却永不发送 —— 一份会持续漂移的死副本（“prefer head/tail over piping” 曾只写在它里面）。
+> **提示词单源**：description / promptSnippet / promptGuidelines / 参数说明只有一份 ——
+> `server/core/runtime/adapters/tools/bash-prompt.ts`（宿主 `server/tool-prompts.ts` 转出）。
+> 两条实现与 `guarded` 的包装都用它；历史教训：分流层曾经各自覆盖 description，终端那份整段写死却永不发送。
 
 ### 设置开下的 `persist` 语义
 
@@ -238,7 +265,7 @@ macOS 下若服务由 launchd 拉起（`process.ppid === 1`，LaunchAgent/孤儿
 
 `terminals.ts` 的 `resolveShell()` 每次创建终端时解析，优先 bash——`KEEL_SHELL` 显式 → `$SHELL` → Git Bash（ProgramFiles）→ busybox 兜底（`~/.pi-web/bin/bash.exe`，`ensure-bash.ts` 无 Git Bash 时自动下载 busybox-w32）→ `$COMSPEC` → powershell。与 SDK bash 工具（Git Bash / PATH 上的 bash）保持一致，避免 PowerShell/bash 混用挂死。
 
-bash 工具本身与 pi CLI 同源：`server/bash-tool.ts` 把 `settings.json` 的 `shellPath`（全局 agent 目录 + 项目 `.pi/settings.json`，`SettingsManager.getShellPath()`）透传给 `createLocalBashOperations`，缺失时才是上面那套 Git Bash / PATH 探测（issue #866）。终端面板不读该配置——它只认 `KEEL_SHELL`，两者的差异是故意的：终端是给用户看一眼的可见 shell，bash 工具要跟 CLI 行为对齐。
+bash 工具本身与 pi CLI 同源：`server/core/runtime/adapters/tools/bash-shell.ts` 把 `settings.json` 的 `shellPath`（全局 agent 目录 + 项目 `.pi/settings.json`，`SettingsManager.getShellPath()`）透传给 `createLocalBashOperations`，缺失时才是上面那套 Git Bash / PATH 探测（issue #866）。终端面板不读该配置——它只认 `KEEL_SHELL`，两者的差异是故意的：终端是给用户看一眼的可见 shell，bash 工具要跟 CLI 行为对齐。
 
 ### node / npm 的 PATH 补齐（后台任务 127 的真正原因）
 
@@ -291,6 +318,6 @@ bash 工具本身与 pi CLI 同源：`server/bash-tool.ts` 把 `settings.json` �
 - **给模型的措辞**：`<terminal-ref owner="user">` 会明确说「这是用户自己的 shell，你可以往里输入，但执行不可逆命令前先说一声」；会话自有的终端是 `owner="conversation"` 的常规说法。这只是提示模型谨慎，不是权限边界（权限边界就是上面那套安全门禁）。
 - **输出文字引用**：有选中就用选中；没选中就用**当前视口**（`viewportY` 起 `rows` 行）——用户往往指着屏幕上刚跑完的报错说事，不该逼他先拖选。正文规矩（`terminal-quote.ts`，纯函数、单测 `tests/unit/terminal-quote.test.ts`）：去行尾空白、去尾部空行、保留中间空行与缩进（终端排版本身就是信息）；超过 `TERMINAL_QUOTE_MAX_CHARS`（20000）按**行边界保留末尾**，开头被砍不补提示语。`TextQuote` 的 `messageId` 加 `terminal:` 前缀、`role: "bashExecution"`（卡片显示「终端」），`sessionId` 取不到就不写该字段（空串不是合法 `TextQuote`），组装后一律过 server 的 `readTextQuote()` 校验。
 - **不抢原生菜单的边界**：输出区没有任何可引用文本（空终端、或选中的只有空白）时**不**调 `preventDefault`，浏览器原生右键菜单（粘贴等）照旧。xterm 自己的 `rightClickHandler` 会把选中文本塞进隐藏 textarea 并 focus，但它不 `preventDefault` / `stopPropagation`，所以 React 的 `onContextMenu` 仍能收到事件。
-- **这套菜单故意不进 `context-menu-state`**：全局右键菜单按 `UiSlotId`（`contextmenu.*`）分发、条目来自插件槽位；给终端加一个槽位要同步 `packages/keel/src/protocol.ts`、界面布局页文案和多语言清单，而这里只有几条固定动作。因此复用同一套 `.ctx-menu` 样式 + `clampMenuPosition` + `useOverlayZIndex()`（叠栈层高），不引入插槽语义、不写死 z-index；滚动 / 缩放 / 失焦即收起。标签菜单里同时带上已有的「重命名 / 关闭」，不另造入口。
+- **这套菜单故意不进 `context-menu-state`**：全局右键菜单按 `UiSlotId`（`contextmenu.*`）分发、条目来自插件槽位；给终端加一个槽位要同步 `server/core/runtime/protocol.ts`、界面布局页文案和多语言清单，而这里只有几条固定动作。因此复用同一套 `.ctx-menu` 样式 + `clampMenuPosition` + `useOverlayZIndex()`（叠栈层高），不引入插槽语义、不写死 z-index；滚动 / 缩放 / 失焦即收起。标签菜单里同时带上已有的「重命名 / 关闭」，不另造入口。
 - **其他引擎的降级**：DSH 走 `[附件: 名称]` 的通用提示（它没有持久终端工具）；原生 CLI 会话（Claude Code / Codex）把终端引用降级成一句 `Terminal reference: …` 文本（`web/src/native-cli-reference.ts`），不会把不支持的 mode 发给服务端。
 - **文案**：`attachTerminal`（输入框 chip 的 title）、`referenceTerminal`（标签菜单条目）两个键在 `web/src/i18n/messages/core/{zh,en}.json`；输出区菜单复用 `quoteConversation` / `copy`。

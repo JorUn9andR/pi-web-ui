@@ -60,6 +60,8 @@ export class AcpConnection {
 	private readonly requests = new Set<Promise<unknown>>();
 	private nextId = 1;
 	private buffer = "";
+	/** `buffer` 的字节数（累积器，避免每条 chunk 重算 `Buffer.byteLength`）。 */
+	private bufferedBytes = 0;
 	private closed = false;
 	private lastError?: Error;
 	private stderr = "";
@@ -195,7 +197,7 @@ export class AcpConnection {
 		await Promise.allSettled(this.requests);
 	}
 
-	async cancel(sessionId: string, mode: AcpCancelMode = "request"): Promise<void> {
+	async cancel(sessionId: string, mode: AcpCancelMode = "notification"): Promise<void> {
 		if (!sessionId || this.closed) return;
 		if (mode === "notification") {
 			this.notify("session/cancel", { sessionId });
@@ -228,6 +230,7 @@ export class AcpConnection {
 		if (this.closed) return;
 		this.closed = true;
 		this.buffer = "";
+		this.bufferedBytes = 0;
 		try {
 			this.decoder.end();
 		} catch {}
@@ -255,13 +258,21 @@ export class AcpConnection {
 		if (this.closed) return;
 		try {
 			this.buffer += this.decoder.write(chunk);
-			if (this.buffer.length > MAX_LINE_BUFFER_BYTES) throw new Error(`${this.label} event exceeds limit`);
+			// `Buffer.length` 就是字节数；decoder 留住的半个多字节序列在下一块里补齐，总量仍准确。
+			this.bufferedBytes += chunk.length;
 			let newline: number;
 			while ((newline = this.buffer.indexOf("\n")) >= 0) {
 				const line = this.buffer.slice(0, newline);
 				this.buffer = this.buffer.slice(newline + 1);
+				const lineBytes = Buffer.byteLength(line, "utf8");
+				this.bufferedBytes -= lineBytes + 1;
+				// 整行也要判：只在残留行上判的话，同一条超大消息整块到达会被放过、分片到达却杀连接——
+				// 上限变成「看 TCP 怎么切」的随机行为。
+				if (lineBytes > MAX_LINE_BUFFER_BYTES) throw new Error(`${this.label} message exceeds limit`);
 				this.handle(line);
 			}
+			// 残留（还没收到换行）同样按字节判：上面已经扣掉完整行的字节，这里只剩半行。
+			if (this.bufferedBytes > MAX_LINE_BUFFER_BYTES) throw new Error(`${this.label} event exceeds limit`);
 		} catch (error) {
 			this.close(error instanceof Error ? error : new Error(String(error)));
 		}

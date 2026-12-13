@@ -1,16 +1,16 @@
 import { join } from "node:path";
-import type { SettingsFramePort } from "../packages/keel/src/contracts/settings.js";
+import type { CompactionPatchHooks, SettingsFramePort } from "./core/runtime/contracts/settings.js";
 import type {
 	LazyCatalogInput,
 	PromptRenderCapable,
 	PromptRenderInput,
-} from "../packages/keel/src/contracts/prompt-render.js";
-import { lazyCatalogInput, lazyEffectiveOf, lazyOnDemandOf } from "../packages/keel/src/domains/tools/lazy-state.js";
-import type { McpServerInventory } from "../packages/keel/src/contracts/plugins.js";
-import type { CoreSettingsSinks } from "../packages/keel/src/app/core-engine.js";
-import { ApprovalRulesStore } from "../packages/keel/src/approval-rules.js";
-import { SubagentTemplatesStore } from "../packages/keel/src/subagent-templates.js";
-import { isTraditionalLocale, resolveServerLang } from "../packages/keel/src/i18n.js";
+} from "./core/runtime/contracts/prompt-render.js";
+import { lazyCatalogInput, lazyEffectiveOf, lazyOnDemandOf } from "./core/runtime/domains/tools/lazy-state.js";
+import type { McpServerInventory } from "./core/runtime/contracts/plugins.js";
+import type { CoreSettingsSinks } from "./core/runtime/app/core-engine.js";
+import { ApprovalRulesStore } from "./core/runtime/approval-rules.js";
+import { SubagentTemplatesStore } from "./core/runtime/subagent-templates.js";
+import { isTraditionalLocale, resolveServerLang } from "./core/runtime/i18n.js";
 import { normalizeRetryMaxAttempts, normalizeSkillList, type ClientStateStore } from "./client-state.js";
 import type { MarkerService } from "./marker-service.js";
 import { currentCorePluginsHandle } from "./core-plugins-handle.js";
@@ -18,14 +18,15 @@ import { SettingsService, type SettingsHost } from "./settings-service.js";
 import { applyQueueModesToSession } from "./queue-modes.js";
 import { contextWindowOf, modelKeyOf } from "./agent-formatters.js";
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, effectiveSoftCap, softCapReserveFor } from "./soft-cap.js";
+import { installCompactionInstructions } from "./compaction-instructions.js";
 import {
 	applyAgentToolsGating,
 	effectiveDisabledAgentTools,
 	normalizeLazyOnDemandList,
 	lazyLoadingDisabledTools,
 	presetShowsSkillCatalog,
-} from "../packages/keel/src/tool-catalog.js";
-import { LOAD_TOOLS_TOOL_NAME } from "../packages/keel/src/tool-names.js";
+} from "./core/runtime/tool-catalog.js";
+import { LOAD_TOOLS_TOOL_NAME } from "./core/runtime/tool-names.js";
 import {
 	applyToolPromptOverrides,
 	effectiveToolPrompt,
@@ -48,7 +49,7 @@ import { formatCompactSignature } from "./tool-signature.js";
 import { readPromptBase } from "./prompt-base-store.js";
 import { fillSkillContents } from "./skill-content-filler.js";
 import { formatCwdForPrompt } from "./remote-ssh-service.js";
-import { isRemoteWorkspaceUri, restoreWorkspaceUriFromSessionDir } from "../packages/keel/src/remote-workspace.js";
+import { isRemoteWorkspaceUri, restoreWorkspaceUriFromSessionDir } from "./core/runtime/remote-workspace.js";
 import { getPkgRoot } from "./pkg-info.js";
 import { appendConstraints, buildPlatformConstraints } from "./platform-constraints.js";
 import { getSharedMemoryService } from "./memory/index.js";
@@ -125,6 +126,8 @@ export function createCoreSettingsAdapter(
 
 		applySessionOverrides: (session) => host.applySessionOverrides?.(session),
 		applyCompactionOverrides: (session) => host.applyCompactionOverrides(session),
+		installCompactionPatch: (session, hooks) => host.installCompactionPatch?.(session, hooks),
+		applyCompactionBoundary: (session, keepRecentTokens) => host.applyCompactionBoundary?.(session, keepRecentTokens),
 
 		saveTemplate: (template) => service.saveTemplate(template),
 		deleteTemplate: (name) => service.deleteTemplate(name),
@@ -449,6 +452,46 @@ export function createCoreSettingsHost(options: CoreSettingsAdapterOptions): Set
 		} catch {}
 	};
 
+	/**
+	 * 一次压缩的保留范围（`compact_context` 的 `keepRecentTokens`）：模型只为自己那次压缩要边界，
+	 * 所以只改紧接着的那次，`undefined` 时还原成设置里的值（快照在第一次覆写前取，只取一次）。
+	 */
+	const compactionBoundaries = new WeakMap<object, number>();
+	const applyCompactionBoundary = (targetSession?: unknown, keepRecentTokens?: number): void => {
+		try {
+			const sess = resolveTargetSession(targetSession) as
+				{ model?: unknown; settingsManager?: Record<string, any> } | undefined;
+			const manager = sess?.settingsManager;
+			if (!sess || !manager?.applyOverrides) return;
+			if (keepRecentTokens === undefined) {
+				const previous = compactionBoundaries.get(sess);
+				if (previous === undefined) return;
+				compactionBoundaries.delete(sess);
+				manager.applyOverrides({ compaction: { keepRecentTokens: previous } });
+				return;
+			}
+			const requested = Math.max(0, Math.floor(keepRecentTokens));
+			if (!compactionBoundaries.has(sess)) {
+				const current = manager.getCompactionKeepRecentTokens?.(sess.model);
+				if (typeof current === "number" && Number.isFinite(current)) compactionBoundaries.set(sess, current);
+			}
+			manager.applyOverrides({ compaction: { keepRecentTokens: requested } });
+		} catch {}
+	};
+
+	/**
+	 * 压缩正文单源：把模型自写的 checkpoint 接到会话的压缩补丁上（不再另发摘要请求），
+	 * 并在它排队期间让自动阈值压缩让位（一次请求只压一次）。
+	 */
+	const installCompactionPatch = (targetSession: unknown, hooks: CompactionPatchHooks): void => {
+		try {
+			installCompactionInstructions(targetSession, {
+				...(hooks.takeProvidedSummary ? { takeProvidedSummary: hooks.takeProvidedSummary } : {}),
+				...(hooks.isCheckpointPending ? { isCheckpointPending: hooks.isCheckpointPending } : {}),
+			});
+		} catch {}
+	};
+
 	const applyCodemode = (targetSession?: unknown): void => {
 		try {
 			const sess = resolveTargetSession(targetSession);
@@ -475,7 +518,7 @@ export function createCoreSettingsHost(options: CoreSettingsAdapterOptions): Set
 
 	const applyToolGating = (): void => {
 		// 内核给了重放口 = 门控**只走内核**（判据含按需已加载集合，单一实现在
-		// packages/keel/src/domains/tools/gate-replay.ts）；这里只剩「提示词覆写」这一半，
+		// server/core/runtime/domains/tools/gate-replay.ts）；这里只剩「提示词覆写」这一半，
 		// 它不归门控判据管，所以不能跟着一起 return 掉。
 		if (options.replayToolGating) {
 			options.replayToolGating();
@@ -535,6 +578,8 @@ export function createCoreSettingsHost(options: CoreSettingsAdapterOptions): Set
 		applyRetryOverrides: applyRetry,
 		applyQueueModes: applyQueue,
 		applyCompactionOverrides: applyCompaction,
+		installCompactionPatch,
+		applyCompactionBoundary,
 		applyCodemodeOverrides: applyCodemode,
 		applySessionOverrides: applySessionOverrides,
 		applyToolGating,

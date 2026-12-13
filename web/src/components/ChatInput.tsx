@@ -1,15 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { FiList, FiSquare, FiPaperclip, FiArrowUp, FiBookOpen, FiMic, FiCamera, FiTarget } from "react-icons/fi";
-import type {
-	FileSearchResult,
-	GoalStatus,
-	ModelInfo,
-	ProviderKeyInfo,
-	ProviderStatus,
-	SlashCommandInfo,
-	UiMessage,
-	UiState,
-} from "../types";
+import type { SlashCommandInfo } from "../types";
 import { isZhLocale, useT, useI18n } from "../i18n";
 import { appSend, useAppField, useEngineCapabilities } from "../app-globals";
 import {
@@ -52,7 +43,7 @@ import { groupMessageTargets } from "../device-group-messages";
 import { subscribeBotReference } from "../bot-reference";
 import { subscribeBotAiDraftMode } from "../bot-create";
 import { RecapBar } from "./RecapBar";
-import { useRecapSettings, type RecapContext } from "../recap";
+import { useRecapSettings } from "../recap";
 import {
 	insertGroupMember,
 	registerGroupMemberSink,
@@ -60,10 +51,9 @@ import {
 	groupMemberDeletion,
 	type GroupMemberReference,
 } from "../group-member-reference";
-import { DshPresetBar, type DshPresetInfo } from "./DshPresetBar";
+import { DshPresetBar } from "./DshPresetBar";
 import { ClaudePermissionBar } from "./ClaudePermissionBar";
 import { DshPermissionBar } from "./DshPermissionBar";
-import type { DshPermissionOption, UiAgentPreset } from "../types";
 import { useTemplates } from "./PromptTemplates";
 import { availableTemplateCommands, normalizeTemplateCommand } from "../template-commands";
 import { ComposerAttachmentChips } from "../features/composer/ComposerAttachmentChips";
@@ -79,102 +69,11 @@ import {
 	useComposerResize,
 } from "../features/composer/use-composer-resize";
 import { useComposerSubmit } from "../features/composer/use-composer-submit";
+import type { ChatInputProps } from "../features/composer/chat-input-props";
 
 const IS_TOUCH = detectTouchFirstDevice();
 
 const COMPOSER_MAX_H = 320;
-
-interface ChatInputProps {
-	groupDevices?: readonly import("../device-group-messages").GroupDevice[];
-	groupReady?: boolean;
-	groupPrimaryBotName?: string;
-	groupConversationError?: string;
-	groupConversations?: readonly import("../device-group-messages").GroupBotConversation[];
-	onGroupSend?: (
-		text: string,
-		targets: string[],
-		conversationId?: string,
-		options?: { planOnly?: boolean },
-	) => Promise<boolean>;
-	onAbort?: () => void;
-	composerLeading?: import("../ui-slots").UiSlotEntry[];
-	composerActions?: import("../ui-slots").UiSlotEntry[];
-	onUiAction?: (item: import("../ui-slots").UiSlotEntry, value?: string) => void;
-	streaming: boolean;
-	messages: UiMessage[];
-	slashCommands: SlashCommandInfo[];
-	modelState: {
-		model: UiState["model"];
-		thinkingLevel: UiState["thinkingLevel"];
-		availableThinkingLevels: UiState["availableThinkingLevels"];
-	} | null;
-	models: ModelInfo[];
-	modelsLoading: boolean;
-	attachments: {
-		path: string;
-		name: string;
-		mode?: "inline" | "reference" | "lines" | "page" | "conversation" | "quote" | "canvas" | "terminal";
-		quote?: import("../types").TextQuote;
-		terminalId?: string;
-		conversationId?: string;
-		sessionPath?: string;
-		isDir?: boolean;
-		lines?: { start: number; end: number };
-		imageData?: string;
-		mimeType?: string;
-		fileData?: string;
-		size?: number;
-		key?: string;
-	}[];
-	onRemoveAttachment: (path: string) => void;
-	onAnnotateImage?: (attachment: ChatInputProps["attachments"][number], dataUrl: string) => void | Promise<void>;
-	onAddImageFiles: (files: File[]) => void;
-	onAddLocalFiles: (files: File[]) => void;
-	onAddPathAttachment?: (a: {
-		path: string;
-		name: string;
-		mode?: "inline" | "reference" | "lines" | "page" | "canvas";
-		isDir?: boolean;
-		lines?: { start: number; end: number };
-		silent?: boolean;
-	}) => void;
-	fileSearch?: { reqId: number; ok: boolean; results: FileSearchResult[] } | null;
-	onSearchFiles?: (reqId: number, query: string) => void;
-	onNotice: (level: "info" | "warning" | "error", text: string) => void;
-	onSent: () => void;
-	onManageModels: () => void;
-	recallDrafts?: { text: string; seq: number }[];
-	providerKeys: Record<string, ProviderKeyInfo[]>;
-	providers?: ProviderStatus[];
-	/** 必有（可为 null）：`null` = 还没设默认模型，模型菜单仍要能 ☆ 指定第一台；不要传 undefined。 */
-	defaultModel: string | null;
-	quickPhrases: string[];
-	quickPhrasesEnabled: boolean;
-	composerCompleteEnabled?: boolean;
-	composerCompleteMinChars?: number;
-	composerCompleteAutoContinue?: boolean;
-	dshPermCurrent?: string | null;
-	claudePermCurrent?: string | null;
-	claudePermModes?: string[];
-	dshPermOptions?: DshPermissionOption[];
-	dshPermDefault?: string;
-	dshPreset?: DshPresetInfo | null;
-	dshPresets?: UiAgentPreset[];
-	dshPresetDefault?: string;
-	dshBlank?: boolean;
-	conversationId?: string;
-	planMode?: boolean;
-	sessionDraft?: { text: string; ts: number } | null;
-	sessionId?: string;
-	preserveDraftAcrossConversations?: boolean;
-	goal?: GoalStatus | null;
-	goalModeEnabled?: boolean;
-	botDraftPrompt?: string;
-	botDraftDefaultPrompt?: string;
-	activeBotId?: string | null;
-	/** 会话 recap 的上下文；群组房间等没有真实会话的输入框不传，就不渲染。 */
-	recapContext?: RecapContext;
-}
 
 export const ChatInput = memo(function ChatInput({
 	groupDevices,
@@ -192,6 +91,7 @@ export const ChatInput = memo(function ChatInput({
 	models,
 	modelsLoading,
 	attachments,
+	pendingUploads,
 	onRemoveAttachment,
 	onAnnotateImage,
 	onAddImageFiles,
@@ -309,6 +209,7 @@ export const ChatInput = memo(function ChatInput({
 		maxH: COMPOSER_MAX_H,
 		text,
 		attachmentsCount: attachments.length,
+		pendingUploadsCount: pendingUploads?.length ?? 0,
 		quickPhrasesEnabled,
 		quickPhrasesCount: quickPhrases.length,
 		taRef,
@@ -326,6 +227,7 @@ export const ChatInput = memo(function ChatInput({
 			sessionId,
 			conversationId,
 			sessionDraft,
+			attachments,
 			connected,
 			ready,
 			isTouch: IS_TOUCH,
@@ -1177,6 +1079,7 @@ export const ChatInput = memo(function ChatInput({
 			<ComposerAttachmentChips
 				attachRowRef={attachRowRef}
 				attachments={attachments}
+				pendingUploads={pendingUploads}
 				botDraftMode={botDraftMode}
 				onCancelBotDraft={() => setBotDraftMode(false)}
 				onRemoveAttachment={onRemoveAttachment}

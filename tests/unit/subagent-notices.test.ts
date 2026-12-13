@@ -6,7 +6,7 @@ import {
 	SUBAGENT_NOTICE_HEADER,
 	type SubagentNoticeItem,
 	type SubagentNotices,
-} from "../../packages/keel/src/subagent-notices.js";
+} from "../../server/core/runtime/subagent-notices.js";
 
 /**
  * 守卫三件事：提交点在后、限速只随投递前进（顺延必然收敛）、一个 run 至多一条通知。
@@ -29,7 +29,15 @@ interface Harness {
 	advance(ms: number): Promise<void>;
 }
 
-function harness(options: { batchDelayMs?: number; burstWindowMs?: number; burstMax?: number } = {}): Harness {
+function harness(
+	options: {
+		batchDelayMs?: number;
+		burstWindowMs?: number;
+		burstMax?: number;
+		/** 覆盖默认告警口（用来验证「错误路径二次抛错」不留下 unhandled rejection）。 */
+		warn?: (text: string, textEn: string) => void;
+	} = {},
+): Harness {
 	let deliver: (parentId: string, text: string) => Promise<void> = async () => {};
 	let disposed = false;
 	const delivered: { parentId: string; at: number; text: string }[] = [];
@@ -153,6 +161,22 @@ describe("子代理完成通知：投递与提交点", () => {
 		expect(h.warns).toHaveLength(1);
 		expect(h.warns[0]).toContain("未能投递（1 个）");
 		expect(h.warns[0]).toContain("phase retired");
+		expect(h.notices.pending()).toBe(0);
+	});
+
+	it("告警自己抛错（传输层没了）：收尾照样结清，不把提示变成 unhandled rejection", async () => {
+		const h = harness({
+			warn: () => {
+				throw new Error("transport is gone");
+			},
+		});
+		h.setDeliver(async () => {
+			throw new Error("boom");
+		});
+		announce(h, "sa-5");
+		await h.advance(400);
+		// 失败留痕在 warn 之前，义务在 finally 里结清：不会留下「永远欠着」的 outbox。
+		expect(h.failed).toEqual([{ runId: "sa-5", reason: "boom" }]);
 		expect(h.notices.pending()).toBe(0);
 	});
 

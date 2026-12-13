@@ -1,28 +1,17 @@
 import type { DispatchSession } from "./engine-service.js";
-import { bgJobRow } from "../packages/keel/src/bg-job-row.js";
-import {
-	jobExitNotice,
-	jobProgressNotice,
-	jobStartNotice,
-	type BgJobNotice,
-} from "../packages/keel/src/bg-job-notice.js";
-import {
-	ClientJobs,
-	JOB_TASK_PREFIX,
-	backgroundTaskHost,
-	toJobSnapshot,
-	type JobSnapshotCompat,
-} from "./bg-tasks/index.js";
+import { bgJobRow } from "./core/runtime/bg-job-row.js";
+import { jobExitNotice, jobProgressNotice, jobStartNotice, type BgJobNotice } from "./core/runtime/bg-job-notice.js";
+import { ClientJobs, JOB_TASK_PREFIX, backgroundTaskHost, type BgTaskSnapshot } from "./bg-tasks/index.js";
 import { buildProjectScriptsFrame, resolveProjectScripts } from "./project-scripts.js";
 import type { BgJobRow, ClientMessage, ServerMessage } from "./protocol.js";
 
 /**
- * 后台 job 在面板里的统一形状；端口行与插件行仍由各引擎的端口追踪器补充。
+ * 后台 job 在面板里的统一形状（插件行由各引擎的插件 sink 补充）。
  *
- * **不要在这里另写字段映射**：投影单源是 `packages/keel/src/bg-job-row.ts`（内核与宿主共用），
+ * **不要在这里另写字段映射**：投影单源是 `server/core/runtime/bg-job-row.ts`（内核与宿主共用），
  * 这里只是给宿主侧留一个熟悉的旧名字。
  */
-export function backgroundJobRow(job: JobSnapshotCompat): BgJobRow {
+export function backgroundJobRow(job: BgTaskSnapshot): BgJobRow {
 	return bgJobRow(job);
 }
 
@@ -38,7 +27,24 @@ const SCRIPT_NAME_MAX = 80;
  * **一个 dataDir 一份真值**：注册表走 `backgroundTaskHost(dataDir)` 单例，按客户端只是过滤视图
  * （`ClientJobs`）。旧实现是每客户端一份 `JobRegistry`，两份实例会对同一目录互相重启对账。
  */
-export class BackgroundTaskService {
+/**
+ * 面板需要的那一半（job 行 + 批量停 + 过期清理）：`server/background-panel.ts` 只认这三个，
+ * 不把整个服务拖进去（模块边界就是这么画的）。
+ */
+export interface BackgroundPanelTasks {
+	rows(clientId: string): BgJobRow[];
+	killAllJobs(clientId: string): string[];
+	pruneFinishedJobs(clientId: string, thresholdMs: number): string[];
+}
+
+/** 没有任务服务时的空面板（独立测试 / 纯端口行场景）：不是第二套实现，只是空行。 */
+export const EMPTY_PANEL_TASKS: BackgroundPanelTasks = {
+	rows: () => [],
+	killAllJobs: () => [],
+	pruneFinishedJobs: () => [],
+};
+
+export class BackgroundTaskService implements BackgroundPanelTasks {
 	private readonly views = new Map<string, ClientJobs>();
 	/** 孤儿运行时过户映射：`oldClientId -> newClientId`，避免过户前启动的任务终态找不到会话。 */
 	private readonly rebinds = new Map<string, string>();
@@ -73,6 +79,18 @@ export class BackgroundTaskService {
 		return cur;
 	}
 
+	/**
+	 * **一次性视图**（HTTP 路由用）：不进 `views` 表。
+	 *
+	 * 为什么不能直接用 `registryFor()`：路由里的 `clientId` 来自请求参数，若按它 memoize，
+	 * 一个乱传的 id 就能把表撑大（`views` 只增不减）。隔离判据只关心「这次请求是谁」，不需要复用。
+	 * 归一仍在：过户前的 `clientId` 跟着 `resolveClientId` 找到活的那一个。
+	 */
+	transientView(clientId: string): ClientJobs {
+		const resolved = this.resolveClientId(clientId);
+		return new ClientJobs(backgroundTaskHost(this.options.dataDir), resolved, (id) => this.resolveClientId(id));
+	}
+
 	/** 该客户端的任务视图（共享注册表 + `clientId` 过滤）。 */
 	registryFor(clientId: string, getClientId?: () => string): ClientJobs {
 		const resolved = this.resolveClientId(clientId);
@@ -82,13 +100,16 @@ export class BackgroundTaskService {
 			onChange: () => this.refreshAll(),
 			// 终态 / 进度只报给发起它的那个客户端（`clientId` 由注册表记在快照上）。
 			onTerminal: (task, tail) => {
-				if (task.clientId) this.notifyExit(task.clientId, { ...toJobSnapshot(task), tail });
+				if (task.clientId) this.notifyExit(task.clientId, task, tail);
 			},
 			onProgress: (task, tail) => {
-				if (task.clientId) this.notifyProgress(task.clientId, { ...toJobSnapshot(task), tail });
+				if (task.clientId) this.notifyProgress(task.clientId, task, tail);
 			},
 		});
-		const view = new ClientJobs(registry, getClientId ?? resolved);
+		// 身份两边都归一：任务身上的 `clientId` 可能是过户前的老 id，视图这边是活的那个。
+		// 不归一就会「换了 id 之后，过户前起的那批任务在面板上消失、停止也当不存在」——
+		// 而 `notifyExit` 一直按 `resolveClientId` 找会话，于是终态照旧能通知，面板却是一片空。
+		const view = new ClientJobs(registry, getClientId ?? resolved, (id) => this.resolveClientId(id));
 		this.views.set(resolved, view);
 		return view;
 	}
@@ -172,6 +193,16 @@ export class BackgroundTaskService {
 		this.refresh(clientId);
 	}
 
+	/**
+	 * 重启一条 job = **先停稳，再起同一条**。
+	 *
+	 * 以前是 `kill()`（fire-and-forget）后立刻 `start()`：端口类服务的新进程会和还没退净的旧进程抢
+	 * EADDRINUSE（「点了重启，起来就秒退」）；`timeoutSec` / `notificationTimeoutSec` 也没传回去，
+	 * 于是一次重启就把硬超时改成了「不限时」。
+	 *
+	 * 对外仍是同步 `void`（wire 侧的 `restart_bg_job` 是同步消息，不能改协议）：内部自己等停稳。
+	 * `killAndWait` 自带 8s 上限 —— 超时也照旧往下起，不能让用户点了重启却什么也没发生。
+	 */
 	restartJob(clientId: string, taskId: string): void {
 		const id = String(taskId ?? "");
 		if (!id.startsWith(JOB_TASK_PREFIX)) return;
@@ -186,24 +217,28 @@ export class BackgroundTaskService {
 			);
 			return;
 		}
-		jobs.kill(snapshot.id);
-		try {
-			const restarted = jobs.start({
-				command: snapshot.command,
-				cwd: snapshot.cwd,
-				label: snapshot.label,
-				origin: snapshot.origin ?? this.options.getSession(clientId)?.activeConversationId?.(),
-			});
-			this.noteTranscript(restarted, jobStartNotice(restarted));
-		} catch (error) {
-			this.notice(
-				clientId,
-				"warning",
-				`重启失败：${(error as Error).message}`,
-				`Failed to restart: ${(error as Error).message}`,
-			);
-		}
-		this.refresh(clientId);
+		void (async () => {
+			try {
+				if (snapshot.status === "running") await jobs.killAndWait(snapshot.id);
+				const restarted = jobs.start({
+					command: snapshot.command,
+					cwd: snapshot.cwd,
+					label: snapshot.name,
+					...(snapshot.timeoutSec ? { timeoutSec: snapshot.timeoutSec } : {}),
+					...(snapshot.notificationTimeoutSec ? { notificationTimeoutSec: snapshot.notificationTimeoutSec } : {}),
+					origin: snapshot.origin ?? this.options.getSession(clientId)?.activeConversationId?.(),
+				});
+				this.noteTranscript(restarted, jobStartNotice(restarted));
+			} catch (error) {
+				this.notice(
+					clientId,
+					"warning",
+					`重启失败：${(error as Error).message}`,
+					`Failed to restart: ${(error as Error).message}`,
+				);
+			}
+			this.refresh(clientId);
+		})();
 	}
 
 	/** 清掉一条已结束的任务记录（只对终态生效；运行中的请走 `killJob`）。 */
@@ -223,7 +258,20 @@ export class BackgroundTaskService {
 	}
 
 	async killJob(clientId: string, taskId: string): Promise<boolean> {
-		const id = taskId.slice(JOB_TASK_PREFIX.length);
+		const raw = String(taskId ?? "");
+		// `job:` 前缀是跨端 token（面板行、`kill_background_server` 消息都带它）。
+		// 以前这里直接 `slice(4)`：`"3000"` → `""`、`"abcd1234"` → `"1234"` —— 传错形态会悄悄停到
+		// **另一条任务**（或空 id）。其余的 `restartJob` / `forgetJob` 早就 fail-closed，只有漏了这一处。
+		if (!raw.startsWith(JOB_TASK_PREFIX)) {
+			this.notice(
+				clientId,
+				"info",
+				`后台任务「${raw}」标识无效（缺少 ${JOB_TASK_PREFIX} 前缀）`,
+				`Invalid background job id "${raw}" (missing ${JOB_TASK_PREFIX} prefix)`,
+			);
+			return false;
+		}
+		const id = raw.slice(JOB_TASK_PREFIX.length);
 		const jobs = this.registryFor(clientId);
 		const result = await jobs.killAndWait(id);
 		if (!result.ok) {
@@ -297,7 +345,7 @@ export class BackgroundTaskService {
 		this.options.getSession(this.resolveClientId(clientId))?.emitNotice(level, text, textEn);
 	}
 
-	private notifyExit(clientId: string, job: JobSnapshotCompat): void {
+	private notifyExit(clientId: string, job: BgTaskSnapshot, tail?: string): void {
 		const targetId = this.resolveClientId(clientId);
 		const reason = job.reason ?? "exit";
 		this.notice(
@@ -306,19 +354,19 @@ export class BackgroundTaskService {
 			`后台任务 ${job.id} 已结束（${reason}，退出码 ${job.exitCode ?? "null"}）：${job.command}`,
 			`Background job ${job.id} finished (${reason}, exit=${job.exitCode ?? "null"}): ${job.command}`,
 		);
-		this.noteTranscript(job, jobExitNotice(job, job.tail));
+		this.noteTranscript(job, jobExitNotice(job, tail));
 	}
 
-	private notifyProgress(clientId: string, job: JobSnapshotCompat): void {
+	private notifyProgress(clientId: string, job: BgTaskSnapshot, tail?: string): void {
 		const targetId = this.resolveClientId(clientId);
-		const elapsed = Math.max(1, Math.round((Date.now() - job.since) / 1000));
+		const elapsed = Math.max(1, Math.round((Date.now() - job.startTime) / 1000));
 		this.notice(
 			targetId,
 			"info",
 			`后台任务 ${job.id} 已运行 ${elapsed} 秒：${job.command}`,
 			`Background job ${job.id} has been running for ${elapsed}s: ${job.command}`,
 		);
-		this.noteTranscript(job, jobProgressNotice(job, elapsed, job.tail));
+		this.noteTranscript(job, jobProgressNotice(job, elapsed, tail));
 	}
 
 	/**
@@ -328,7 +376,7 @@ export class BackgroundTaskService {
 	 * 于是任务永远停在 running。所以终态/进度必须是一条带 `details.job` 的 custom 消息。
 	 * 引擎不支持结构化旁述（`noteStructured` 缺省）时只发 notice，不假装成功。
 	 */
-	private noteTranscript(job: JobSnapshotCompat, notice: BgJobNotice): void {
+	private noteTranscript(job: BgTaskSnapshot, notice: BgJobNotice): void {
 		const origin = job.origin;
 		if (!origin) return;
 		const targetId = this.resolveClientId(job.clientId ?? "");

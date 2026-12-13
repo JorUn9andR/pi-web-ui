@@ -90,6 +90,17 @@ describe("restored project session loading", () => {
 		expect(container.textContent).not.toContain("点击重试");
 		expect(container.textContent).not.toContain("正在读取会话");
 	});
+	it("重连（connectionEpoch 变化）后重新拉取已展开项目，即使 status/ready 没变", () => {
+		// 断线复位会清掉「已请求」记忆；如果请求 effect 不跟着重跑，清掉记忆就换不来重新请求，
+		// 左栏会停在一份残缺列表上，直到某个 dep 偶然变化。
+		connect();
+		render();
+		expect(historyRequests()).toHaveLength(1);
+		props = { ...props, connectionEpoch: 1 };
+		render();
+		expect(historyRequests()).toHaveLength(2);
+	});
+
 	it("requests expanded projects again when the engine changes", () => {
 		connect();
 		render();

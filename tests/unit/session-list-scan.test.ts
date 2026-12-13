@@ -269,3 +269,77 @@ describe("增量扫描", () => {
 		expect(await scanSessionListInfo(join(tmpdir(), "no-such-session-file.jsonl"), 0)).toBeNull();
 	});
 });
+
+describe("注入横幅不是会话标题（pi / pi-acp）", () => {
+	const header = JSON.stringify({
+		type: "session",
+		id: "01a26373-d753-76c9-8b61-cb73d9446483",
+		cwd: "/p/pi-web-ui",
+		timestamp: "2026-12-11T04:54:25.876Z",
+	});
+	// 宿主注入给 turn-prefix 引擎（pi-acp）的首条用户消息：横幅 + 用户正文 + 并行提示。
+	const preamble = [
+		"────────── Inline Markers ──────────",
+		"Use inline markers in reply text for status actions (never call tools for them).",
+		"",
+		"- Rename conversation: [[conv:rename:<title>]] (call once early when user intent is clear).",
+		"──────────",
+	].join("\n");
+	const userMessage = `${preamble}\n\n你好`;
+	// pi 把首条消息前 80 字符压成会话名（换行变空格）—— 那正是横幅本身。
+	const pollutedName = userMessage.replace(/\s+/g, " ").trim().slice(0, 80);
+	const transcript = (...names: string[]) =>
+		[
+			header,
+			...names.map((name) => JSON.stringify({ type: "session_info", name })),
+			JSON.stringify({ type: "message", message: { role: "user", content: userMessage, timestamp: 1 } }),
+		].join("\n") + "\n";
+
+	it("会话名是横幅截断 → 丢掉这个名字，首条消息只留用户真写的那句", async () => {
+		const info = (await scanSessionListInfo(tmpFile(transcript(pollutedName)), 1234))!.info!;
+		expect(pollutedName).not.toContain("你好");
+		expect(info.name).toBeUndefined();
+		expect(info.firstMessage).toBe("你好");
+	});
+
+	it("用户后来真改过名 → 名字照旧，只清洗首条消息", async () => {
+		const info = (await scanSessionListInfo(tmpFile(transcript("排障：pi acp 起手横幅")), 1234))!.info!;
+		expect(info.name).toBe("排障：pi acp 起手横幅");
+		expect(info.firstMessage).toBe("你好");
+	});
+
+	it("增量续扫与整份扫描同口径（持久化索引里读回来的名字也要过同一道清洗）", async () => {
+		const file = tmpFile(`${header}\n`);
+		const first = await scanSessionListInfo(file, 0);
+		appendFileSync(
+			file,
+			`${JSON.stringify({ type: "session_info", name: pollutedName })}\n` +
+				`${JSON.stringify({ type: "message", message: { role: "user", content: userMessage } })}\n`,
+		);
+		const inc = await scanSessionListInfo(file, 0, first!.state);
+		expect(comparable(inc)).toEqual(comparable(await scanSessionListInfo(file, 0)));
+		expect(inc!.info!.name).toBeUndefined();
+		expect(inc!.info!.firstMessage).toBe("你好");
+	});
+});
+
+describe("scanSessionListInfo 的 editedAt（左栏排序用的用户创作时间）", () => {
+	const header = JSON.stringify({ type: "session", id: "s1", cwd: "/p", timestamp: "2026-01-02T03:04:05.000Z" });
+	const message = (role: string, timestamp: number) =>
+		JSON.stringify({ type: "message", timestamp: new Date(timestamp).toISOString(), message: { role, timestamp } });
+
+	it("只跟用户消息走：assistant / toolResult 只推进 modified", async () => {
+		const file = tmpFile(
+			[header, message("user", 1_000), message("assistant", 2_000), message("toolResult", 3_000)].join("\n") + "\n",
+		);
+		const info = (await scanSessionListInfo(file, 4_000))!.info!;
+		expect(info.modified.getTime()).toBe(3_000);
+		expect(info.editedAt).toBe(1_000);
+	});
+
+	it("没有用户消息时不给 editedAt（客户端回落到 modified），不编造时间", async () => {
+		const file = tmpFile([header, message("assistant", 2_000)].join("\n") + "\n");
+		const info = (await scanSessionListInfo(file, 4_000))!.info!;
+		expect(info.editedAt).toBeUndefined();
+	});
+});

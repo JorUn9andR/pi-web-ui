@@ -71,6 +71,13 @@ export function groupConversations(
 export interface ConvRowItem {
 	c: ConversationSummary;
 	depth: number;
+	/**
+	 * 同一份转录的历史行带来的两个事实（`buildProjectTreeModel` 用项目身份索引一次性填好）：
+	 * `matchedModified` 让行时间取运行/历史两边最新，`parentSessionPath` 是「从哪条会话分叉出来」。
+	 * 放在这里而不是让行自己去 `sessions` 里 `find()`：那是 O(n·m)，而且会另写一套身份比较。
+	 */
+	matchedModified?: number;
+	parentSessionPath?: string;
 	hasKids: boolean;
 	isCollapsed: boolean;
 	descendantCount: number;

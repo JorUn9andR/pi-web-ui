@@ -8,7 +8,7 @@
 > `lazyLoadingDisabledTools`）、`server/prompt-composer.ts`（提示词目录段）、
 > `server/tool-prompt-overrides.ts`（逐工具文案覆盖）、`server/agent-service.ts`
 > 的 `applyToolGating` / `lazyToolCatalog` / `promptToolCatalog` / `loadLazyTools`。
-> keel 引擎（默认引擎）的同一套语义在 `packages/keel/src/domains/tools/gate-replay.ts`（门控重放 + JIT）、
+> keel 引擎（默认引擎）的同一套语义在 `server/core/runtime/domains/tools/gate-replay.ts`（门控重放 + JIT）、
 > `domains/tools/lazy-load.ts`（`load_tools` 判定）、`adapters/tools/load-tools.ts`（工具本体）、
 > `app/tool-gating.ts`（宿主口接线）。
 
@@ -28,19 +28,27 @@
 
 `server/compaction-instructions.ts` 在 SDK 默认压缩链路统一追加保留要求：目标、用户约束、已验证事实及证据、实际修改、验证结果、未决问题与下一步。保留 SDK 自带摘要格式，区分假设与事实、自述摘要与原始证据，不另起模型请求。覆盖手动、软上限与默认自动压缩；扩展直接提供的自定义摘要仍由扩展负责。
 
-摘要生成后、持久化前确定性附加证据索引，最多列 32 个稳定引用，完整列表可通过 `read({path:"context-evidence:index"})` 获取。索引只含文件名，不注入正文，避免压缩时模型看不到请求投影中的引用而遗忘证据。
+摘要生成后、持久化前确定性附加证据索引，最多列 32 个稳定引用，完整列表可通过 `read({path:"context-evidence:index"})` 获取。索引只含文件名，不注入正文，避免压缩时模型看不到请求投影中的引用而遗忘证据。（**当前未接**：见下文「证据索引这一半当前没接」。）
 
-SDK 没有自动压缩指令及权限前别名解析的公开接口，分别用 `installCompactionInstructions` 和 `installEvidenceToolHooks` 的私有接口适配器，检查结构与参数个数，幂等安装；SDK 不兼容时保留默认行为。这些适配器需要随 SDK 升级回归验证。
+SDK 没有自动压缩指令的公开接口，用 `installCompactionInstructions` 的私有接口适配器包住 `_runDefaultCompaction`（结构 + 参数个数校验，幂等安装），SDK 不兼容时保留默认行为；这个适配器需要随 SDK 升级回归验证。它的安装点只有一处：会话打开时（`engine-sessions` 的 `onOpened` → `settingsFrame.installCompactionPatch`）。
 
 软上限自动压缩的自定义指令可通过设置项 `autoCompactionInstructions` 传入（空 = 不传，保持 SDK 默认摘要）：扩展可借此让 `session_before_compact` 钩子接管自动压缩的摘要生成，无需修改宿主源码。只影响自动压缩；手动 `/compact` 与 AI 的 `compact_context` 仍各自传自己的指令。证据目录仍需随转录迁移，旧绝对路径不自动改写。
 
 ### 模型自主压缩：正文由模型给，宿主不另发摘要请求
 
-`compact_context` 的 `summary` 是必填项，模型必须在本轮回复里自己写出压缩后的上下文正文（≥300 字符、≥2 个 `## ` 分节，不合格直接返回错误要求重写）。turn 结束后 `executePendingCompaction` 把正文交给 `installCompactionInstructions` 的 patch，`_runDefaultCompaction` 直接返回 `{summary, firstKeptEntryId, tokensBefore, details}` 而**不调用任何模型**：边界与大小来自 SDK 自己的 `prepareCompaction`（`preparation.firstKeptEntryId` / `tokensBefore` / `fileOps`），后续 `appendCompaction`、事件与投影刷新仍是 SDK 原流程。因此这条路径不产生额外请求、不消耗摘要输入 token，也不受压缩请求 `cacheRetention: "none"` 影响。
+`compact_context` 的 `summary` 是必填项，模型必须在本轮回复里自己写出压缩后的上下文正文（≥300 字符、≥2 个 `## ` 分节，不合格直接返回错误要求重写）。工具在回合中间只**登记**（`app/manual-compaction.ts` 的 `requestManualCompaction`：存请求 + 关压缩门），但结果带 `terminate`——agent 循环在这批工具结果后立即结束这一轮，所以几毫秒内就走到 `client-assembly` 的 `runManualCompaction()`（真压必须等收口：`session.compact()` 会 abort 当前轮），压完再自动喂一句「继续」续接；登记时同一份请求还会落到 `<sessionFile>.pending-compaction.json`（`server/pending-checkpoint-store.ts`），进程在「工具返回 → 压缩开始」那几毫秒里被杀时，下次打开会话读回来补做（仍只有 `runManualCompaction` 一处执行）。正文由宿主压缩补丁在 `_runDefaultCompaction` 里**取走**，直接返回 `{summary, firstKeptEntryId, tokensBefore, details}` 而**不调用任何模型**：边界与大小来自 SDK 自己的 `prepareCompaction`（`preparation.firstKeptEntryId` / `tokensBefore` / `fileOps`），后续 `appendCompaction`、事件与投影刷新仍是 SDK 原流程。因此这条路径不产生额外请求、不消耗摘要输入 token，也不受压缩请求 `cacheRetention: "none"` 影响。
 
-正文只读取一次（`AgentService.providedCompactionSummaries` 是会话对象的 WeakMap，`finally` 清空）：模型没给正文时仍回落 SDK 摘要请求。`details` 与 `<read-files>` / `<modified-files>` 尾注由 `compactionFileDetails` / `formatFileDetails` 复刻（SDK 未导出 `computeFileLists` / `formatFileOperations`），SDK 升级时需与 `core/compaction/utils.ts` 对齐。与独立摘要相比质量风险集中在模型当前上下文压力，故保留长度与分节门禁。
+补丁的安装点只有一处：会话打开时（`engine-sessions` 的 `onOpened` → `settingsFrame.installCompactionPatch`）把 `installCompactionInstructions` 装到会话上，`takeProvidedSummary` 指向内核的 `takePendingCheckpoint`。**正文只消费一次**（取走即请求已执行），所以两条路径不会压两遍：
 
-验证：`tests/unit/request-context.test.ts`、`context-evidence.test.ts`、`compaction-instructions.test.ts`（含 provided checkpoint 短路组）、`compact-context-tool.test.ts`、`evidence-tool-hooks.test.ts`、`context-integration.test.ts`。
+- **自动阈值压缩让位**：排队期间包装后的 `_runAutoCompaction("threshold")` 直接返回 `false`——同一份请求不该被 SDK 的阈值判定再压一遍（那一遍的边界与指令都不是模型要的）。`overflow` **不让位**：上下文真溢出了先压再说，它同样会吃模型自写的正文。
+- **保留范围跟着请求走**：`keepRecentTokens` 由 `applyCompactionBoundary` 落到这一次压缩的会话设置上（`finally` 还原成设置值），所以工具回执里的「保留 ~N tokens 原文」不是空话。
+- **结果回执**：压缩完成后发一条 notice（正文来源 / 字数 / tokens 前后），用户不用猜这次到底压了什么。
+
+模型没给正文时仍回落 SDK 摘要请求。`details` 与 `<read-files>` / `<modified-files>` 尾注由 `compactionFileDetails` / `formatFileDetails` 复刻（SDK 未导出 `computeFileLists` / `formatFileOperations`），SDK 升级时需与 `core/compaction/utils.ts` 对齐。与独立摘要相比质量风险集中在模型当前上下文压力，故保留长度与分节门禁。
+
+> 证据索引这一半**当前没接**：`installEvidenceToolHooks` / `enableRequestEvidence` / `buildContextEvidenceIndex` 在 keel 路径上没有调用方（`server/request-context.ts`、`server/evidence-tool-hooks.ts` 是孤儿模块），所以压缩补丁只装 `takeProvidedSummary` + 自动让位 + `<context-recovery>`，`getEvidenceIndex` 留空。恢复证据外置时要连同这三处一起接回，并把 `getEvidenceIndex` 传进同一个 `installCompactionInstructions` 调用。
+
+验证：`tests/unit/compaction-instructions.test.ts`（含 provided checkpoint 短路组与自动压缩让位组）、`tests/unit/manual-compaction.test.ts`（排队 / 读不消费 / 取走只一次）、`tests/unit/compact-context-tool.test.ts`、`tests/unit/context-recovery.test.ts`。
 
 ### 压缩后可寻址：`<context-recovery>` 句柄（`server/context-recovery.ts`）
 
@@ -125,13 +133,13 @@ SDK 没有自动压缩指令及权限前别名解析的公开接口，分别用 
 
 一个问题对象曾经在 `ask_user_question` / `communicate` / `conversation` 各抄一遍
 （`preview` / `recommended` / `dependsOn` / `optionsMap` 这套富交互字段），下发给模型
-就是同一段结构的三份拷贝，改字段还得改三处。现在统一在 `packages/keel/src/question-params.ts`：
+就是同一段结构的三份拷贝，改字段还得改三处。现在统一在 `server/core/runtime/question-params.ts`：
 
 - `richQuestionsSchema()`：富弹窗的全量字段（`preview` / `dependsOn` / `optionsMap` 这些弹窗专属能力的事实源）；
 - `askQuestionsSchema()`：`ask_user_question` 下发给模型的派生视图——去掉弹窗专属字段与装饰关键字，模型只看到「问什么、给哪些选项」，字段定义仍只有富档一处；
 - **跨对话工具不再声明问题/回答结构**：`communicate` 的 `request`/`reply` 与 `conversation`
   的 `consult`/`answer` 只收纯文本 `message`，结构化提问只留在 `ask_user_question`。
-  服务端在状态机入口（`packages/keel/src/conversation-communication.ts` 的 `questionsFromMessage()` /
+  服务端在状态机入口（`server/core/runtime/conversation-communication.ts` 的 `questionsFromMessage()` /
   `answersFromMessage()`）把文本折成内部结构：问题包成 `[{ id: "q1", question: message }]`，
   回答按待答问题展开成 `{ id, selected: [], custom: message }`。旧的结构化
   `questions`/`answers` 仍然照收（TypeBox 不写 `additionalProperties: false`），由
@@ -191,7 +199,7 @@ SDK 没有自动压缩指令及权限前别名解析的公开接口，分别用 
 （−33%，约省 1.3k tokens/轮）**。
 
 > 工具已下线（后续变更）：`delegate_task` 不再存在，结构化派单并入 `conversation` 的 `brief`
-> 参数（六段仍在服务端校验，`packages/keel/src/delegation-brief.ts`），所以下文凡是把
+> 参数（六段仍在服务端校验，`server/core/runtime/delegation-brief.ts`），所以下文凡是把
 > `delegate_task` 当作在册工具的行，只反映当时的测量口径。
 
 > 后续产品决定（见 `server/tool-manager.ts` 目录）：`ls` / `patch` / `delegate_task` / `sandbox` /

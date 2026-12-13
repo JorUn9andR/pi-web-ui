@@ -148,6 +148,80 @@ describe("provided checkpoint compaction (no summarization request)", () => {
 	});
 });
 
+describe("auto threshold compaction yields to a queued checkpoint", () => {
+	function autoFixture() {
+		const calls = vi.fn();
+		const session = {
+			_runDefaultCompaction(
+				this: unknown,
+				prep: unknown,
+				model: unknown,
+				instructions: unknown,
+				signal: unknown,
+				reason: unknown,
+			) {
+				return { summary: "sdk checkpoint" };
+			},
+			_runAutoCompaction(this: unknown, reason: string, willRetry: boolean) {
+				calls(this, reason, willRetry);
+				return true;
+			},
+		};
+		return { session, calls };
+	}
+
+	it("skips the threshold pass while a model checkpoint is queued, but never overflow recovery", () => {
+		const { session, calls } = autoFixture();
+		let pending = true;
+		expect(
+			installCompactionInstructions(session, {
+				isCheckpointPending: () => pending,
+				takeProvidedSummary: () => undefined,
+			}),
+		).toBe(true);
+		expect(session._runAutoCompaction("threshold", false)).toBe(false);
+		expect(calls).not.toHaveBeenCalled();
+		// 溢出恢复照旧：上下文真的溢出时先压再说（它同样会吃模型自写的正文）。
+		expect(session._runAutoCompaction("overflow", true)).toBe(true);
+		expect(calls).toHaveBeenCalledExactlyOnceWith(session, "overflow", true);
+		pending = false;
+		expect(session._runAutoCompaction("threshold", false)).toBe(true);
+		expect(calls).toHaveBeenCalledTimes(2);
+	});
+
+	it("leaves the SDK auto compaction untouched without a pending-check getter", () => {
+		const { session, calls } = autoFixture();
+		const original = session._runAutoCompaction;
+		expect(installCompactionInstructions(session, { takeProvidedSummary: () => undefined })).toBe(true);
+		expect(session._runAutoCompaction).toBe(original);
+		session._runAutoCompaction("threshold", false);
+		expect(calls).toHaveBeenCalledTimes(1);
+	});
+
+	it("degrades to the SDK's own schedule when the private method is absent or reshaped", () => {
+		const { session } = autoFixture();
+		const reshaped = {
+			...session,
+			_runAutoCompaction(reason: string) {
+				return reason === "threshold";
+			},
+		};
+		expect(installCompactionInstructions(reshaped, { isCheckpointPending: () => true })).toBe(true);
+		expect(reshaped._runAutoCompaction("threshold")).toBe(true);
+		const noAuto = { _runDefaultCompaction: session._runDefaultCompaction };
+		expect(installCompactionInstructions(noAuto, { isCheckpointPending: () => true })).toBe(true);
+	});
+
+	it("keeps the patched auto compaction on repeated installation", () => {
+		const { session } = autoFixture();
+		installCompactionInstructions(session, { isCheckpointPending: () => true });
+		const patched = session._runAutoCompaction;
+		installCompactionInstructions(session, { isCheckpointPending: () => false });
+		expect(session._runAutoCompaction).toBe(patched);
+		expect(session._runAutoCompaction("threshold", false)).toBe(false);
+	});
+});
+
 describe("installCompactionInstructions", () => {
 	it.each(["manual", "threshold", "overflow"])(
 		"delegates %s with original receiver, arguments and promise",

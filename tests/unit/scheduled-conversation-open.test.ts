@@ -2,21 +2,21 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ServerMessage } from "../../packages/keel/src/protocol.js";
+import type { ServerMessage } from "../../server/core/runtime/protocol.js";
 import { SchedulerStore } from "../../server/scheduler-tasks.js";
-import { applySessionRetryEvent } from "../../packages/keel/src/app/session-compaction.js";
-import { buildSnapshotState } from "../../packages/keel/src/domains/snapshots/index.js";
-import { Conversation } from "../../packages/keel/src/kernel/conversation/index.js";
+import { applySessionRetryEvent } from "../../server/core/runtime/app/session-compaction.js";
+import { buildSnapshotState } from "../../server/core/runtime/domains/snapshots/index.js";
+import { Conversation } from "../../server/core/runtime/kernel/conversation/index.js";
 import { createFakeSettingsStore } from "../helpers/fake-settings-store.js";
 
 const openTurnSession = vi.fn();
 let currentSessionFile = "";
 
-vi.mock("../../packages/keel/src/adapters/sdk/index.js", () => ({
+vi.mock("../../server/core/runtime/adapters/sdk/index.js", () => ({
 	openTurnSession: (...args: unknown[]) => openTurnSession(...args),
 }));
 
-const { CoreEngine } = await import("../../packages/keel/src/app/core-engine.js");
+const { CoreEngine } = await import("../../server/core/runtime/app/core-engine.js");
 type Engine = InstanceType<typeof CoreEngine>;
 
 let root: string;
@@ -97,11 +97,17 @@ describe("CoreEngine scheduledConversationFile & releaseScheduledConversation", 
 
 		const viewerFrames: ServerMessage[] = [];
 		const sharedFrames: ServerMessage[] = [];
-		await engine.attach("viewer-1", (m) => viewerFrames.push(m));
+		await engine.attach("viewer-1", (m) => void viewerFrames.push(m));
 		expect(
-			engine.openSharedConversation("viewer-1", "scheduler:job-1", res.conversationId!, (m) => sharedFrames.push(m), {
-				readOnly: true,
-			}),
+			engine.openSharedConversation(
+				"viewer-1",
+				"scheduler:job-1",
+				res.conversationId!,
+				(m) => void sharedFrames.push(m),
+				{
+					readOnly: true,
+				},
+			),
 		).toBe(true);
 		expect(sharedFrames.at(-1)?.type).toBe("snapshot");
 		expect((sharedFrames.at(-1) as { state?: { sharedConversation?: unknown } })?.state?.sharedConversation).toEqual({
@@ -111,15 +117,14 @@ describe("CoreEngine scheduledConversationFile & releaseScheduledConversation", 
 		});
 		expect(engine.sharedConversationTarget("viewer-1")?.ownerClientId).toBe("scheduler:job-1");
 
-		engine.deliverTo("scheduler:job-1", {
-			type: "message_delta",
-			conversationId: res.conversationId!,
-			seq: 1,
-			messageId: "m1",
-			usage: null,
-			assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "正在生成..." },
-		});
-		expect(sharedFrames.some((m) => m.type === "message_delta")).toBe(true);
+		// 观众也是 sink：转发同样过出帧闸（每个 sink 一份基线）——同一份内容连刷两遍只发一次。
+		// pi 引擎没有 message_delta 这条快车道（它只产整份内容），所以这里验的是快照转发。
+		const owner = engine.get("scheduler:job-1");
+		owner?.flushSnapshot();
+		const afterFirst = sharedFrames.length;
+		owner?.flushSnapshot();
+		expect(sharedFrames.length).toBe(afterFirst);
+		expect(sharedFrames.every((m) => m.type === "snapshot" || m.type === "snapshot_delta")).toBe(true);
 
 		engine.closeSharedConversation("viewer-1");
 		expect(engine.sharedConversationTarget("viewer-1")).toBeUndefined();
@@ -137,7 +142,7 @@ describe("CoreEngine scheduledConversationFile & releaseScheduledConversation", 
 	it("普通浏览器页面持有时 releaseScheduledConversation 返回 idle 且不误释放", async () => {
 		const engine = createEngine();
 		const frames: ServerMessage[] = [];
-		const cs = await engine.attach("client-a", (msg) => frames.push(msg));
+		const cs = await engine.attach("client-a", (msg) => void frames.push(msg));
 		const conv = (
 			engine as unknown as {
 				runtimes: Map<
@@ -189,6 +194,7 @@ describe("SchedulerStore botId persistence & view", () => {
 			expect(afterRename.conversationId).toBe("c-old");
 
 			// 改换或清空 botId 时，清空旧会话绑定
+			// 清空 = 显式给 `""`：编辑是 patch 语义，「没给 = 不改」（面板清空 Bot 时就是这么发的）。
 			await store.upsert({
 				id: created.id,
 				name: "Bot 日报 v2",
@@ -196,11 +202,31 @@ describe("SchedulerStore botId persistence & view", () => {
 				kind: "cron",
 				spec: "0 9 * * *",
 				prompt: "run",
+				botId: "",
 			});
 			const afterClear = store.list().find((t) => t.id === created.id)!;
 			expect(afterClear.botId).toBeUndefined();
 			expect(afterClear.conversationId).toBe("");
 			expect(afterClear.sessionFile).toBe("");
+
+			// 省略 botId = 不动它（patch 语义）：编辑没提到的字段不能被静默重置。
+			const keep = await store.upsert({
+				name: "Bot 保留",
+				cwd: dir,
+				kind: "cron",
+				spec: "0 9 * * *",
+				prompt: "run",
+				botId: "bot-2",
+			});
+			await store.upsert({
+				id: keep.id,
+				name: "Bot 保留 v2",
+				cwd: dir,
+				kind: "cron",
+				spec: "0 9 * * *",
+				prompt: "run",
+			});
+			expect(store.list().find((t) => t.id === keep.id)?.botId).toBe("bot-2");
 
 			// 编辑未传 enabled / timezone / oneShot 时保留原值
 			const custom = await store.upsert({
@@ -327,7 +353,7 @@ describe("CoreEngine dispatchBackgroundPageCall", () => {
 
 		// 2. 有在线客户端且响应 status 探测时，优先转发给在线客户端，不调 headlessPageCall
 		const desktopFrames: ServerMessage[] = [];
-		await engine.attach("desktop-1", (m) => desktopFrames.push(m));
+		await engine.attach("desktop-1", (m) => void desktopFrames.push(m));
 		const desktopPromise = dispatchBg({ op: "pages" }, {});
 		await new Promise((r) => setTimeout(r, 10));
 		const probeReq = desktopFrames.find((m) => m.type === "page_request") as
@@ -380,8 +406,8 @@ describe("CoreEngine dispatchBackgroundPageCall", () => {
 		expect(rt).toBeTruthy();
 
 		// 通过组装层生成的 browser_page 工具里的 pageCall 实测：没有在线桌面端时直接走到 headlessPageCall
-		const { routePageCall } = await import("../../packages/keel/src/app/host-call-routing.js");
-		const { isUnattendedClientId } = await import("../../packages/keel/src/client-id-utils.js");
+		const { routePageCall } = await import("../../server/core/runtime/app/host-call-routing.js");
+		const { isUnattendedClientId } = await import("../../server/core/runtime/client-id-utils.js");
 		const conv = rt.registry.activeConv() as Parameters<typeof routePageCall>[0];
 		const routed = routePageCall(conv, {
 			findRuntime: (cid) => (engine as unknown as { runtimes: Map<string, any> }).runtimes.get(cid),

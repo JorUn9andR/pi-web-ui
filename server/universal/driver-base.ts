@@ -1,7 +1,8 @@
 import type { PromptAttachment, AgentEngineCapabilities, SlashCommandInfo } from "../protocol.js";
 import { DEFAULT_UNIVERSAL_CAPABILITIES } from "../engine-capabilities.js";
 import { turnCostOf, type CostBasis, type TurnCostInput, type TurnCostResult } from "./turn-cost.js";
-import { THINKING_LEVELS } from "../../packages/keel/src/thinking-levels.js";
+import type { InternalMcpToolDef } from "./internal-mcp.js";
+import { THINKING_LEVELS } from "../core/runtime/thinking-levels.js";
 
 export interface AgentCapabilities {
 	supportsTreeFork?: boolean;
@@ -24,7 +25,12 @@ export interface AgentCapabilities {
 	 */
 	steerPreempts?: boolean;
 	mcpTransport?: "http" | "stdio" | "none";
-	systemPromptChannel?: "append-flag" | "turn-prefix" | "none";
+	/**
+	 * 引擎能**直接**收宿主工具（`setInternalTools`），不经 HTTP MCP。
+	 * 与 `mcpTransport: "http"` 互斥：两条通道同时开会给模型两份同名工具。
+	 * 注意：不能拿 `driver.setInternalTools` 是否存在当判据——基类的可选方法是真方法，永远存在。
+	 */
+	inProcessTools?: boolean;
 }
 
 /**
@@ -37,6 +43,14 @@ export interface AgentCapabilities {
  * 三态是**结论**，不是过程：驱动内部如何探测（广告位 / `-32601` / 超时）不外泄。
  */
 export type SteerOutcome = "injected" | "idle" | "unsupported";
+
+/**
+ * 历史重放的结论：
+ * - `replayed`：子会话行已从 `session/load` 重建，宿主可以刷新。
+ * - `skipped`：不需要重放（活连接/活子行已经拥有事实，或引擎不支持 load），现有行**不能动**。
+ * - `failed`：重放半途失败，已公告的行是半成品，宿主应该清掉。
+ */
+export type AgentSessionReplayOutcome = "replayed" | "skipped" | "failed";
 
 export interface InternalMcpEndpoint {
 	url: string;
@@ -120,6 +134,24 @@ export interface AgentSubagentSink {
 	onSubagentSpawned?(info: AgentSubagentInfo): AgentSubagentSink | undefined;
 }
 
+/**
+ * ACP `compaction_update`: the engine-owned compaction lifecycle. `summary` is the
+ * complete user-displayable summary once the engine has one; `error` explains a
+ * failure. Both are omitted when the frame does not carry them.
+ */
+export interface AgentCompactionUpdate {
+	compactionId: string;
+	status: string;
+	summary?: string;
+	error?: string;
+}
+
+/** ACP `compaction_summary_chunk`: one streamed block of the compaction summary. */
+export interface AgentCompactionSummaryChunk {
+	compactionId: string;
+	text: string;
+}
+
 export interface AgentEventSink {
 	onSessionStarted?(sessionId: string): void;
 	onTextDelta(delta: string): void;
@@ -157,6 +189,16 @@ export interface AgentEventSink {
 	 */
 	onUsageUpdate?(usage: Pick<AgentTurnUsage, "contextTokens" | "contextWindow">): void;
 
+	/**
+	 * ACP `compaction_update`: an engine-owned context compaction started, finished
+	 * or failed. The host maps it to the existing compaction banner and summary card;
+	 * engines that do not emit it are unaffected.
+	 */
+	onCompactionUpdate?(update: AgentCompactionUpdate): void;
+
+	/** ACP `compaction_summary_chunk`: a streamed block of the compaction summary. */
+	onCompactionSummaryChunk?(chunk: AgentCompactionSummaryChunk): void;
+
 	/** The engine emitted a structured plan update (e.g. ACP `sessionUpdate: "plan"` / `"plan_update"`). */
 	onPlanUpdate?(steps: import("../protocol.js").PlanStep[]): void;
 
@@ -180,6 +222,13 @@ export interface AgentEventSink {
 	 * Called before the load request so replayed announcements cannot duplicate live children.
 	 */
 	onSubagentReset?(): void;
+
+	/**
+	 * The engine connection that owned native children is gone. A forced close (abort,
+	 * dispose, connection lost, superseded) leaves children that were still running in an
+	 * unknown state; a normal turn end never fires this — the connection outlives the turn.
+	 */
+	onSubagentClosed?(reason: "abort" | "dispose" | "connection-lost" | "superseded"): void;
 
 	/**
 	 * Explicit opt-in for permission prompts. A `typeof onApprovalRequest === "function"`
@@ -222,6 +271,23 @@ export abstract class BaseAgentDriver {
 	abstract readonly capabilities: AgentCapabilities;
 	/** Inline images above this size are handed to the CLI as files instead (engine API limit). */
 	readonly maxInlineImageBytes?: number;
+	/**
+	 * `respondApproval(…, "edit", editedParams)` 真的能把改后的参数送进工具执行。
+	 *
+	 * 宿主据此决定审批是否带 `argsEditable`（见 `UiToolApproval.argsEditable`）。默认不给：
+	 * ACP `session/request_permission` 只能回 optionId，编辑后的参数无处落地——审核了改后的
+	 * 命令、引擎却按原参数执行，是最不能容忍的谎。
+	 */
+	readonly supportsApprovalEdit?: boolean;
+	/**
+	 * 引擎身份。驱动 id 与引擎目录 id 不一致时才声明（claude 驱动叫 `claude-code`：那个前缀同时也是
+	 * 已落盘的模型 id 命名空间，改不得）。宿主一律读这里，不再按字面量猜。
+	 */
+	readonly engineId?: string;
+	/** 存量模型 id 的归一化（旧版本写进设置的值）；返回原值表示无需改动。 */
+	normalizeModelId?(modelId: string): string;
+	/** 引擎内置的模型行：宿主据此预填模型表（canonical `<driverId>/<id>` + 裸 id 两个键）。 */
+	readonly builtinModels?: ReadonlyArray<{ id: string; name: string }>;
 
 	protected cwd: string;
 
@@ -247,13 +313,23 @@ export abstract class BaseAgentDriver {
 	}
 
 	/**
+	 * Ids of engine-native children this driver's live connection still runs. The host reads
+	 * this **one** list at turn end: keep those rows (and their synthesized cards) live
+	 * instead of marking them unknown, and skip them when closing orphan tool calls.
+	 * Empty for engines without native subagents.
+	 */
+	liveSubagentSessionIds?(): string[];
+
+	/**
 	 * Replay a persisted session's native subagent history without starting a prompt turn.
 	 * The sink receives `onSubagentReset` + `onSubagentSpawned` + the children's transcript
 	 * traffic; the root conversation's own history is owned by the host and is not replayed.
-	 * Returns `false` when the engine cannot load sessions or another run is active.
+	 *
+	 * 三态而不是布尔：`skipped`（已经有活连接/活子行，宿主不能动现有行）与 `failed`
+	 * （重放半途失败，宿主应清掉半成品行）对宿主的处置相反，合成一个 `false` 就会误删活行。
 	 */
-	async replaySession?(_sessionId: string, _sink: AgentEventSink): Promise<boolean> {
-		return false;
+	async replaySession?(_sessionId: string, _sink: AgentEventSink): Promise<AgentSessionReplayOutcome> {
+		return "failed";
 	}
 
 	abstract createSession(): Promise<string>;
@@ -291,7 +367,30 @@ export abstract class BaseAgentDriver {
 
 	setSystemPromptAppendix?(_appendix: string): void {}
 
-	setInternalMcp?(_endpoint: InternalMcpEndpoint | null): void {}
+	/**
+	 * 计划模式开关（宿主 → 引擎的唯一通道）。
+	 *
+	 * 契约：引擎收到 `true` 后必须真的拦住写操作（拦不住就应不声明这个能力）；
+	 * `false` 必须完全恢复，不得残留半开状态。能力位 `planMode` 与这里是同一件事。
+	 */
+	setPlanMode?(_enabled: boolean): void {}
+
+	setDelegateMode?(_enabled: boolean): void {}
+
+	// 这两个通道**必须是真可选**（只声明、不给空实现）：宿主按「方法存不存在」判断该走哪条
+	// 运输方式（`if (driver.setInternalTools)`）。给一个空实现会让每个驱动都"支持"进程内
+	// 工具源，于是 HTTP 内部 MCP 分支永远进不去——宿主工具就静默消失了（#1184）。
+	setInternalMcp?(_endpoint: InternalMcpEndpoint | null): void;
+
+	/**
+	 * 进程内宿主工具通道（`setInternalMcp` 之外的同一种投递，换的是运输方式）：
+	 * 引擎把宿主工具直接注册进自己的工具表，不经 HTTP MCP。支持它的引擎**不应**再申明
+	 * `mcpTransport: "http"`——两条通道同时开会在模型上下文里出现两份同名工具。
+	 *
+	 * 契约：每轮投递前调用一次，`null` = 这一轮桥接关掉了，引擎必须撤下上一轮的工具（不得留旧值）。
+	 * 清单本身与 HTTP 通道同源（`UniversalSession.buildInternalMcpTools()`），引擎只管装不管筛。
+	 */
+	setInternalTools?(_tools: readonly InternalMcpToolDef[] | null): void;
 
 	getSupportedThinkingLevels?(_modelId?: string): string[] {
 		return [...THINKING_LEVELS];
@@ -339,6 +438,16 @@ export abstract class BaseAgentDriver {
 	async getSkills?(): Promise<Array<{ name: string; description: string; filePath?: string }>> {
 		return [];
 	}
+
+	/** 供设置页「系统提示词」面板实时展示默认槽位、生效全文与工具 Schema（原生引擎实现）。 */
+	getPromptPreview?(): {
+		promptSourceDefaults: Record<string, string>;
+		effectiveSystemPrompt: string;
+		toolsSchema: string;
+	} | null;
+
+	/** 宿主在设置变更或推送前同步当前客户端的实时设置快照到原生引擎驱动。 */
+	applySettingsSnapshot?(settings: Record<string, unknown>): void;
 
 	/** Permission mode surfaced in the UI (Claude Code only); undefined = driver has no such setting. */
 	permissionModeOptions?(): string[];

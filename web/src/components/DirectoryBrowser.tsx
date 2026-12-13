@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useEscapeKey } from "../shortcut-stack";
+import { useOverlayZIndex } from "../overlay-stack";
 import {
 	FiArrowRight,
 	FiArrowUp,
@@ -14,7 +15,6 @@ import {
 	FiTag,
 	FiX,
 } from "react-icons/fi";
-import { HostIcon } from "../host-icon";
 import { useT } from "../i18n";
 import { requestJson } from "../api-client";
 import { appSend, useAppField, useEngineCapabilities } from "../app-globals";
@@ -31,6 +31,7 @@ import {
 } from "../features/directory-browser/directory-path-utils";
 import { useRemoteSshBrowser } from "../features/directory-browser/use-remote-ssh-browser";
 import { RemoteSshBrowserTab } from "../features/directory-browser/RemoteSshBrowserTab";
+import { DirectoryBrowserTabs } from "../features/directory-browser/DirectoryBrowserTabs";
 
 export { browseQuery, isValidProjectName, joinProjectPath, MACHINE_ROOT, parentOf };
 
@@ -79,6 +80,10 @@ export function DirectoryBrowser({
 	const workspaceRoots =
 		propWorkspaceRoots && propWorkspaceRoots.length > 0 ? propWorkspaceRoots : (storeWorkspaceRoots ?? []);
 
+	// 目录选择器会从别的浮层里打开（定时任务编辑弹窗、设置里的 Bot 编辑、画布节点抽屉）：
+	// 它必须按「后打开 = 更高」入叠栈，不能靠写死的 z-index 猜。否则从写死 350 的弹窗里点开它，
+	// 选择器会落在弹窗遮罩底下——表现就是「点文件夹图标没反应」。
+	const overlayZIndex = useOverlayZIndex();
 	const [activeTab, setActiveTabState] = useState<"local" | "remote">(() => {
 		if (!supportsRemoteSsh) return "local";
 		if (initialTab === "local" || initialTab === "remote") return initialTab;
@@ -264,45 +269,26 @@ export function DirectoryBrowser({
 		<>
 			<div
 				className={`status-cwd-backdrop ${backdropClassName ?? ""}`.trim()}
+				style={{ zIndex: overlayZIndex - 1 }}
 				onClick={onClose}
 				onPointerDown={(e) => e.stopPropagation()}
 				onMouseDown={(e) => e.stopPropagation()}
 			/>
 			<div
 				className={`cwd-picker ${className ?? ""}`.trim()}
+				style={{ zIndex: overlayZIndex }}
 				role={role}
 				aria-label={ariaLabel}
 				onPointerDown={(e) => e.stopPropagation()}
 				onMouseDown={(e) => e.stopPropagation()}
 				onWheel={(e) => e.stopPropagation()}
 			>
-				{supportsRemoteSsh ? (
-					<div className="cwd-mode-tabs">
-						{(["local", "remote"] as const).map((mode) => (
-							<button
-								key={mode}
-								type="button"
-								className={`cwd-mode-tab ${activeTab === mode ? "active" : ""}`}
-								onClick={() => setActiveTab(mode)}
-							>
-								<HostIcon name={mode === "local" ? "laptop" : "browser"} />{" "}
-								{mode === "local" ? t("workspaceModeLocal") : t("workspaceModeRemote")}
-							</button>
-						))}
-						<button type="button" className="cwd-close" title={t("close")} aria-label={t("close")} onClick={onClose}>
-							<FiX />
-						</button>
-					</div>
-				) : (
-					<div className="cwd-mode-tabs cwd-mode-tabs-single">
-						<div className="cwd-mode-tab active" style={{ cursor: "default" }}>
-							<HostIcon name="laptop" /> {t("workspaceModeLocal")}
-						</div>
-						<button type="button" className="cwd-close" title={t("close")} aria-label={t("close")} onClick={onClose}>
-							<FiX />
-						</button>
-					</div>
-				)}
+				<DirectoryBrowserTabs
+					supportsRemoteSsh={supportsRemoteSsh}
+					activeTab={activeTab}
+					onSelect={setActiveTab}
+					onClose={onClose}
+				/>
 
 				{activeTab === "local" && (
 					<>

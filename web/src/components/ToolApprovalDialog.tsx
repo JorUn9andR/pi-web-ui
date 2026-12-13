@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import { FiAlertTriangle, FiCheck, FiCheckCircle, FiEdit3, FiLayers, FiX } from "react-icons/fi";
 import { appSend } from "../app-globals";
@@ -91,6 +91,22 @@ function ApprovalDialog({ approval, onDefer }: ToolApprovalDialogProps & { onDef
 	}, [approval?.id]);
 
 	if (!approval) return null;
+
+	/** 引擎收不回改后的参数时（ACP 只能回 optionId）编辑器就是纯展示：不能给一个按原参数执行的假按钮。 */
+	const editable = approval.argsEditable === true;
+	const paramsBoxStyle: CSSProperties = {
+		width: "100%",
+		fontFamily: "var(--mono, monospace)",
+		fontSize: "var(--fs-12)",
+		lineHeight: 1.5,
+		padding: 10,
+		borderRadius: 6,
+		backgroundColor: "var(--bg-elev, #111827)",
+		color: "var(--text, #f8fafc)",
+		border: parseError ? "1px solid var(--red, #ef4444)" : "1px solid var(--border-subtle, rgba(255,255,255,0.1))",
+		boxSizing: "border-box",
+		resize: "vertical",
+	};
 
 	const handleApprove = (scope?: "once" | "category" | "all") => {
 		appSend({
@@ -286,34 +302,36 @@ function ApprovalDialog({ approval, onDefer }: ToolApprovalDialogProps & { onDef
 							<span style={{ fontSize: "var(--fs-13)", fontWeight: 600, color: "var(--text, #e2e8f0)" }}>
 								{t("toolApprovalParams")}
 							</span>
-							<span style={{ fontSize: "var(--fs-11)", color: "var(--text-dim, #9aa1b4)" }}>
-								{t("toolApprovalEditPlaceholder")}
-							</span>
+							{editable && (
+								<span style={{ fontSize: "var(--fs-11)", color: "var(--text-dim, #9aa1b4)" }}>
+									{t("toolApprovalEditPlaceholder")}
+								</span>
+							)}
 						</div>
-						<textarea
-							rows={8}
-							value={paramsText}
-							onChange={(e) => {
-								setParamsText(e.target.value);
-								if (parseError) setParseError(null);
-							}}
-							style={{
-								width: "100%",
-								fontFamily: "var(--mono, monospace)",
-								fontSize: "var(--fs-12)",
-								lineHeight: 1.5,
-								padding: 10,
-								borderRadius: 6,
-								backgroundColor: "var(--bg-elev, #111827)",
-								color: "var(--text, #f8fafc)",
-								border: parseError
-									? "1px solid var(--red, #ef4444)"
-									: "1px solid var(--border-subtle, rgba(255,255,255,0.1))",
-								boxSizing: "border-box",
-								resize: "vertical",
-							}}
-						/>
-						{parseError && (
+						{editable ? (
+							<textarea
+								rows={8}
+								value={paramsText}
+								onChange={(e) => {
+									setParamsText(e.target.value);
+									if (parseError) setParseError(null);
+								}}
+								style={paramsBoxStyle}
+							/>
+						) : (
+							<pre
+								style={{
+									...paramsBoxStyle,
+									margin: 0,
+									whiteSpace: "pre-wrap",
+									overflowWrap: "anywhere",
+									resize: "none",
+								}}
+							>
+								{paramsText}
+							</pre>
+						)}
+						{editable && parseError && (
 							<div style={{ color: "var(--red, #ef4444)", fontSize: "var(--fs-12)", marginTop: 4 }}>{parseError}</div>
 						)}
 					</div>
@@ -349,23 +367,25 @@ function ApprovalDialog({ approval, onDefer }: ToolApprovalDialogProps & { onDef
 							<FiCheck />
 							{t("toolApprovalApprove")}
 						</button>
-						<button
-							type="button"
-							className="btn btn-primary"
-							style={{
-								display: "inline-flex",
-								alignItems: "center",
-								gap: 6,
-								backgroundColor: "var(--amber, #f59e0b)",
-								borderColor: "var(--amber, #f59e0b)",
-								color: "#000",
-								fontWeight: 600,
-							}}
-							onClick={handleEditAndRun}
-						>
-							<FiEdit3 />
-							{t("toolApprovalEditAndRun")}
-						</button>
+						{editable && (
+							<button
+								type="button"
+								className="btn btn-primary"
+								style={{
+									display: "inline-flex",
+									alignItems: "center",
+									gap: 6,
+									backgroundColor: "var(--amber, #f59e0b)",
+									borderColor: "var(--amber, #f59e0b)",
+									color: "#000",
+									fontWeight: 600,
+								}}
+								onClick={handleEditAndRun}
+							>
+								<FiEdit3 />
+								{t("toolApprovalEditAndRun")}
+							</button>
+						)}
 					</div>
 				</div>
 			</div>

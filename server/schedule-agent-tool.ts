@@ -8,6 +8,7 @@ import {
 	SCHEDULER_MIN_INTERVAL_MS,
 	SchedulerValidationError,
 	type SchedulerStore,
+	type SchedulerTaskInput,
 	type SchedulerTaskView,
 } from "./scheduler-tasks.js";
 import { parseCronSpec } from "./plugin-schedule.js";
@@ -21,6 +22,11 @@ export interface ScheduleToolHost {
 	cwd: () => string;
 	activeConversationId: () => string;
 	botId?: () => string | undefined;
+	/**
+	 * 当前引擎 id（`pi` / `claude-code` / `dsh`…）：任务要记住「谁建的」。
+	 * 不记的后果：在 claude 里建的任务，对话一关就落到 pi 去跑（不同模型/工具/计费）。
+	 */
+	engine?: () => string | undefined;
 	conversationInfo?: (id?: string) => { cwd: string; sessionFile: string } | undefined;
 	/**
 	 * 谁能收到报告。只有「本引擎真能唤醒自己的对话」才能用 `conversation`；否则必须显式声明 `panel`，
@@ -80,10 +86,10 @@ function fmtTime(ms: number | null, lang: ServerLang): string {
 	}
 }
 
-function taskLine(t: SchedulerTaskView, lang: ServerLang): string {
+export function taskLine(t: SchedulerTaskView, lang: ServerLang): string {
 	const when =
 		t.kind === "cron"
-			? `cron ${t.spec}`
+			? `cron ${t.spec}${t.timezone ? ` (${t.timezone})` : ""}`
 			: lang === "zh"
 				? describeIntervalMs(Number(t.spec))
 				: `every ${Math.round(Number(t.spec) / 1000)}s`;
@@ -99,18 +105,35 @@ function taskLine(t: SchedulerTaskView, lang: ServerLang): string {
 				? "启用"
 				: "on";
 	const once = t.oneShot ? (lang === "zh" ? " · 单次" : " · one-shot") : "";
+	const hasAddress = Boolean(String(t.sessionFile ?? "").trim() || t.conversationId);
+	// 标签必须跟投递策略说实话：
+	// - 「每次新建」不投旧地址，说「汇报→原对话」是假话；
+	// - 任务自有对话 vs 用户的对话是两件事（前者失效会重建，后者绝不改绑）；
+	// - 没地址但有自有对话 = 第一次运行会建一条，不是「无头」。
 	const target =
 		t.target === "canvas"
 			? lang === "zh"
 				? ` · 画布→${t.graphId}`
 				: ` · canvas→${t.graphId}`
-			: String(t.sessionFile ?? "").trim() || t.conversationId
+			: t.newConversationPerRun
 				? lang === "zh"
-					? " · 汇报→原对话"
-					: " · reports→its conversation"
-				: lang === "zh"
-					? " · 无头执行"
-					: " · headless";
+					? " · 每次新建对话"
+					: " · new chat per run"
+				: hasAddress
+					? t.ownConversation
+						? lang === "zh"
+							? " · 汇报→任务对话"
+							: " · reports→task's own chat"
+						: lang === "zh"
+							? " · 汇报→原对话"
+							: " · reports→its conversation"
+					: t.ownConversation
+						? lang === "zh"
+							? " · 汇报→新建任务对话"
+							: " · reports→new task chat"
+						: lang === "zh"
+							? " · 无头执行"
+							: " · headless";
 	const last = t.lastRun
 		? lang === "zh"
 			? ` · 上次${t.lastRun.ok ? "成功" : `失败（${t.lastRun.error ?? "未知错误"}）`}`
@@ -119,7 +142,7 @@ function taskLine(t: SchedulerTaskView, lang: ServerLang): string {
 	return `• ${t.id} · ${t.name} · ${when} · ${state}${once}${target} · ${lang === "zh" ? "下次" : "next"} ${fmtTime(t.nextFire, lang)}${last}`;
 }
 
-export const SCHEDULE_ACTIONS = ["create", "list", "cancel"] as const;
+export const SCHEDULE_ACTIONS = ["create", "update", "list", "cancel"] as const;
 
 export type ScheduleAction = (typeof SCHEDULE_ACTIONS)[number];
 
@@ -150,10 +173,10 @@ export function makeScheduleTool(
 		name: SCHEDULE_TOOL_NAME,
 		label: "Manage scheduled tasks",
 		description: panelDelivery
-			? "Schedule persistent headless tasks that fire later or on a cron: each fire runs headless and reports into the background-tasks panel (this engine cannot wake this conversation), or runs an existing canvas graph. Minimum delay 60s."
+			? "Schedule persistent headless tasks that fire later or on a cron: each fire runs headless and reports into the background-tasks panel (this engine cannot wake this conversation), or runs an existing canvas graph. Create, update, list or cancel them by id. Minimum delay 60s."
 			: resumable
-				? "Schedule persistent tasks that fire later or on a cron: a turn in this conversation, or a run of an existing canvas graph. Minimum delay 60s."
-				: "Schedule persistent tasks that fire later or on a cron: a turn in this conversation while it is open (headless if it is closed by then), or a run of an existing canvas graph. Minimum delay 60s.",
+				? "Schedule persistent tasks that fire later or on a cron: a turn in this conversation, or a run of an existing canvas graph. Create, update, list or cancel them by id. Minimum delay 60s."
+				: "Schedule persistent tasks that fire later or on a cron: a turn in this conversation while it is open (headless if it is closed by then), or a run of an existing canvas graph. Create, update, list or cancel them by id. Minimum delay 60s.",
 		promptSnippet: "Create, list, or cancel conversation or canvas schedules",
 		promptGuidelines: [
 			"Use action=create for periodic checks, delayed reminders, and scheduled summaries — never sleep loops (they cannot push messages back)",
@@ -162,13 +185,17 @@ export function makeScheduleTool(
 				: resumable
 					? "Reports are delivered back into the conversation that created the task"
 					: "Reports are delivered back only while that conversation is open; otherwise the fire runs headless",
+			"Use action=update to change an existing task by id (schedule, prompt, label, timezone, materials, recurring, enabled) instead of creating a duplicate",
 			"Use action=list to inspect existing tasks and action=cancel to stop one by id",
+			// 默认规则写在提示里（schema 只留字段名/类型）：模型不需要猜 recurring 的缺省。
+			'A cron spec repeats by default and a delay like "in 30m" fires once; pass recurring to override either way',
 		],
 		parameters: Type.Object({
 			action: Type.Unsafe<ScheduleAction>({
 				type: "string",
 				enum: [...SCHEDULE_ACTIONS],
-				description: "list | cancel(id) | create(schedule,prompt?,graphId?,label?,recurring?)",
+				description:
+					"list | cancel(id) | create(schedule,prompt?,graphId?,label?,recurring?) | update(id,+fields) — cron repeats, a delay fires once",
 			}),
 			schedule: Type.Optional(
 				Type.String({
@@ -182,6 +209,8 @@ export function makeScheduleTool(
 			label: Type.Optional(Type.String()),
 			recurring: Type.Optional(Type.Boolean()),
 			timezone: Type.Optional(Type.String()),
+			/** update: 暂停 / 恢复（不删任务、不清历史）。 */
+			enabled: Type.Optional(Type.Boolean()),
 			id: Type.Optional(Type.String()),
 		}),
 		execute: async (_id, p, signal) => {
@@ -192,8 +221,8 @@ export function makeScheduleTool(
 				return text(
 					pick(
 						getLang(),
-						"schedule 工具缺少 action 参数（可选：create, list, cancel）。",
-						"schedule tool requires an action parameter (one of: create, list, cancel).",
+						"schedule 工具缺少 action 参数（可选：create, update, list, cancel）。",
+						"schedule tool requires an action parameter (one of: create, update, list, cancel).",
 						"sched.action.missing",
 					),
 				);
@@ -227,8 +256,8 @@ export function makeScheduleTool(
 							),
 						);
 					}
-					const isCanvas = p.graphId !== undefined;
 					const graphId = String(p.graphId ?? "").trim();
+					const isCanvas = graphId.length > 0;
 					const prompt = String(p.prompt ?? "").trim();
 					if (!prompt && !isCanvas) {
 						return text(
@@ -273,7 +302,11 @@ export function makeScheduleTool(
 								.slice(0, 1024);
 						}
 					} catch {}
-					const recurring = p.recurring === true;
+					// 一次性还是周期：**由排期形状定默认**，不是一律一次性。
+					// 旧实现 `!recurring` 让「0 9 * * *」这种天然周期的表达式默认成一次性，跑完就自删——
+					// 用户只会看到「每天 9 点的报告只来过一次」。延迟（"in 30m" / "30m"）反过来默认一次性。
+					// 显式 `recurring` 仍然覆盖两边。
+					const recurring = p.recurring === undefined ? parsed.kind === "cron" : p.recurring === true;
 					const botId = host.botId?.()?.trim();
 					let task;
 					try {
@@ -293,6 +326,8 @@ export function makeScheduleTool(
 								sessionFile: bindSessionFile,
 								...(!isCanvas && botId ? { botId } : {}),
 								oneShot: !recurring,
+								// 创建引擎落到任务上：没地址可投时的无头执行就在这个引擎里跑，不偷偷换成 pi。
+								...(String(host.engine?.() ?? "").trim() ? { engine: String(host.engine?.()).trim() } : {}),
 							},
 							source?.sessionFile ? { sessionFile: source.sessionFile, toolCallId: _id } : undefined,
 						);
@@ -310,10 +345,11 @@ export function makeScheduleTool(
 						L === "zh"
 							? `定时任务已创建：${task.id}（${task.name}）`
 							: `Scheduled task created: ${task.id} (${task.name})`;
+					const tzLabel = task.timezone ? (L === "zh" ? `（${task.timezone}）` : ` (${task.timezone})`) : "";
 					const whenLine =
 						L === "zh"
-							? `触发：${parsed.kind === "cron" ? `cron ${parsed.spec}` : describeIntervalMs(Number(parsed.spec))}，下次 ${fmtTime(next, L)}${recurring ? "（周期）" : "（单次，触发后自动删除）"}`
-							: `Fires: ${parsed.kind === "cron" ? `cron ${parsed.spec}` : `every ${Math.round(Number(parsed.spec) / 1000)}s`}, next ${fmtTime(next, L)}${recurring ? " (recurring)" : " (one-shot, auto-deleted after firing)"}`;
+							? `触发：${parsed.kind === "cron" ? `cron ${parsed.spec}${tzLabel}` : describeIntervalMs(Number(parsed.spec))}，下次 ${fmtTime(next, L)}${recurring ? "（周期）" : "（单次，触发后自动删除）"}`
+							: `Fires: ${parsed.kind === "cron" ? `cron ${parsed.spec}${tzLabel}` : `every ${Math.round(Number(parsed.spec) / 1000)}s`}, next ${fmtTime(next, L)}${recurring ? " (recurring)" : " (one-shot, auto-deleted after firing)"}`;
 					const targetLine = isCanvas
 						? L === "zh"
 							? `目标：画布 ${graphId}；${prompt ? "使用提供的触发指令" : "使用图自带输入"}，模型由画布节点配置。`
@@ -338,6 +374,79 @@ export function makeScheduleTool(
 							? `取消：schedule(action="cancel", id="${task.id}")，或后台任务面板手动取消；查看：schedule(action="list")。`
 							: `Cancel: schedule(action="cancel", id="${task.id}"), or from the background-tasks panel; inspect: schedule(action="list").`;
 					return text(`${head}\n${whenLine}\n${targetLine}\n${tail}`, { task });
+				}
+				case "update": {
+					const L = getLang();
+					const id = String(p.id ?? "").trim();
+					if (!id) {
+						return text(
+							pick(
+								getLang(),
+								'要更新哪个任务？给 id（先 schedule(action="list") 查）。',
+								'Which task? Give its id (see schedule(action="list") first).',
+								"sched.update.empty.id",
+							),
+						);
+					}
+					if (!store.list().some((t) => t.id === id)) {
+						return text(
+							pick(
+								getLang(),
+								`没有 id=${id} 的任务（可能已触发自删或被删过，用 schedule(action="list") 看现有的）。`,
+								`No task id=${id} (it may have fired-and-deleted or been removed; see schedule(action="list")).`,
+								"sched.update.not.found",
+								{ id },
+							),
+						);
+					}
+					// 只改调用方真的给了的字段（服务端是 patch：省略 = 不改，`""` / `[]` = 清空）。
+					const patch: SchedulerTaskInput = { id };
+					if (p.schedule !== undefined) {
+						let parsed: ParsedSchedule;
+						try {
+							parsed = parseScheduleSpec(p.schedule);
+						} catch (err) {
+							const errorMsg = (err as Error).message;
+							return text(
+								pick(
+									getLang(),
+									`时间写法非法：${String(p.schedule ?? "")}（要 5 字段 cron 如 "0 9 * * *" 或相对时间如 "in 30m"）：${errorMsg}`,
+									`Invalid schedule: ${String(p.schedule ?? "")} (want 5-field cron like "0 9 * * *" or a delay like "in 30m"): ${errorMsg}`,
+									"sched.task.bad.schedule",
+									{ schedule: String(p.schedule ?? ""), error: errorMsg },
+								),
+							);
+						}
+						patch.kind = parsed.kind;
+						patch.spec = parsed.spec;
+					}
+					if (p.prompt !== undefined) patch.prompt = String(p.prompt);
+					if (typeof p.label === "string" && p.label.trim()) patch.name = p.label.trim().slice(0, 80);
+					if (typeof p.timezone === "string") patch.timezone = p.timezone.trim();
+					if (Array.isArray(p.materials)) patch.materials = p.materials;
+					if (p.recurring !== undefined) patch.oneShot = p.recurring !== true;
+					if (p.enabled !== undefined) patch.enabled = p.enabled === true;
+					if (Object.keys(patch).length === 1) {
+						return text(
+							pick(
+								getLang(),
+								"没有要改的字段：update 至少给 schedule / prompt / label / timezone / materials / recurring / enabled 之一。",
+								"Nothing to change: pass at least one of schedule / prompt / label / timezone / materials / recurring / enabled.",
+								"sched.update.empty.patch",
+							),
+						);
+					}
+					try {
+						signal?.throwIfAborted();
+						await store.upsert(patch);
+					} catch (err) {
+						signal?.throwIfAborted();
+						if (err instanceof SchedulerValidationError) return text(L === "zh" ? err.messageZh : err.messageEn);
+						return text(String((err as Error)?.message ?? err));
+					}
+					const view = store.list().find((t) => t.id === id);
+					const head = L === "zh" ? `定时任务已更新：${id}` : `Scheduled task updated: ${id}`;
+					return text(`${head}\n${view ? taskLine(view, L) : ""}`, { task: view });
 				}
 				case "list": {
 					const L = getLang();

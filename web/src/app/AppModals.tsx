@@ -309,6 +309,7 @@ export function AppModals({
 				<Suspense fallback={null}>
 					<SettingsModal
 						chat={chat}
+						models={chat.models}
 						terminal={terminal}
 						initialSection={settingsInitialSection}
 						onSwitchToTerminal={() => {
@@ -344,6 +345,7 @@ export function AppModals({
 				<Suspense fallback={null}>
 					<BgTasksModal
 						servers={chat.bgServers}
+						clientId={getClientId()}
 						tasks={bgTasks.tasks}
 						onClearFinished={bgTasks.clearFinished}
 						onClearTask={bgTasks.clearTask}

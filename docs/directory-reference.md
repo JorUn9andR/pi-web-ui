@@ -33,7 +33,7 @@ pi-web-ui/
 │   ├── hub-upgrade-release-test.mjs  # Hub 发布包升级验收（CI hub-upgrade.yml 在跑）
 │   └── scratch/                # 一次性调试脚本（gitignore，不入库）
 │                                # 旧的 tests/*-test.mjs + run-smoke.mjs 已整体移出仓库，留档在 D:\pi-web-ui-local\tests-legacy\
-├── scripts/check-protocol-sync.mjs  # 守护 packages/keel 协议真源、server/web 两层 type-only shim 与协议版本纪律
+├── scripts/check-protocol-sync.mjs  # 守护 server/core/runtime 协议真源、server/web 两层 type-only shim 与协议版本纪律
 ├── scripts/bench-remote-scan.mjs # SFTP 远程扫描基准（mock SSH 宽树：层级 × 每层目录数）
 ├── scripts/make-light-theme.mjs # 主题生成器（从 styles.css 的 :root 变量清单生成纯调色板）
 ├── scripts/build-desktop-runtime.mjs  # 双层模型 P1：打 core tar.zst + 写 runtime-<p>-<a>.json + ed25519 签名（--keygen 出密钥）
@@ -43,7 +43,7 @@ pi-web-ui/
 ├── .github/workflows/release-notes.yml   # tag 推送 → 按 CHANGELOG 建/更新 GitHub Release
 ├── .github/workflows/desktop-release.yml  # tag 推送 → windows-latest 出 NSIS 安装包并附到 Release（签名以后加这里）
 ├── extensions/                 # pi 扩展：webui.ts（/webui 命令启动本机服务并打开浏览器）
-├── plugins/                    # 官方插件（webmail / db-client / vscode-editor / sftp / demo-mailbox / mermaid / run-trace / legado-web / wechat-ilink / image-toolkit / notes / live-preview / voice-input / desktop-use / pm2-manager，各自的 README.md 见其目录；page-picker/extension 是**浏览器扩展**，不是 pi-web-ui 插件）
+├── plugins/                    # 官方插件（webmail / db-client / vscode-editor / sftp / demo-mailbox / run-trace / legado-web / wechat-ilink / image-toolkit / notes / live-preview / voice-input / desktop-use / pm2-manager，各自的 README.md 见其目录；page-picker/extension 是**浏览器扩展**，不是 pi-web-ui 插件）
 │   └── catalog.json            # ★ 插件市场内置列表（随包发布；只收本仓库自带的 plugins/<id>，第三方插件走社区清单仓库）
 ├── dev/                        # 本地开发辅助（notice/search 预览等，不入 npm 包）
 ├── Dockerfile / docker-compose.yml
@@ -69,8 +69,12 @@ shared/
 
 ```
 server/
+├── core/                   # 独立模块区（原 packages/，已退役）：三棵自包含子树，可整体删除
+│   ├── contracts/          # 跨树薄契约：类型 + 文案，零 IO；引擎/前端/宿主都依赖它
+│   ├── conversation/       # 对话内核：端口与适配器、归档双表示、conformance kit（零宿主依赖）
+│   └── runtime/            # 产品运行时（原 packages/keel）：contracts ← kernel ← domains ← adapters ← app
 ├── index.ts                # 入口：express 静态 + /ws 端点、消息分发、心跳、优雅停机
-├── protocol.ts             # ★ 唯一事实源：wire 协议类型（client↔server 消息；画布那一大块在 packages/keel/src/protocol-canvas.ts，这里只 type-only 再导出）
+├── protocol.ts             # ★ 唯一事实源：wire 协议类型（client↔server 消息；画布那一大块在 server/core/runtime/protocol-canvas.ts，这里只 type-only 再导出）
 ├── protocol-version.ts     # wire 协议版本（新旧端互斥时顶掉旧 tab）
 ├── stt-service.ts          # ★ STT 引擎注册表：插件注册/注销、按引擎串行、音频与结果限额、取消
 ├── agent-service.ts        # 核心：ClientSession（每客户端一个会话组，可并行多个对话）+ AgentService
@@ -86,16 +90,17 @@ server/
 ├── async-utils.ts          # sleep（定时器不 unref，避免收尾路径被提前退出截断）
 ├── client-state.ts         # ClientStateStore：<dataDir>/client-state.json 持久化
 ├── uploads.ts              # 文件对话上传 + 保留期清理
-├── bg-servers.ts           # 后台任务跟踪（bash 前后端口快照 diff + 存活刷新 + 闲置超阈值自动清理/📌钉住）
+├── bg-servers.ts           # 后台任务跟踪（bash 前后端口快照 diff + 存活刷新 + 闲置超阈值自动清理/📌钉住 + resolveCleanupThresholdMs 阈值单源）
+├── background-panel.ts     # ★ 后台任务面板装配单源：job 行（background-task-service）+ 插件行，两条引擎路径共用
 ├── bg-tasks/               # ★ 后台任务注册表（改造自 pi-background-tasks 的 shell 机件；目录单源 <dataDir>/bg-tasks）
 │   ├── types.ts            # 状态词表 / 启动规格 / 快照（与 web 侧 bg-task-* 同一套词）
 │   ├── shell.ts            # 启动目标解析：Windows 优先真 Git Bash，POSIX 用 bash/sh
 │   ├── durable.ts          # 落盘：metadata 走 versioned-doc，输出按字节窗口读（不切坏 UTF-8）
 │   ├── registry.ts         # BgTaskRegistry：起停 / 硬超时 / 空闲看门狗 / 终态保留 / 重启对账
-│   ├── host.ts             # 宿主单例 + bgTasksDir(dataDir) 目录单源
+│   ├── host.ts             # 宿主单例（按 dataDir 一份）+ bgTasksDir(dataDir) 目录单源
 │   ├── port.ts             # 调用面（旧 JobRegistry 形状）+ JOB_TASK_PREFIX 转出
 │   ├── client.ts           # ClientJobs：共享注册表上的按客户端视图（隔离靠 clientId，不靠实例边界）
-│   └── index.ts            # 对外入口 + CompatJobRegistry（旧 JobRegistry 形状的兼容壳）
+│   └── index.ts            # 对外入口（快照/规格/注册表/宿主单例/工具面的导出面）
 ├── settings-service.ts     # 设置面板状态机
 ├── preset-share.ts         # ★ 设置预设的导入/导出/分享/社区目录（交换格式 pi-web-ui-preset v1：白名单净化、SSRF 收口、gh issue 回落预填网页、index.json 目录 5 分钟缓存；编排走 PresetSharePort，见 docs/preset-sharing.md）
 ├── preset-fields.ts        # 预设可携带的字段清单 + 分组（零依赖，前后端共用；编译期守卫对齐 ClientSettings 全集）
@@ -107,7 +112,7 @@ server/
 ├── tool-bridge-host.ts     # Universal 与 DSH 共用的 keel 宿主工具构造器（terminal、浏览器、present_files、skill、lsp、patch、schedule 等）
 ├── tool-approval.ts        # 人机协同拦截与改写执行（HITL：Edit & Run），门禁在 ClientSession.askApproval
 ├── approval-rules.ts       # ★ 审批规则库与匹配引擎（ApprovalRulesStore：<dataDir>/approval-rules.json，多工具/多字段/多模式规则；ask/deny/allow 三种动作；纯函数评估）
-├── compact-context-tool.ts # ★ 主动压缩上下文工具（compact_context）：模型自己写压缩正文（必填 summary，长度/分节门禁），回合后生效，不再另发摘要请求
+├── compact-context-tool.ts # ★ 主动压缩上下文工具（compact_context）：模型自己写压缩正文（必填 summary，长度/分节门禁），工具结果带 terminate → 本轮就地结束、立即压缩并自动续接，不再另发摘要请求
 ├── compaction-markers.ts   # 压缩 transcript 标记 + 修复（issue #235）
 ├── context-budget.ts       # 多级分层上下文预算裁剪（触发 LLM 全文摘要之前的梯度裁剪）
 ├── context-recovery.ts     # ★ 压缩后可寻址句柄：给 summary 追加 <context-recovery>（转录路径 + 折叠用户轮次逐字/行号），模型用 grep/read 定点回读原文
@@ -130,16 +135,21 @@ server/
 ├── lsp-tool.ts             # 导出给 AI 的原生 LSP 语言服务器工具
 ├── plan-manager.ts         # 结构化任务计划看板与步骤状态机（Plan Mode / Step State Machine）
 ├── schedule-agent-tool.ts  # 把内置调度器暴露给 Agent（issue #193）
-├── scheduler-tasks.ts      # 内置定时任务调度（issue #184）：任务 CRUD + cron/间隔触发 + 无头执行
+├── scheduler-tasks.ts      # ★ 内置定时任务状态机 + 公开 barrel（issue #184 / #1180）：何时触发、跑到哪、下一轮什么时候来
+├── scheduler-model.ts      # 定时任务领域模型（纯函数、无 IO）：类型 / 校验归一 / 槽位数学 / 等待预算
+├── scheduler-persistence.ts # 定时任务持久化：SQLite 表结构 / 老库补列 / 老 JSON 迁移 / 行合并（编辑是 patch）
+├── scheduler-notices.ts    # 定时任务用户可见文案单源：顺延 / 预算到点 / 已投递 / 已完成 / 结果未知
 ├── scheduler-delivery.ts   # 定时任务报告投递策略（#959）：按转录寻址、投不进就退后台且绑定不改（一个地址、一道门、回执如实）
+├── scheduler-executor.ts   # 定时任务执行器（组合根）：持有者路由 → 投递策略 → 回执补录 → 通知中心（引导文件不再内联四层回落）
+├── scheduler-run-scope.ts  # 单次执行的收尾 scope（Cordis `Scope`）：预算=请求停止（不伪造终点）、槽位跟着工作结束、收尾只有 `dispose()` 一个出口
 ├── tool-info.ts            # 工具定义说明（工具卡右键 → 显示工具详细信息）：按名现取 SDK / DSH 运行时的工具定义 → `tool_info`（定义是大对象，不进快照；DSH 拿不到时回 `unsupported`）
 ├── tool-prompt-overrides.ts # 逐工具文案覆盖（设置→工具区「编辑文案」）：归一化 + 给会话 _toolRegistry 打 description/snippet/guidelines 补丁（出厂定义永不动，可复原）
 ├── load-tools-tool.ts      # 工具延迟加载入口（load_tools）：目录（名字 + 一行摘要）在系统提示词里，模型按需把参数 schema 拉进本对话
 ├── tool-prompts.ts         # bash / edit 工具模型可见文案（description/snippet/guidelines/参数 schema）的唯一事实源（多条执行路径共用）
 ├── subagents.ts            # 第一方子代理：唯一的 conversation 工具（spawn/get_result/steer/list/stop/templates/wait_all/handoff）+ 运行态快照
-├── subagent-notices.ts     # ★ 子代理完成通知单源（在 packages/keel/src）：渲染 / 400ms 合并 / 限速顺延有界 / 提交点在后 / shouldAutoNotify（pi 与通用引擎共用）
-├── subagent-settlement.ts   # ★ 子代理终态收口单源（在 packages/keel/src/app）：注册表幂等 → 账本首个终态胜出 → 一 run 一条通知；complete / 回合结束 / stop / 派发失败都走它
-├── delegation-brief.ts     # ★ 派单 brief 单源（在 packages/keel/src）：六段归一化 / 准入校验 / 提示词渲染，conversation 的 spawn 走 `brief` 参数
+├── subagent-notices.ts     # ★ 子代理完成通知单源（在 server/core/runtime）：渲染 / 400ms 合并 / 限速顺延有界 / 提交点在后 / shouldAutoNotify（pi 与通用引擎共用）
+├── subagent-settlement.ts   # ★ 子代理终态收口单源（在 server/core/runtime/app）：注册表幂等 → 账本首个终态胜出 → 一 run 一条通知；complete / 回合结束 / stop / 派发失败都走它
+├── delegation-brief.ts     # ★ 派单 brief 单源（在 server/core/runtime）：六段归一化 / 准入校验 / 提示词渲染，conversation 的 spawn 走 `brief` 参数
 ├── subagent-spawn-request.ts # ★ 一次 spawn 请求的归一化与准入（单发 / tasks[] 扇出共用；brief 只服务单发且必须点名模板）
 ├── subagent-templates.ts   # 子代理模板库（全局 <dataDir>/subagent-templates.json；白名单语义；可选模型/思考强度，空=跟随主对话；enabled=false 对 AI 不可见）
 ├── subagent-templates-hant.ts # 内置子代理模板的繁中（台湾用语）文案；zh-TW/zh-HK/zh-Hant 共用，仅作展示/取用视图，不回写库
@@ -155,6 +165,7 @@ server/
 ├── managed.ts              # 外部托管实例（自更新：顶栏更新徽标 + 面板）
 ├── attachments.ts          # 附件构建（路径/行范围引用 + imageData/fileData + 视觉桥；内容不注入）
 ├── attachment-store.ts     # 基于 SHA-256 内容寻址（CAS）的附件存储
+├── attachment-upload-route.ts # POST /api/attachment：待发附件进 CAS（草稿只存 hash 引用）
 ├── file-archives.ts        # 见文件头注释
 ├── file-transfer-routes.ts # 见文件头注释
 ├── office-parse.ts         # Office 文档纯文本提取（docx / xlsx，供预览与附件走 file_content 用）
@@ -258,9 +269,10 @@ web/src/
 ├── context-menu-state.ts # ★ 通用右键菜单状态（contextmenu.* 槽位的 open/close + 定位/禁用/键盘导航纯函数，有单测）
 ├── use-floating-panel.ts # ★ 浮层统一 Hook（scroll/resize 只重算锚点；mousedown/Escape 才关）
 ├── composer-bridge.ts  # ★ 输入框注入桥：宿主（扩展/插件）把内容塞进输入框草稿的模块级 sink 注册点，有单测
+├── transcript-viewport.ts # ★ 输入框 ↔ 消息区视口桥：输入框量完身高只调 `noteComposerResize()`，正文跟不跟由消息区按贴底状态定（issue #1152）
 ├── composer-gate.ts    # ★ 发送闸门：`hasSendableContent` / `sendBlockedReason` / `attachmentKey`——「这份草稿为什么发不出去」的唯一判定点（模式×材料×能力），`canSubmit` 与提交分支共用，有单测
-├── composer-draft.ts   # 草稿合并/去重 + advanceComposerSession（附件跟会话走）纯函数，有单测
-├── use-composer-session.ts # 输入框会话绑定 Hook
+├── composer-draft.ts   # 草稿纯函数：合并/去重、引用剥离（toDraftAttachments）、恢复选择（selectDraftToRestore），有单测
+├── upload-attachment.ts # 待发附件进内容寻址库（POST /api/attachment），草稿只存 hash 引用
 ├── caret-visual-line.ts # ★ 输入框光标的首/末视觉行判定（镜像 div 量 offsetTop），供 ↑/↓ 翻输入历史用，有单测 + 真浏览器回归
 ├── prompt-history.ts   # 输入历史（↑/↓）存储
 ├── message-delta.ts    # message_delta 增量 patch 纯函数，有单测
@@ -285,7 +297,8 @@ web/src/
 ├── question-attachments.ts # 问卷附件 chips
 ├── plugin-host.ts      # 插件宿主桥（window.__piWebUiHost，宿主 API 时序）
 ├── plugin-loader.ts    # 插件 client bundle 加载（含 view:false 懒加载 / preload 预加载）
-├── plugin-fence.ts     # fenced-code 渲染插件匹配
+├── plugin-fence.ts     # fenced-code 渲染插件匹配（宿主内建语言 mermaid 不接受插件认领）
+├── mermaid-render.ts   # 内置 mermaid 引擎装配：懒加载 + 主题变量解析 + 串行渲染
 ├── plugin-file-handlers.ts # 插件文件处理器
 ├── plugin-logs.ts      # 插件日志视图数据
 ├── plugin-phase.ts     # 插件生命周期阶段
@@ -385,4 +398,5 @@ web/src/
 | `BannerContainer.tsx`                                                                     | 公告条容器（配 banner-notice.ts）                                                                                                                                                                                                                    |
 | `NotifyToggle.tsx`                                                                        | 声音/通知开关（含隐藏的通知诊断面板 `SHOW_NOTIFY_TEST_PANEL`）                                                                                                                                                                                       |
 | `Markdown.tsx` / `Dropdown.tsx` / `copy-button.tsx` / `HintTip.tsx` / `SoundSettings.tsx` | 通用件（HintTip：`?` 悬浮提示 portal 顶层渲染）                                                                                                                                                                                                      |
-| `mermaid.ts` / `scroll-classify.ts`                                                       | 非组件辅助（mermaid 渲染 / 滚动分类，与组件同目录存放）                                                                                                                                                                                              |
+| `mermaid.ts` / `scroll-classify.ts`                                                       | 非组件辅助（mermaid 围栏判定与取景数学 / 滚动分类，与组件同目录存放）                                                                                                                                                                                |
+| `MermaidBlock.tsx`                                                                        | 内置 mermaid 图表：渲染态 / 源码回退 + 可平移缩放的行内预览器（全屏复用 `Modal`）                                                                                                                                                                    |

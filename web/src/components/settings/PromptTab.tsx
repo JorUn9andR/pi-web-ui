@@ -553,23 +553,26 @@ export function PromptTab({
 				<button
 					type="button"
 					className={`prompt-d-nav-btn${activeTab === "sources" ? " active" : ""}`}
+					title={t("promptAssemblyLabel")}
 					onClick={() => setActiveTab("sources")}
 				>
-					{t("promptAssemblyLabel")}
+					{t("promptNavMain")}
 				</button>
 				<button
 					type="button"
 					className={`prompt-d-nav-btn${activeTab === "files" ? " active" : ""}`}
+					title={t("globalPromptFilesTitle")}
 					onClick={() => setActiveTab("files")}
 				>
-					{t("globalPromptFilesTitle")}
+					{t("promptNavGlobal")}
 				</button>
 				<button
 					type="button"
 					className={`prompt-d-nav-btn${activeTab === "modes" ? " active" : ""}`}
+					title={`${t("scmCommitMsgSettingsTitle")} / ${t("planModePromptSettingsTitle")}`}
 					onClick={() => setActiveTab("modes")}
 				>
-					{t("scmCommitMsgSettingsTitle")} / {t("planModePromptSettingsTitle")}
+					{t("promptNavOther")}
 				</button>
 				<span className="prompt-d-nav-spacer" />
 				{promptTemplates.length > 0 && (

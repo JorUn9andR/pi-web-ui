@@ -1,10 +1,18 @@
+import { existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { runProcess } from "../run-process.js";
 import type { EmbeddingProvider } from "./types.js";
 
 /**
- * 向量化（Embedding）提供器。
- * 默认支持任意 OpenAI `/v1/embeddings` 兼容接口（OpenAI / Ollama / vLLM / OneAPI）。
- * 未配置时返回 null，索引层自动降级为纯 FTS5 全文检索，不阻塞记忆读写。
+ * 向量化（Embedding）提供器：
+ * 1. OpenAI `/v1/embeddings` 兼容接口（OpenAI / Ollama / vLLM / OneAPI）
+ * 2. 可选本地轻量模型（`@huggingface/transformers` + ONNX，默认不安装不下载，仅用户显式启用时按需安装到 `<dataDir>/memory/.runtime`）
  */
+
+export const DEFAULT_LOCAL_EMBED_MODEL = "Xenova/bge-small-zh-v1.5";
 
 export interface OpenAiEmbeddingOptions {
 	baseUrl: string;
@@ -12,6 +20,12 @@ export interface OpenAiEmbeddingOptions {
 	model: string;
 	timeoutMs?: number;
 	batchSize?: number;
+}
+
+export interface LocalEmbeddingOptions {
+	dataDir: string;
+	model?: string;
+	hfMirror?: boolean;
 }
 
 export function l2Normalize(vec: ArrayLike<number>): Float32Array {
@@ -73,6 +87,124 @@ export function createOpenAiEmbeddingProvider(opts: OpenAiEmbeddingOptions): Emb
 				}
 			}
 			return results;
+		},
+	};
+}
+
+export function localEmbeddingRuntimeDir(dataDir: string): string {
+	return join(resolve(dataDir), "memory", ".runtime");
+}
+
+export function localEmbeddingModelsDir(dataDir: string): string {
+	return join(resolve(dataDir), "memory", ".models");
+}
+
+function resolveTransformersEntry(dataDir: string): string | null {
+	const runtimeDir = localEmbeddingRuntimeDir(dataDir);
+	const runtimePkg = join(runtimeDir, "node_modules", "@huggingface", "transformers", "package.json");
+	if (existsSync(runtimePkg)) {
+		const req = createRequire(runtimePkg);
+		return req.resolve("@huggingface/transformers");
+	}
+	try {
+		const req = createRequire(import.meta.url);
+		return req.resolve("@huggingface/transformers");
+	} catch {
+		return null;
+	}
+}
+
+export function isLocalEmbeddingRuntimeReady(dataDir: string): boolean {
+	return resolveTransformersEntry(dataDir) !== null;
+}
+
+/**
+ * 仅在用户显式点击启用本地模型时调用，将 `@huggingface/transformers` 安装到 `<dataDir>/memory/.runtime`。
+ */
+export async function installLocalEmbeddingRuntime(dataDir: string): Promise<void> {
+	if (isLocalEmbeddingRuntimeReady(dataDir)) return;
+	const runtimeDir = localEmbeddingRuntimeDir(dataDir);
+	await mkdir(runtimeDir, { recursive: true });
+	const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+	// 走子进程出口一（npm 安装是慢命令：等 close、收输出、Windows 上不弹黑窗），
+	// 不再自己 spawn 一遍 stdio/信号收集；stderr 尾部仍原样带进错误信息。
+	const res = await runProcess({
+		cmd: npmCmd,
+		args: ["install", "--no-save", "--no-audit", "--no-fund", "--prefix", runtimeDir, "@huggingface/transformers"],
+		maxBytes: 64 * 1024,
+	});
+	if (res.spawnError) throw new Error(`npm install @huggingface/transformers failed: ${res.spawnError}`);
+	if (res.code !== 0)
+		throw new Error(`npm install @huggingface/transformers failed (${res.code}): ${res.stderr.slice(-400)}`);
+}
+
+type FeatureExtractionPipeline = (
+	texts: string[],
+	options: { pooling: "mean"; normalize: boolean },
+) => Promise<{ tolist?: () => number[][]; data?: Float32Array; dims?: number[] }>;
+
+const pipelineCache = new Map<string, Promise<FeatureExtractionPipeline>>();
+
+export function createLocalTransformersEmbeddingProvider(opts: LocalEmbeddingOptions): EmbeddingProvider {
+	const model = (opts.model ?? "").trim() || DEFAULT_LOCAL_EMBED_MODEL;
+	const cacheKey = `${resolve(opts.dataDir)}::${model}::${opts.hfMirror ? "mirror" : "hf"}`;
+
+	const getExtractor = (): Promise<FeatureExtractionPipeline> => {
+		const cached = pipelineCache.get(cacheKey);
+		if (cached) return cached;
+
+		const loading = (async () => {
+			const entry = resolveTransformersEntry(opts.dataDir);
+			if (!entry) {
+				throw new Error("Local embedding runtime is not installed yet. Install it from Settings first.");
+			}
+			const mod = (await import(pathToFileURL(entry).href)) as {
+				env?: {
+					cacheDir?: string;
+					allowLocalModels?: boolean;
+					remoteHost?: string;
+				};
+				pipeline?: (task: string, modelId: string, cfg?: Record<string, unknown>) => Promise<FeatureExtractionPipeline>;
+			};
+			if (!mod.pipeline) throw new Error("Invalid @huggingface/transformers module");
+			if (mod.env) {
+				const modelsDir = localEmbeddingModelsDir(opts.dataDir);
+				await mkdir(modelsDir, { recursive: true });
+				mod.env.cacheDir = modelsDir;
+				mod.env.allowLocalModels = true;
+				if (opts.hfMirror !== false) {
+					mod.env.remoteHost = "https://hf-mirror.com/";
+				}
+			}
+			return await mod.pipeline("feature-extraction", model, { dtype: "q8" });
+		})().catch((err) => {
+			pipelineCache.delete(cacheKey);
+			throw err;
+		});
+
+		pipelineCache.set(cacheKey, loading);
+		return loading;
+	};
+
+	return {
+		id: "local-transformers",
+		model,
+		async embed(texts: readonly string[]): Promise<Float32Array[]> {
+			if (texts.length === 0) return [];
+			const extractor = await getExtractor();
+			const out = await extractor([...texts], { pooling: "mean", normalize: true });
+			if (typeof out.tolist === "function") {
+				return out.tolist().map((row) => l2Normalize(row));
+			}
+			if (out.data && Array.isArray(out.dims) && out.dims.length === 2) {
+				const [rows, cols] = out.dims;
+				const list: Float32Array[] = [];
+				for (let r = 0; r < rows; r++) {
+					list.push(l2Normalize(out.data.subarray(r * cols, (r + 1) * cols)));
+				}
+				return list;
+			}
+			throw new Error("Unexpected embedding tensor output from local model");
 		},
 	};
 }

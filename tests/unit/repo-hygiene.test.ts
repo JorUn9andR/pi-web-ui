@@ -47,11 +47,12 @@ const ROOT_ALLOWLIST = new Set([
 	"dev",
 	"docs",
 	"extensions",
+	// keel-engine：基于 @earendil-works/pi-ai 自研的独立 Agent 引擎核心（与现有 pi 引擎隔离）
+	"keel-engine",
 	"launcher",
 	"locales",
 	"mobile",
 	"native",
-	"packages",
 	"pipelines",
 	"plugin-registry",
 	"plugin-sdk",

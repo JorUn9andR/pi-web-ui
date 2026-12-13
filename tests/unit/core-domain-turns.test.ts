@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ConversationId } from "../../packages/keel/src/contracts/ids.js";
-import type { ClockPort } from "../../packages/keel/src/contracts/ports.js";
-import type { TurnCapableSession, TurnEvents, TurnOutcome } from "../../packages/keel/src/contracts/session.js";
-import { feedSteer, feedTurn } from "../../packages/keel/src/domains/turns/feed.js";
-import { TurnRejectedError, TurnRunner } from "../../packages/keel/src/domains/turns/index.js";
-import { Conversation } from "../../packages/keel/src/kernel/conversation/index.js";
+import type { ConversationId } from "../../server/core/runtime/contracts/ids.js";
+import type { ClockPort } from "../../server/core/runtime/contracts/ports.js";
+import type { TurnCapableSession, TurnEvents, TurnOutcome } from "../../server/core/runtime/contracts/session.js";
+import { feedSteer, feedTurn } from "../../server/core/runtime/domains/turns/feed.js";
+import { TurnRejectedError, TurnRunner } from "../../server/core/runtime/domains/turns/index.js";
+import { Conversation } from "../../server/core/runtime/kernel/conversation/index.js";
 import { guardSession, isRetiredSession, promptSession, SessionRetiredError } from "../../server/session-turns.js";
 
-vi.mock("../../packages/keel/src/domains/turns/feed.js", () => ({ feedSteer: vi.fn(), feedTurn: vi.fn() }));
+vi.mock("../../server/core/runtime/domains/turns/feed.js", () => ({ feedSteer: vi.fn(), feedTurn: vi.fn() }));
 
 const feedTurnMock = vi.mocked(feedTurn);
 const feedSteerMock = vi.mocked(feedSteer);
@@ -36,6 +36,7 @@ interface SettledEvent {
 	conversationId: ConversationId;
 	outcome: TurnOutcome;
 	at: number;
+	error?: unknown;
 }
 
 function recordingEvents() {
@@ -43,7 +44,7 @@ function recordingEvents() {
 	const settled: SettledEvent[] = [];
 	const events: TurnEvents = {
 		onStreamingChanged: (conversationId, value, at) => streaming.push({ conversationId, streaming: value, at }),
-		onTurnSettled: (conversationId, outcome, at) => settled.push({ conversationId, outcome, at }),
+		onTurnSettled: (conversationId, outcome, at, error) => settled.push({ conversationId, outcome, at, error }),
 	};
 	return { events, streaming, settled };
 }
@@ -139,7 +140,7 @@ describe("turn-runner · 正常回合", () => {
 		await expect(runner.start(makeConversation(), makeSession(), "hi")).resolves.toBe("done");
 	});
 
-	it("准备期间 SDK 把输入并入另一轮时不结算别人正在跑的回合", async () => {
+	it("准备期间 SDK 把输入并入另一轮：不结算别人的回合，但把我们置的相位还回去", async () => {
 		const { events, settled } = recordingEvents();
 		const runner = makeRunner(new FakeClock(), events);
 		const conv = makeConversation();
@@ -147,9 +148,68 @@ describe("turn-runner · 正常回合", () => {
 
 		await expect(runner.start(conv, makeSession(), "补充", { deliverAs: "steer" })).resolves.toBe("done");
 
-		expect(conv.phase).toBe("running");
-		expect(runner.isStreaming("c1")).toBe(true);
+		// 这一轮不归我们（不报 settle），但 `beginTurn` 置的相位必须还回去：
+		// 留着就是永久的 running（`whenIdle` 再无出口，此后一切入站只能 steer）。
 		expect(settled).toEqual([]);
+		expect(conv.phase).toBe("idle");
+		expect(runner.isStreaming("c1")).toBe(false);
+	});
+});
+
+describe("turn-runner · 中止的一轮（插话 / 停止）", () => {
+	it("SDK 报 agent_settled{aborted} 时收口为 aborted，不当成 done", async () => {
+		const { events, settled } = recordingEvents();
+		const runner = makeRunner(new FakeClock(), events);
+		const conv = makeConversation();
+		feedTurnMock.mockImplementation(async () => {
+			// SDK 在被中止时 prompt() 仍是正常 resolve：唯一的事实是收尾事件里的 aborted。
+			runner.trackToolEvent("c1", { type: "agent_settled", aborted: true });
+		});
+
+		await expect(runner.start(conv, makeSession(), "继续写")).resolves.toBe("aborted");
+
+		expect(settled).toEqual([{ conversationId: "c1", outcome: "aborted", at: 1_000, error: undefined }]);
+		expect(conv.phase).toBe("idle");
+		expect(runner.isStreaming("c1")).toBe(false);
+	});
+
+	it("中止标记只跟那一轮走：下一轮开跑即清，正常结束仍是 done", async () => {
+		const { events, settled } = recordingEvents();
+		const runner = makeRunner(new FakeClock(), events);
+		const conv = makeConversation();
+		feedTurnMock.mockImplementationOnce(async () => {
+			runner.trackToolEvent("c1", { type: "agent_settled", aborted: true });
+		});
+
+		await expect(runner.start(conv, makeSession(), "第一段")).resolves.toBe("aborted");
+		await expect(runner.start(conv, makeSession(), "接着写")).resolves.toBe("done");
+
+		expect(settled.map((event) => event.outcome)).toEqual(["aborted", "done"]);
+	});
+
+	it("失败仍算失败（不会被中止标记冲掉），错误原文随事件出去", async () => {
+		const { events, settled } = recordingEvents();
+		const runner = makeRunner(new FakeClock(), events);
+		const boom = new Error("boom");
+		feedTurnMock.mockImplementation(async () => {
+			runner.trackToolEvent("c1", { type: "agent_settled", aborted: true });
+			throw boom;
+		});
+
+		await expect(runner.start(makeConversation(), makeSession(), "hi")).rejects.toBe(boom);
+		expect(settled).toEqual([{ conversationId: "c1", outcome: "failed", at: 1_000, error: boom }]);
+	});
+
+	it("结构化一轮（startCustom）同样受中止判据管", async () => {
+		const { events, settled } = recordingEvents();
+		const runner = makeRunner(new FakeClock(), events);
+		const conv = makeConversation();
+
+		await runner.startCustom(conv, async () => {
+			runner.trackToolEvent("c1", { type: "agent_settled", aborted: true });
+		});
+
+		expect(settled.map((event) => event.outcome)).toEqual(["aborted"]);
 	});
 });
 
@@ -166,7 +226,7 @@ describe("turn-runner · 失败回收", () => {
 		expect(conv.phase).toBe("idle");
 		expect(runner.isStreaming("c1")).toBe(false);
 		expect(streaming.map((event) => event.streaming)).toEqual([true, false]);
-		expect(settled).toEqual([{ conversationId: "c1", outcome: "failed", at: 1_000 }]);
+		expect(settled).toEqual([{ conversationId: "c1", outcome: "failed", at: 1_000, error: boom }]);
 	});
 
 	it("会话退役：真 SessionRetiredError 原样透传（同一实例，不改写成 TurnRejectedError）", async () => {

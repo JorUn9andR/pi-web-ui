@@ -144,15 +144,6 @@ export function BarThemeMenu({ id, bar, direction, named, onContextMenu, dropdow
 				</>
 			)}
 			<div className="dd-header">{classics.length > 0 ? t("themeGroupBuiltin") : t("theme")}</div>
-			<DropdownItem
-				active={currentTheme === null}
-				onClick={() => {
-					dropdownProps?.onThemeChange?.(null);
-					setThemeOpen(false);
-				}}
-			>
-				{t("themeDefault")}
-			</DropdownItem>
 			{builtins.map((th) => (
 				<DropdownItem
 					key={th.id}

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
 	classifyQuestionAddedScroll,
 	classifyScroll,
+	shouldFollowViewportShrink,
 	shouldEscapeOnScroll,
 	shouldPinOnDomMutation,
 	shouldPreloadEarlier,
@@ -308,5 +309,17 @@ describe("shouldPinOnDomMutation — user-opened disclosures must not yank the v
 	it("escaped user and detached viewport never pin, hold or not", () => {
 		expect(shouldPinOnDomMutation({ ...base, escaped: true })).toBe(false);
 		expect(shouldPinOnDomMutation({ ...base, stuck: false })).toBe(false);
+	});
+});
+
+describe("shouldFollowViewportShrink — 输入框长高挤矮视口时的正文去向（issue #1152）", () => {
+	it("[核心防护] 不贴底 → 不跟着走：向上翻着看历史打字，正在读的那一行必须原地不动", () => {
+		expect(shouldFollowViewportShrink({ stuck: false, escaped: false })).toBe(false);
+		expect(shouldFollowViewportShrink({ stuck: true, escaped: true })).toBe(false);
+		expect(shouldFollowViewportShrink({ stuck: false, escaped: true })).toBe(false);
+	});
+
+	it("贴底 → 跟着走：底部留白被输入框吃掉，必须贴着底一起抬", () => {
+		expect(shouldFollowViewportShrink({ stuck: true, escaped: false })).toBe(true);
 	});
 });

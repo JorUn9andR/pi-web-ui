@@ -12,6 +12,7 @@ import {
 import { assertCanvasGraph } from "../../server/canvas/canvas-validation.js";
 import { parseGraphImport } from "../../web/src/components/canvas/canvas-state.js";
 import { formatCanvasMessage } from "../../web/src/components/canvas/canvas-i18n.js";
+import { waitForReal } from "../helpers/settle.js";
 import { en as uiEn } from "../../web/src/i18n.js";
 import {
 	createDefaultCanvasGraph,
@@ -299,7 +300,9 @@ describe("Canvas runtime message metadata", () => {
 		g.nodes[0].currentActionMessage = canvasRuntimeMessage("action.running", { engine: "PI" });
 		await admit(g);
 		new CanvasOrchestrator(dir, dir);
-		await new Promise<void>((resolve) => setTimeout(resolve, 20));
+		// 启动扫描是异步写盘的（`markInterruptedCanvasRuns` 逐个 `writeJsonAtomic`）：
+		// 等状态真的落定，别赌固定毫秒（CI 的负载下 20ms 不够，那就是假失败）。
+		await waitForReal(() => loadCanvasGraph(dir, g.id).nodes[0].status === "paused");
 		expect(loadCanvasGraph(dir, g.id).nodes[0]).toMatchObject({
 			status: "paused",
 			currentAction: "Server restarted; run interrupted",

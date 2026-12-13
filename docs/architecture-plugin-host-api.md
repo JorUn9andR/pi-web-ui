@@ -104,6 +104,9 @@ host.schedule("0 9 * * *", sendDailyReport, { persistent: true, id: "daily", cat
   反激活只停表不断持久化；`off()`/面板停止 = 删声明（不再复活）。
 - `catchUp: "once"`（缺省 `"skip"`）：重启发现漏跑（以上次触发/创建时间锚，下一次已在过去）
   15s 缓冲后补跑一次（等模型/网络就绪）。
+- **下一格锁在计划槽位上**（毫秒间隔任务也一样）：触发时先算出下一格再跑回调，旧实现是「本次跑完 +
+  间隔」，一轮跑得比间隔长就把之后每次触发都推后一个执行时长。槽位推进复用面板任务的同一支
+  `nextIntervalSlot()`（`server/scheduler-model.ts`），不在这里另写一份。
 - 持久任务自动进顶栏「后台任务」面板（⏰ + 下次时间，可停止）。实现：`server/plugin-schedule.ts`
   （解析/下次触发/落盘，纯函数单测）+ `plugins.ts` 接线。
 
@@ -204,7 +207,7 @@ STT 引擎声明 `id`、`label`、可选 `listModels()` 与必需的 `transcribe
 
 ## 注册面目录（机器可读，P2-7）
 
-类型唯一事实源 `packages/keel/src/protocol.ts#PluginApiCatalog`，装配 `server/plugin-api-catalog.ts`（静态 slot 例子+宿主方法表，单测锁住与源码同口径），占用者由 `PluginManager.getApiCatalog()` 现算（manifest 基线+运行时注册合并计数，只含条目数不含内容）。下发走 WS 只读查询 `plugin_api_catalog` → `plugin_api_catalog_result`（`requestId` 回显，不进快照/清单，按需拉）。给将来「AI 写插件」铺路（能力发现与执行分离，先查真实 API 再写码）；当前消费方是插件作者与后面的设置面板目录页。回归：`tests/unit/plugin-api-catalog.test.ts` + `tests/plugin-api-catalog-test.mjs`（已进 run-smoke）。
+类型唯一事实源 `server/core/runtime/protocol.ts#PluginApiCatalog`，装配 `server/plugin-api-catalog.ts`（静态 slot 例子+宿主方法表，单测锁住与源码同口径），占用者由 `PluginManager.getApiCatalog()` 现算（manifest 基线+运行时注册合并计数，只含条目数不含内容）。下发走 WS 只读查询 `plugin_api_catalog` → `plugin_api_catalog_result`（`requestId` 回显，不进快照/清单，按需拉）。给将来「AI 写插件」铺路（能力发现与执行分离，先查真实 API 再写码）；当前消费方是插件作者与后面的设置面板目录页。回归：`tests/unit/plugin-api-catalog.test.ts` + `tests/plugin-api-catalog-test.mjs`（已进 run-smoke）。
 
 ## 群组工单宿主 API 与 Superagent 公开 Webhook
 

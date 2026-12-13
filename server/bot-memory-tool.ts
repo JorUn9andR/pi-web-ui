@@ -1,3 +1,4 @@
+import { pickMemoryWriteText } from "./memory/tools.js";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { BOT_MEMORY_TOOL_NAME } from "./tool-manager.js";
@@ -14,7 +15,6 @@ import {
 import {
 	getSharedMemoryService,
 	isUniversalMemoryScope,
-	pickMemoryWriteText,
 	type MemoryCaller,
 	type MemoryService,
 	type MemoryWriteMode,

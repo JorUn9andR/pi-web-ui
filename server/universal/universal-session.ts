@@ -8,8 +8,8 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { resolveDefaultDataDir } from "../../shared/data-dir.js";
-import { isDefaultConversationTitle } from "../../packages/keel/src/conversation-rows.js";
-import { applySubagentModelPolicy } from "../../packages/keel/src/subagent-model-policy.js";
+import { isDefaultConversationTitle } from "../core/runtime/conversation-rows.js";
+import { applySubagentModelPolicy } from "../core/runtime/subagent-model-policy.js";
 import type { DispatchSession, TerminalManagerLike } from "../engine-service.js";
 import { buildSnapshotProduct, SnapshotSinkSet } from "../snapshot-sinks.js";
 import type { SnapshotProduct } from "../snapshot-channel.js";
@@ -21,7 +21,6 @@ import type {
 	ModelInfo,
 	PromptAttachment,
 	ServerMessage,
-	SessionSummary,
 	SessionSearchResult,
 	UiMessage,
 	UiState,
@@ -29,34 +28,40 @@ import type {
 	UiVisionBridgeModel,
 	UiContentBlock,
 	UiTextBlock,
-	UiToolCallBlock,
 	UiModelConfigEntry,
 	WorktreeInfo,
 	SlashCommandInfo,
 	ToolBridgeEngineId,
 	ToolBridgeTransport,
 	UiQueuedQuestion,
+	UiToolApproval,
 	QuestionAnswer,
 	PlanState,
 	PlanStep,
 	AgentEngineCapabilities,
+	QueuedPromptAttachment,
 } from "../protocol.js";
-import { PlanStore } from "../../packages/keel/src/domains/goals/plan-store.js";
+import type { ComposerDraftValue } from "../core/runtime/composer-drafts.js";
+import { normalizeDraftAttachments } from "../core/runtime/composer-drafts.js";
+import { PlanStore } from "../core/runtime/domains/goals/plan-store.js";
 import { FilesService } from "../files-service.js";
 import { uploadLimitBytes } from "../payload-limits.js";
 import { TerminalManager, makePersistentTerminalTools } from "../terminals.js";
+import { backgroundToolFace } from "../bg-tasks/index.js";
 import { TERMINAL_TOOL_NAMES } from "../tool-manager.js";
 import { unattendedApprovalTimeoutMs } from "../tool-approval.js";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { BG_CLEANUP_FALLBACK_MIN, BgServerTracker } from "../bg-servers.js";
+import { createBackgroundPanel, type BackgroundPanel } from "../background-panel.js";
+import { EMPTY_PANEL_TASKS } from "../background-task-service.js";
 import type { BackgroundTaskService } from "../background-task-service.js";
 import { ModelAdminService } from "../model-admin.js";
 import { WebUIContext } from "../webui-context.js";
+import { createUniversalUiBridge, type UniversalUiBridge } from "./session-ui-bridge.js";
 import type {
+	AgentCompactionSummaryChunk,
+	AgentCompactionUpdate,
 	AgentEventSink,
-	AgentSubagentInfo,
 	AgentSubagentMessage,
-	AgentSubagentSink,
 	AgentTurnMeta,
 	BaseAgentDriver,
 	SteerOutcome,
@@ -64,14 +69,44 @@ import type {
 import { turnCostOf } from "./turn-cost.js";
 import { planLiveDelivery, type LiveDeliveryPlan } from "./live-delivery.js";
 import {
-	CLAUDE_CODE_MODELS,
-	ClaudeCodeDriver,
-	normalizeClaudeModelId,
-	probeClaudeCode,
-} from "./drivers/claude-code.js";
-import { CodexDriver, probeCodex } from "./drivers/codex.js";
+	planSubagentSpawn,
+	resolveSubagentThinking,
+	subagentSpawnSpecOf,
+	type UniversalSubagentSpawnSpec,
+} from "./subagent-spawn-plan.js";
+import { probeClaudeCode } from "./drivers/claude-catalog.js";
+import { hasClaudeAcpAdapter } from "./drivers/claude-acp-driver.js";
+import { probeCodex } from "./drivers/codex-catalog.js";
 import type { UniversalSessionStore } from "./session-store.js";
 import type { UniversalConversation, UniversalConversationStats } from "./universal-types.js";
+import {
+	applyToolCallArgs,
+	buildRebuiltContext,
+	canSteerTurn,
+	closeOrphanToolCalls,
+	makeToolCallBlock,
+	type ActiveCompaction,
+	type ActiveUniversalTurn,
+} from "./turn-plan.js";
+import {
+	acpSubagentCardId,
+	createAcpReplayState,
+	createAcpSubagentSink,
+	dropDeferredAcpSettles,
+	ensureAcpSubagentConversation,
+	getLiveSubagentsCount,
+	makeAcpSubagentCard,
+	markAcpSubagentDescendantsUnknown,
+	noteAcpSubagentTurnEnd,
+	removeAcpSubagentConversations,
+	runDeferredAcpSettles,
+	scheduleAcpReplay,
+	settleAcpSubagentsAtTurnEnd,
+	subagentContentText,
+	type AcpSubagentCard,
+	type AcpSubagentCardHost,
+	type AcpSubagentRuntimeHost,
+} from "./acp-subagent-runtime.js";
 import {
 	type ClientStateStore,
 	normalizePathKey,
@@ -86,7 +121,8 @@ import {
 	saveModelThinkingLevelToSettings,
 } from "../model-resolver.js";
 import { DEFAULT_UNIVERSAL_CAPABILITIES } from "../engine-capabilities.js";
-import { formatToolArgumentsText } from "../../packages/keel/src/tool-args-text.js";
+import { DEFAULT_PROMPT_DISABLED, DEFAULT_PROMPT_TEMPLATE } from "../prompt-composer.js";
+import { currentCorePluginsHandle } from "../core-plugins-handle.js";
 import { unsupportedToolInfo } from "../tool-info.js";
 import { conversationRowKind } from "../conversation-rows.js";
 import { SandboxManager } from "../sandbox-service.js";
@@ -94,18 +130,18 @@ import { assertEngineWorkspaceSupported } from "../sandbox-engines.js";
 import { getWorktreeContext, removeWorktree } from "../worktree-service.js";
 import { MarkerService } from "../marker-service.js";
 import { stripMarkers } from "../markers/index.js";
-import type { PageCallRequest, PageCallResult } from "../../packages/keel/src/browser-page-tool.js";
-import type { PhoneCallRequest, PhoneCallResult } from "../../packages/keel/src/contracts/phone.js";
-import { normalizePhoneBridgeTimeoutMs } from "../../packages/keel/src/domains/ui-bridge/timeout.js";
+import type { PageCallRequest, PageCallResult } from "../core/runtime/browser-page-tool.js";
+import type { PhoneCallRequest, PhoneCallResult } from "../core/runtime/contracts/phone.js";
+import { normalizePhoneBridgeTimeoutMs } from "../core/runtime/domains/ui-bridge/timeout.js";
 import { bridgeToolContext, buildKeelHostTools } from "../tool-bridge-host.js";
 import { getSharedMemoryService } from "../memory/index.js";
-import type { AskUserPort } from "../../packages/keel/src/adapters/tools/ask-question.js";
+import type { AskUserPort } from "../core/runtime/adapters/tools/ask-question.js";
 import {
 	InteractionInbox,
 	createAskUserWaiter,
 	type AskUserWaiter,
-} from "../../packages/keel/src/domains/interactions/index.js";
-import type { QuestionResult } from "../../packages/keel/src/pending-question.js";
+} from "../core/runtime/domains/interactions/index.js";
+import type { QuestionResult } from "../core/runtime/pending-question.js";
 import {
 	collectToolBridgeCandidates,
 	selectToolBridgeCandidates,
@@ -122,8 +158,12 @@ import { SlashCommandsService, parseSlash } from "../slash-commands.js";
 import { parseSubagentSlash } from "./subagent-slash.js";
 import { discoverDiskSkills, readSkillInstruction, type DiscoveredSkill } from "../skill-discovery.js";
 import type { SkillCatalogEntry } from "../skill-tool.js";
+import { historyRowsPage, SentHistoryRows, type HistoryRowSource, type HistoryRowsPage } from "./history-rows.js";
+import { lastUserMessageAt } from "../core/runtime/domains/history/edited-at.js";
 import type { SchedulerStore } from "../scheduler-tasks.js";
 import type { ClaimStore } from "../claim-store.js";
+import { claimBriefingText, refreshClaimsForTurn, type ParallelPeerView } from "../claim-files-tool.js";
+import { extractTouches } from "../conversation-touches.js";
 import {
 	scanAtMentions,
 	createAttachmentUiMessages,
@@ -136,14 +176,13 @@ import type {
 	PluginConversationSnapshot,
 	PluginRunEvent,
 } from "../plugins.js";
-import { PluginTurnTimer } from "../../packages/keel/src/plugin-run-timing.js";
+import { PluginTurnTimer } from "../core/runtime/plugin-run-timing.js";
 import { generateScmCommitMessageWithInference } from "../scm-commitmsg.js";
-import { toWireModel } from "../../packages/keel/src/domains/models/catalog.js";
-import { danglingToolResultText, findDanglingToolCalls } from "../../packages/keel/src/dangling-tools.js";
+import { toWireModel } from "../core/runtime/domains/models/catalog.js";
 import { commitSettingsPatch, type SettingsCommitInput } from "../settings-commit.js";
 import { getAppVersion } from "../pkg-info.js";
 import { createUpdateChecker, type UpdateChecker } from "../update-service.js";
-import { createQueuedEntry, removeQueuedEntry, toQueuedPromptItems, type QueuedMessageEntry } from "../queue-utils.js";
+import { createQueuedEntry, removeQueuedEntry, toQueuedPromptItems } from "../queue-utils.js";
 import {
 	SubagentTemplatesStore,
 	DEFAULT_TEMPLATES,
@@ -162,8 +201,12 @@ import {
 } from "../subagents.js";
 import type { SettleWakeReason } from "../subagent-settle.js";
 import { createSubagentNotices, shouldAutoNotify, type SubagentNotices } from "../subagent-notices.js";
-import { contextUsagePercent, type ContextWindowSource } from "../../packages/keel/src/context-usage-percent.js";
-import { THINKING_LEVELS } from "../../packages/keel/src/thinking-levels.js";
+import { contextUsagePercent, type ContextWindowSource } from "../core/runtime/context-usage-percent.js";
+import { THINKING_LEVELS, clampThinkingLevelToSupported } from "../core/runtime/thinking-levels.js";
+import { delegateNoticeText } from "../core/runtime/delegate-mode.js";
+import { delegateCompletionNotice, dispatchToDelegate } from "./delegate-dispatch.js";
+import { buildHandoffBrief, messageText, renderHandoffPrompt } from "./handoff.js";
+import { planModeNoticeText } from "../core/runtime/plan-mode.js";
 import {
 	recordSubagentHandoff,
 	formatSubagentHandoffMessage,
@@ -183,231 +226,17 @@ import {
 } from "../preset-share.js";
 
 const SNAPSHOT_INTERVAL_MS = 60;
-const MAX_REBUILT_CONTEXT_CHARS = 64_000;
-
 /**
- * Formats prior local messages into a bounded context prefix used when an engine session
- * must be rebuilt from scratch (after rollback, edit, retry, or fallback fork).
+ * A browser refresh or a short network drop detaches the last sink for a moment. Pending
+ * approvals/questions wait this long for a reattach instead of being denied/cancelled at
+ * once. A session that never had a client (plugin:/scheduler: runs) still fails fast.
  */
-function buildRebuiltContext(messages: readonly UiMessage[]): string {
-	const lines: string[] = [];
-	for (const message of messages) {
-		const body = messageTextWithQuotes(message).trim();
-		if (!body) continue;
-		lines.push(`[${message.role}] ${body}`);
-	}
-	if (lines.length === 0) return "";
-	let joined = lines.join("\n");
-	if (joined.length > MAX_REBUILT_CONTEXT_CHARS) {
-		joined = `...[earlier context truncated]\n${joined.slice(-MAX_REBUILT_CONTEXT_CHARS)}`;
-	}
-	return `Previous conversation context:\n${joined}`;
-}
-
-/**
- * `argumentsText` 字段本身：没有入参时**不写这个键**（`{}` 会让「无参」与「参数没送到」同形，#1136）。
- * 判定与格式化单源在 `packages/keel/src/tool-args-text.ts`。
- */
-function argumentsField(args: unknown): { argumentsText?: string } {
-	const text = formatToolArgumentsText(args);
-	return text === undefined ? {} : { argumentsText: text };
-}
-
-/** A toolCall block that follows the same "no arguments ⇒ no field" rule. */
-function makeToolCallBlock(id: string, name: string, args: unknown): UiToolCallBlock {
-	return { type: "toolCall", id, name, ...argumentsField(args) };
-}
-
-/** Update an existing toolCall block's formatted arguments when streamed input refines. */
-function applyToolCallArgs(
-	blocks: UiContentBlock[] | undefined,
-	callId: string,
-	args: Record<string, unknown>,
-): boolean {
-	const block = blocks?.find((item): item is UiToolCallBlock => item.type === "toolCall" && item.id === callId);
-	if (!block) return false;
-	const next = argumentsField(args);
-	if (next.argumentsText === undefined) delete block.argumentsText;
-	else block.argumentsText = next.argumentsText;
-	return true;
-}
-
-/** Stable host-side conversation id for one engine-side native subagent session. */
-function acpSubagentConversationId(sessionId: string): string {
-	return `acp-sa-${sessionId}`;
-}
-
-/** Text of the ACP `session_message` content blocks the transcript can render today. */
-function subagentContentText(content: unknown[]): string {
-	const parts: string[] = [];
-	for (const block of content) {
-		if (!block || typeof block !== "object") continue;
-		const item = block as Record<string, unknown>;
-		if (item.type === "text" && typeof item.text === "string" && item.text.trim()) parts.push(item.text);
-	}
-	return parts.join("\n").trim();
-}
-
-/** ACP child work state -> the host's conversation flags. */
-function subagentStateFlags(info: AgentSubagentInfo): {
-	streaming: boolean;
-	state: SubagentState;
-	error?: string;
-	unknown?: boolean;
-} {
-	const state = info.state;
-	if (!state?.state || state.state === "running" || state.state === "requires_action") {
-		return { streaming: true, state: "running" };
-	}
-	if (state.state === "unknown") return { streaming: false, state: "unknown", unknown: true };
-	if (state.state === "idle") {
-		if (state.stopReason === "cancelled") return { streaming: false, state: "canceled" };
-		if (state.stopReason === "error") {
-			return { streaming: false, state: "done", error: state.error?.message ?? "Subagent failed" };
-		}
-		return { streaming: false, state: "done" };
-	}
-	return { streaming: false, state: "done" };
-}
-
-interface AcpSubagentCardHost {
-	append(block: UiContentBlock): void;
-	pushResult(message: UiMessage): void;
-	touch(): void;
-}
-
-/** The parent transcript's card for one native subagent (the Task call the adapter hides). */
-interface AcpSubagentCard {
-	replied: boolean;
-	setPrompt(text: string): void;
-	reply(text: string): void;
-	finish(output?: string, error?: string): void;
-	/** The connection ended while the child still ran: settle the card without claiming success. */
-	finishUnknown(): void;
-}
-
-/**
- * Synthesize the card the engine no longer sends: with native subagent sessions the adapter
- * replaces the Agent/Task tool call with `session_message`s. The card keeps the delegation
- * visible in the parent transcript and its `convId` is what the existing subagent inspector
- * uses for its "switch conversation" action.
- */
-function makeAcpSubagentCard(host: AcpSubagentCardHost, childConvId: string, info: AgentSubagentInfo): AcpSubagentCard {
-	const cardId = `sa-${info.sessionId}`;
-	const args: Record<string, unknown> = {
-		action: "spawn",
-		prompt: "",
-		type: info.description?.trim() || "general",
-		convId: childConvId,
-	};
-	const block: UiContentBlock = {
-		type: "toolCall",
-		id: cardId,
-		name: CONVERSATION_TOOL_NAME,
-		...argumentsField(args),
-	};
-	host.append(block);
-	let finished = false;
-	let result: UiMessage | null = null;
-	const card: AcpSubagentCard = {
-		replied: false,
-		setPrompt(text) {
-			const prompt = text.trim();
-			if (!prompt) return;
-			args.prompt = prompt;
-			const next = argumentsField(args);
-			if (next.argumentsText === undefined) delete block.argumentsText;
-			else block.argumentsText = next.argumentsText;
-			host.touch();
-		},
-		reply(text) {
-			card.replied = true;
-			// 子代理的最终答复可能晚于 idle 到达（hand-back / launch result）；优先用它覆盖
-			// 已经按子代理最后一段文本结算过的卡片输出。
-			if (result) {
-				const body = text.trim();
-				result.content = body ? [{ type: "text", text: body }] : [];
-				result.isError = false;
-				host.touch();
-				return;
-			}
-			card.finish(text);
-		},
-		finish(output, error) {
-			if (finished) return;
-			finished = true;
-			const text = (output ?? error ?? "").trim();
-			result = {
-				id: `t-${cardId}`,
-				role: "toolResult",
-				toolCallId: cardId,
-				content: text ? [{ type: "text", text }] : [],
-				isError: Boolean(error),
-				timestamp: Date.now(),
-			};
-			host.pushResult(result);
-			host.touch();
-		},
-		finishUnknown() {
-			if (finished || card.replied) return;
-			finished = true;
-			host.pushResult({
-				id: `t-${cardId}`,
-				role: "toolResult",
-				toolCallId: cardId,
-				content: [],
-				isError: false,
-				timestamp: Date.now(),
-			});
-			host.touch();
-		},
-	};
-	return card;
-}
-
-interface ActiveUniversalTurn {
-	conv: UniversalConversation;
-	cwd: string;
-	driver: BaseAgentDriver;
-	streamingMessage: UiMessage | null;
-	streamingThinking: string;
-	streamingText: string;
-	streamingBlockRaw: string;
-	/** All assistant text emitted in this turn, across steering-split stretches. */
-	markerText: string;
-	/**
-	 * 本回合落进转录的**第一段** assistant 消息 id。插队会把一个回合切成多段，
-	 * 收口孤儿工具调用必须从第一段往后扫——只看最后一段会漏掉前面几段里没拿到结果的调用。
-	 */
-	stretchStartId?: string;
-	pendingToolResults: UiMessage[];
-	steeringQueue: QueuedMessageEntry[];
-	followUpQueue: QueuedMessageEntry[];
-	pendingToolCalls: number;
-	runId: string;
-	turnTimer: PluginTurnTimer;
-	abortController: AbortController;
-	settleSubagents?: () => void;
-}
+const DETACHED_CLIENT_GRACE_MS = 30_000;
 
 /** 把一份完整状态拆成「出帧闸要的输入」：light 参与内容键，messages 单独走（全量带上 / 增量切片）。 */
 function snapshotProductOf(state: UiState): SnapshotProduct {
 	const { messages, ...light } = state;
 	return buildSnapshotProduct(light, messages);
-}
-
-function clampThinkingLevelToSupported(supported: string[], current: string): string {
-	if (supported.includes(current)) return current;
-	const order: readonly string[] = THINKING_LEVELS;
-	const curIdx = order.indexOf(current);
-	if (curIdx === -1) return supported[0] ?? "off";
-	for (let i = curIdx; i < order.length; i++) {
-		if (supported.includes(order[i])) return order[i];
-	}
-	for (let i = curIdx - 1; i >= 0; i--) {
-		if (supported.includes(order[i])) return order[i];
-	}
-	return supported[0] ?? "off";
 }
 
 export class UniversalSession implements DispatchSession {
@@ -431,7 +260,7 @@ export class UniversalSession implements DispatchSession {
 
 	private readonly files: FilesService;
 	private readonly terminals: TerminalManager;
-	private readonly bg: BgServerTracker;
+	private readonly bg: BackgroundPanel;
 	private readonly modelAdmin: ModelAdminService;
 	private readonly agentDir: string;
 
@@ -440,6 +269,13 @@ export class UniversalSession implements DispatchSession {
 	private readonly pluginCommandsProvider?: () => PluginCommandDef[];
 	private readonly schedulerStore?: () => SchedulerStore | undefined;
 	private readonly claimStore?: () => ClaimStore | undefined;
+	private readonly parallelPeersProvider?: () =>
+		| ((
+				cwd: string,
+				excludeConvId?: string,
+				excludeClientId?: string,
+		  ) => Array<ParallelPeerView & { sameClient?: boolean }>)
+		| undefined;
 	private readonly onQuit?: () => boolean;
 	private readonly subagentTemplates: SubagentTemplatesStore;
 	private skillsCache: DiscoveredSkill[] = [];
@@ -458,14 +294,10 @@ export class UniversalSession implements DispatchSession {
 	private readonly conversationDrivers = new Map<string, BaseAgentDriver>();
 	private readonly activeTurns = new Map<string, ActiveUniversalTurn>();
 	private readonly conversationAborts = new Map<string, Promise<void>>();
-	/** `session/load` replays in flight / already done, keyed by root conv + driver session. */
-	private readonly acpReplayInFlight = new Set<string>();
-	private readonly acpReplayAttempts = new Set<string>();
-	/** Prompts wait for an in-flight replay so they do not race the transient ACP run. */
-	private readonly acpReplayPromises = new Map<string, Promise<unknown>>();
-	/** Debounce: switching through rows should not spawn a replay per intermediate chat. */
-	private acpReplayTimer: NodeJS.Timeout | null = null;
-	private acpReplayPending: string | null = null;
+	/** `session/load` 重放运行态（在途 / 已试 / 待 wait 的 promise / 抖动定时器）单源在 `acp-subagent-runtime.ts`。 */
+	private readonly acpReplay = createAcpReplayState();
+	/** 上面那份端口的缓存：只在第一次用到时装配，之后复用。 */
+	private acpHostCache: AcpSubagentRuntimeHost | null = null;
 
 	public get isStreaming(): boolean {
 		return this.activeTurns.has(this.activeConvId);
@@ -478,8 +310,18 @@ export class UniversalSession implements DispatchSession {
 	/** Engine permission requests awaiting a human answer: approval id -> request info. */
 	private readonly pendingApprovals = new Map<
 		string,
-		{ requestId: string; toolName: string; driver?: BaseAgentDriver; conversationId?: string }
+		{
+			requestId: string;
+			toolName: string;
+			driver?: BaseAgentDriver;
+			conversationId?: string;
+			/** Re-sent to a sink that attaches after a refresh, so the dialog survives the gap. */
+			frame: Extract<ServerMessage, { type: "tool_approval_pending" }>;
+		}
 	>();
+	/** The last browser went away: hold approvals/questions briefly for a reconnect. */
+	private detachGraceTimer: NodeJS.Timeout | null = null;
+	private detachGraceExpired = false;
 	/** Auto-deny timers for approvals nobody may answer (unattended runs). */
 	private readonly approvalTimers = new Map<string, NodeJS.Timeout>();
 	private readonly pendingPageCalls = new Map<
@@ -494,7 +336,7 @@ export class UniversalSession implements DispatchSession {
 	private phoneCallSeq = 0;
 	private readonly askWaiter: AskUserWaiter;
 	private readonly questionCreatedAt = new Map<string, number>();
-	private readonly sessionDrafts = new Map<string, { text: string; ts: number }>();
+	private readonly sessionDrafts = new Map<string, ComposerDraftValue>();
 
 	private readonly engine: ToolBridgeEngineId;
 	private readonly planStore: PlanStore;
@@ -541,7 +383,11 @@ export class UniversalSession implements DispatchSession {
 	/** 完成通知的合并/熔断/提交点与 pi 引擎同一份实现；本层只提供口（见 `noteConversation`）。 */
 	private readonly subagentNotices: SubagentNotices;
 	public readonly subagentHost: SubagentToolHost;
-	public readonly webUi: WebUIContext;
+	private readonly uiBridge: UniversalUiBridge;
+	/** 桌面部（statuses / widgets）：形状与寿命规则全在 `session-ui-bridge.ts`，这里只转发。 */
+	public get webUi(): WebUIContext {
+		return this.uiBridge.webUi;
+	}
 	private readonly updater: UpdateChecker;
 
 	constructor(opts: {
@@ -564,6 +410,14 @@ export class UniversalSession implements DispatchSession {
 		schedulerStore?: () => SchedulerStore | undefined;
 		/** 并行认领表（宿主注入：`UniversalAgentService.claimStore`）。 */
 		claimStore?: () => ClaimStore | undefined;
+		/** 跨引擎同项目并行对话查询（宿主注入）。 */
+		parallelPeersProvider?: () =>
+			| ((
+					cwd: string,
+					excludeConvId?: string,
+					excludeClientId?: string,
+			  ) => Array<ParallelPeerView & { sameClient?: boolean }>)
+			| undefined;
 		onQuit?: () => boolean;
 		onRunEvent?: (event: PluginRunEvent) => void;
 		onConversationChanged?: () => void;
@@ -577,11 +431,12 @@ export class UniversalSession implements DispatchSession {
 		this.cwd = opts.cwd;
 		this.dataDir = opts.dataDir ?? (opts.stateStore as any)?.dataDir ?? "";
 		this.agentDir = opts.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? "";
-		const engine = opts.engine ?? (opts.driver.id === "claude-code" ? "claude" : opts.driver.id);
+		const engine = opts.engine ?? opts.driver.engineId ?? opts.driver.id;
 		this.engine = isToolBridgeEngineId(engine) ? engine : "claude";
 		this.backgroundTasks = opts.backgroundTasks;
 		this.schedulerStore = opts.schedulerStore;
 		this.claimStore = opts.claimStore;
+		this.parallelPeersProvider = opts.parallelPeersProvider;
 		this.sinks.add(opts.send);
 		this.store = opts.store;
 		this.planStore = opts.planStore ?? new PlanStore();
@@ -634,7 +489,11 @@ export class UniversalSession implements DispatchSession {
 			},
 			warn: (text, textEn) => this.emitNotice("warning", text, textEn),
 		});
-		this.webUi = new WebUIContext((msg) => this.send(msg));
+		// 桌面部：活动对话 + 条目寿命都归写者（实现在 `session-ui-bridge.ts`，这里只装配）。
+		this.uiBridge = createUniversalUiBridge({
+			send: (msg) => this.send(msg),
+			activeConversationId: () => this.activeConvId,
+		});
 		this.updater = createUpdateChecker({
 			agentDir: this.agentDir,
 			dataDir: this.dataDir,
@@ -652,34 +511,8 @@ export class UniversalSession implements DispatchSession {
 		this.subagentTemplates = new SubagentTemplatesStore(templatesPath);
 
 		this.subagentHost = {
-			spawnSubagent: async (
-				prompt,
-				type,
-				cwd,
-				templateName,
-				model,
-				parentId,
-				persist,
-				thinking,
-				notifyOnDone,
-				_isolation,
-				_extra,
-			) => {
-				const { convId } = await this.spawnSubagent(
-					prompt,
-					type,
-					cwd,
-					templateName,
-					model,
-					parentId,
-					persist,
-					undefined,
-					thinking,
-					notifyOnDone,
-				);
-				return convId;
-			},
-			finalizeSubagentWorktree: async (_convId: string) => {},
+			// 位置参数在这里一次落成具名规格（`subagentSpawnSpecOf` 是唯一解包点），判定与副作用全在 `spawnHostSubagent`。
+			spawnSubagent: async (...args) => (await this.spawnHostSubagent(subagentSpawnSpecOf(...args))).convId,
 			getSubagent: (convId: string) => {
 				const conv = this.conversations.get(convId);
 				if (!conv || !conv.isSubagent) return undefined;
@@ -692,7 +525,6 @@ export class UniversalSession implements DispatchSession {
 			},
 			waitForSubagentSettle: (ids, opts) => this.waitForSubagentChange(ids, opts),
 			stopSubagent: (convId: string) => this.stopSubagent(convId),
-			markSubagentsConsumed: (_runIds: string[]) => {},
 			listTemplates: () =>
 				this.subagentTemplates
 					.list()
@@ -778,10 +610,12 @@ export class UniversalSession implements DispatchSession {
 				const def = this.pluginCommandsProvider?.().find((c) => c.name === name);
 				if (!def) return false;
 				try {
+					// 命令跑在**当前这条对话**上（切会话不串台、寿命跟这条对话走）。
+					const uiContext = this.uiBridge.uiContextOf(this.activeConversationId());
 					const result = await def.run(args, {
 						clientId: this.clientId,
-						uiContext: this.webUi,
-						webUi: this.webUi,
+						uiContext,
+						webUi: uiContext,
 					} as any);
 					if (typeof result === "string" && result.trim()) {
 						this.emitNotice("info", result, result);
@@ -831,9 +665,10 @@ export class UniversalSession implements DispatchSession {
 			// 这条路径有 actionSuggestions overlay（`getActionSuggestions`），action/suggest 可以执行。
 			capabilities: () => ({ actions: true }),
 		});
-		if (opts.driver.id === "claude-code") {
+		if (this.engine === "claude") {
 			this.currentModel = "default";
-			this.seedDefaultClaudeModels();
+			// 模型表的预填是驱动声明的事实；不声明（测试替身 / 别的引擎）就只复位到默认。
+			if (opts.driver.builtinModels?.length) this.seedBuiltinModels(opts.driver.builtinModels);
 		} else if (opts.driver.id === "codex") {
 			this.currentModel = "default";
 			this.thinkingLevel = "medium";
@@ -845,7 +680,7 @@ export class UniversalSession implements DispatchSession {
 			opts.stateStore?.getDefaultModel(this.engine);
 		if (savedModel) {
 			// Retired Claude 3.x ids saved by older builds make every turn fail; fall back to the CLI default.
-			this.currentModel = opts.driver.id === "claude-code" ? normalizeClaudeModelId(savedModel) : savedModel;
+			this.currentModel = opts.driver.normalizeModelId?.(savedModel) ?? savedModel;
 		}
 		// The driver must run the model the UI shows, not its own construction-time default.
 		void Promise.resolve(this.driver.setModel?.(this.currentModel)).catch(() => {});
@@ -889,21 +724,17 @@ export class UniversalSession implements DispatchSession {
 			"client",
 		);
 
-		this.bg = new BgServerTracker({
+		// 面板装配单源（`server/background-panel.ts`）：job 行 + 插件行一次装好、清理定时器随构造起跳。
+		// 没有任务服务时（独立测试）用空行替身（job 行这一支为空）。
+		this.bg = createBackgroundPanel({
+			clientId: this.clientId,
+			tasks: this.backgroundTasks ?? EMPTY_PANEL_TASKS,
 			emit: (msg) => this.send(msg),
 			flushSnapshot: () => this.flushSnapshot(),
 			isDisposed: () => this.disposed,
 			pluginTasks: () => [],
-			jobs: () => this.backgroundTasks?.rows(this.clientId) ?? [],
-			killAllJobs: () => this.backgroundTasks?.killAllJobs(this.clientId) ?? [],
-			// 「自动清理」的 job 行那一半：与端口行同一个阈值、同一份客户端设置（曾经这里硬编码 0，整条自动清理形同关闭）。
-			pruneFinishedJobs: (thresholdMs) => this.backgroundTasks?.pruneFinishedJobs(this.clientId, thresholdMs) ?? [],
 			cleanupMinutes: () => this.stateStore?.getSettings(this.clientId)?.bgAutoCleanupMin ?? 0,
-			workspaceCwd: () => this.cwd,
 		});
-		// 30s 定时器（端口存活刷新 + 自动清理）由 tracker 自己起：此路径以前从没 start 过，
-		// 于是「自动清理」只对手动「立即清理」生效，面板上的死行永远不刷新。
-		this.bg.start();
 
 		const existing = this.store.listConversations(this.cwd);
 		if (existing.length > 0) {
@@ -932,7 +763,8 @@ export class UniversalSession implements DispatchSession {
 			this.stateStore.remember(this.clientId, this.cwd, { promote: false, clearTombstone: false });
 		}
 
-		if (this.driver instanceof CodexDriver) {
+		// 判据是引擎身份，不是类：codex 引擎跑 ACP 驱动，`instanceof` 那套已随传输删除。
+		if (this.engine === "codex") {
 			void probeCodex()
 				.then((probe) => {
 					if (!probe.available && !this.disposed)
@@ -945,21 +777,33 @@ export class UniversalSession implements DispatchSession {
 				.catch(() => {});
 		}
 
-		if (this.driver instanceof ClaudeCodeDriver) {
+		// 判据是**引擎身份**（claude-code），不是类。ACP 适配器跑的仍是本机 `claude` CLI，
+		// 缺了要当场说，而不是等第一次开题才失败。
+		if (this.engine === "claude") {
 			void probeClaudeCode().then((probe) => {
-				if (!probe.installed && !this.disposed) {
+				if (this.disposed) return;
+				if (!probe.installed) {
 					this.emitNotice(
 						"warning",
 						"未检测到全局安装的 Claude Code CLI。请在终端执行 npm i -g @anthropic-ai/claude-code 安装并运行 claude 登录。",
 						"Claude Code CLI not found; run: npm i -g @anthropic-ai/claude-code and log in with claude.",
+					);
+					return;
+				}
+				// 适配器缺了不报错，但会静默 npm i -g（最长 180s）：先给一句话，别让第一条消息像卡死。
+				if (!hasClaudeAcpAdapter()) {
+					this.emitNotice(
+						"info",
+						"未检测到 Claude ACP 适配器：首次发消息时会自动执行 npm i -g @agentclientprotocol/claude-agent-acp（可能需数分钟）。也可以先手动安装。",
+						"Claude ACP adapter not found: the first message will run npm i -g @agentclientprotocol/claude-agent-acp (may take a few minutes). You can install it manually instead.",
 					);
 				}
 			});
 		}
 	}
 
-	private seedDefaultClaudeModels(): void {
-		for (const d of CLAUDE_CODE_MODELS) {
+	private seedBuiltinModels(models: ReadonlyArray<{ id: string; name: string }>): void {
+		for (const d of models) {
 			const canonicalId = `${this.driver.id}/${d.id}`;
 			const entry = { id: d.id, name: d.name, provider: this.driver.id, vision: true };
 			this.modelsMap.set(canonicalId, entry);
@@ -1140,12 +984,17 @@ export class UniversalSession implements DispatchSession {
 		const cwd = conv.cwd ?? this.cwd;
 		const driver = this.freshDriver(cwd) ?? this.driver;
 		this.configureDriver(driver);
+		// 换 / 新建驱动时把每对话一份的模式状态补上：驱动是按对话造的，不补就是“切回来就忘了”。
+		driver.setPlanMode?.(conv.planMode === true);
+		driver.setDelegateMode?.(conv.delegateMode === true);
 		this.conversationDrivers.set(conv.id, driver);
 		return driver;
 	}
 
 	attachSink(send: (msg: ServerMessage) => void): void {
 		this.sinks.add(send);
+		this.detachGraceExpired = false;
+		this.clearDetachGrace();
 		this.pushClaudePermission();
 		this.pushSettings();
 		void this.pushSlashCommands();
@@ -1161,10 +1010,69 @@ export class UniversalSession implements DispatchSession {
 		// 新 sink 没有基线，第一帧本来就是全量；不必（也不该）拿 `force` 把全场都顶成整包。
 		this.flushSnapshot();
 		this.pushQuestionQueue();
+		this.uiBridge.syncCurrent(); // 新 sink 没有基线：把当前这一屏的 statuses / widgets 补一遍（纯投影）
 	}
 
 	detachSink(send: (msg: ServerMessage) => void): void {
 		this.sinks.delete(send);
+		if (this.sinks.size > 0 || this.disposed) return;
+		// A refresh closes the old socket and reconnects a moment later. Keep pending
+		// interactions answerable for a short grace instead of denying them immediately.
+		this.armDetachGrace();
+	}
+
+	private armDetachGrace(): void {
+		this.clearDetachGrace();
+		this.detachGraceExpired = false;
+		this.detachGraceTimer = setTimeout(() => {
+			this.detachGraceTimer = null;
+			if (this.disposed || this.sinks.size > 0) return;
+			this.detachGraceExpired = true;
+			this.denyPendingApprovals("no attached client");
+			this.cancelPendingQuestions("no attached client");
+		}, DETACHED_CLIENT_GRACE_MS);
+		this.detachGraceTimer.unref?.();
+	}
+
+	private clearDetachGrace(): void {
+		if (this.detachGraceTimer) clearTimeout(this.detachGraceTimer);
+		this.detachGraceTimer = null;
+	}
+
+	/** No sink right now, but the last disconnect is still inside the grace window. */
+	private canWaitForDetachedClient(): boolean {
+		return this.sinks.size === 0 && this.detachGraceTimer !== null && !this.detachGraceExpired && !this.disposed;
+	}
+
+	private cancelPendingQuestions(reason: string): void {
+		const conversations = new Set(this.askWaiter.list().map((item) => item.conversationId));
+		for (const conversationId of conversations) this.askWaiter.cancelConversation(conversationId, reason);
+	}
+
+	/**
+	 * Pending engine approvals projected into the snapshot. A full snapshot is one of the
+	 * things that used to wipe the approval dialog; keeping them in the state makes every
+	 * snapshot (attach, new_chat, switch_session, takeover) restore the dialog by itself.
+	 */
+	private pendingApprovalsForSnapshot(conversationId: string): UiToolApproval[] {
+		const out: UiToolApproval[] = [];
+		for (const entry of this.pendingApprovals.values()) {
+			if (entry.conversationId && entry.conversationId !== conversationId) continue;
+			const frame = entry.frame;
+			out.push({
+				id: frame.id,
+				toolCallId: frame.toolCallId,
+				toolName: frame.toolName,
+				params: frame.params,
+				reason: frame.reason,
+				reasonEn: frame.reasonEn,
+				...(frame.conversationId ? { conversationId: frame.conversationId } : {}),
+				...(frame.conversationTitle ? { conversationTitle: frame.conversationTitle } : {}),
+				...(frame.scopeless ? { scopeless: true } : {}),
+				...(frame.argsEditable ? { argsEditable: true } : {}),
+			});
+		}
+		return out;
 	}
 
 	sinkCount(): number {
@@ -1174,7 +1082,11 @@ export class UniversalSession implements DispatchSession {
 	private askUserForConversation(conversationId: string): AskUserPort {
 		return {
 			askUser: async (questions, signal): Promise<QuestionResult> => {
-				if (this.sinks.size === 0) return { cancelled: true, reason: "No attached client" };
+				// During a refresh gap the question is queued (and re-pushed on attach); only a
+				// session that never had a client fails fast.
+				if (this.sinks.size === 0 && !this.canWaitForDetachedClient()) {
+					return { cancelled: true, reason: "No attached client" };
+				}
 				if (this.stateStore?.getSettingsSnapshot(this.clientId)?.questionnaireEnabled === false)
 					return { cancelled: true, reason: "Questionnaire disabled" };
 				const timeoutSeconds = this.stateStore?.getSettingsSnapshot(this.clientId)?.questionTimeoutSeconds ?? 0;
@@ -1293,6 +1205,9 @@ export class UniversalSession implements DispatchSession {
 			streamingMessage: activeTurn?.streamingMessage ?? null,
 			isStreaming: Boolean(activeTurn),
 			turnTiming: conv.turnTiming ?? null,
+			compaction: activeTurn?.compaction
+				? { reason: activeTurn.compaction.reason, startedAt: activeTurn.compaction.startedAt }
+				: null,
 			isEphemeral: Boolean(conv.isEphemeral),
 			readOnly: Boolean(conv.subagentReadOnly),
 			draft: this.sessionDrafts.get(conv.id) ?? null,
@@ -1323,9 +1238,13 @@ export class UniversalSession implements DispatchSession {
 			workspaceRoots: this.stateStore?.getWorkspaceRoots(this.clientId, this.cwd) ?? [],
 			actionSuggestions: this.markerSvc.getActionSuggestions(conv.id) ?? null,
 			plan: this.planStore.getPlan(conv.id, conv.id),
+			planMode: conv.planMode === true,
+			delegateMode: conv.delegateMode === true,
+			delegateConvId: conv.delegateConvId ?? null,
 			pendingQuestion: pendingQuestion
 				? { ...pendingQuestion, conversationId: conv.id, conversationTitle: conv.title }
 				: null,
+			pendingApprovals: this.pendingApprovalsForSnapshot(conv.id),
 			subagentHandoffs: this.subagentHandoffs.length > 0 ? [...this.subagentHandoffs] : undefined,
 			piConfigured: true,
 			piAgentInstalled: true,
@@ -1503,6 +1422,8 @@ export class UniversalSession implements DispatchSession {
 			);
 			return;
 		}
+		// 审查者模式：用户请求转给常驻执行对话，本对话不跑模型（与 pi 侧同序：计划模式优先）。
+		if (this.maybeDispatchToDelegate(targetConv, text)) return;
 		assertEngineWorkspaceSupported(this.sandboxes, targetCwd, this.engine);
 		if (this.switchingProject || this.disposed || this.conversationAborts.has(targetConv.id)) return;
 		const activeTurn = this.activeTurns.get(targetConv.id);
@@ -1526,36 +1447,52 @@ export class UniversalSession implements DispatchSession {
 				pendingToolCalls: activeTurn.pendingToolCalls,
 				steerQueueDepth: activeTurn.steeringQueue.length,
 				followUpQueueDepth: activeTurn.followUpQueue.length,
+				steeringInFlight: activeTurn.steeringInFlight,
 			};
-			const plan = planLiveDelivery({ ...liveInput, canInject: this.canSteerTurn(activeTurn) });
-			if (plan === "inject") {
+			let effectivePlan: LiveDeliveryPlan = planLiveDelivery({
+				...liveInput,
+				canInject: canSteerTurn(activeTurn),
+			});
+			let turnStillActive = true;
+			if (effectivePlan === "inject") {
 				if (await this.steerActiveTurn(activeTurn, text, attachments)) return;
-				// 注入没成（回合已结束 / 传输错误 / 通道缺失）：回到「没有注入通道」时的既有判定，
-				// 而不是另外发明一条回落路径——这样两种引擎的体验只有一处差别，就是真的注入了。
+				// 注入没成：如果 await 期间原回合已经自然收口，不再对已结束回合 abort，直接顺延开新一轮。
+				turnStillActive = this.activeTurns.get(targetConv.id) === activeTurn;
+				if (turnStillActive) {
+					effectivePlan = planLiveDelivery({
+						isSlash: liveInput.isSlash,
+						injectPreempts: activeTurn.driver.steerPreempts,
+						pendingToolCalls: activeTurn.pendingToolCalls,
+						steerQueueDepth: activeTurn.steeringQueue.length,
+						followUpQueueDepth: activeTurn.followUpQueue.length,
+						steeringInFlight: activeTurn.steeringInFlight,
+						canInject: false,
+					});
+				}
 			}
-			const fallback: LiveDeliveryPlan =
-				plan === "inject" ? planLiveDelivery({ ...liveInput, canInject: false }) : plan;
-			if (fallback === "enqueue-steer") {
-				const entry = createQueuedEntry(text, { clientId, attachments });
-				activeTurn.steeringQueue.push(entry);
-				this.flushSnapshot();
+			if (turnStillActive) {
+				if (effectivePlan === "enqueue-steer") {
+					const entry = createQueuedEntry(text, { clientId, attachments });
+					activeTurn.steeringQueue.push(entry);
+					this.flushSnapshot();
+					this.emitNotice(
+						"info",
+						"工具执行中：已插队，将在当前工具结束后立即处理",
+						"Tool running: steered — will run right after current tool finishes",
+					);
+					return;
+				}
 				this.emitNotice(
 					"info",
-					"工具执行中：已插队，将在当前工具结束后立即处理",
-					"Tool running: steered — will run right after current tool finishes",
+					"正在插队，中断当前生成并提交新问题...",
+					"Steering: aborting current turn and submitting prompt...",
 				);
-				return;
+				await this.abortConversation(targetConv.id);
 			}
-			this.emitNotice(
-				"info",
-				"正在插队，中断当前生成并提交新问题...",
-				"Steering: aborting current turn and submitting prompt...",
-			);
-			await this.abortConversation(targetConv.id);
 		}
 		// A historical conversation may still be replaying its native children; the
 		// transient ACP run owns the driver, so wait instead of failing "already running".
-		const pendingReplay = this.acpReplayPromises.get(targetConv.id);
+		const pendingReplay = this.acpReplay.promises.get(targetConv.id);
 		if (pendingReplay) {
 			try {
 				await pendingReplay;
@@ -1655,6 +1592,7 @@ export class UniversalSession implements DispatchSession {
 			streamingText: "",
 			streamingBlockRaw: "",
 			markerText: "",
+			steeringInFlight: false,
 			pendingToolResults: [],
 			steeringQueue: [],
 			followUpQueue: [],
@@ -1666,11 +1604,16 @@ export class UniversalSession implements DispatchSession {
 				sessionId: targetConv.driverSessionId,
 			}),
 			abortController: new AbortController(),
+			manualCompact: /^\/compact(?:\s|$)/i.test(text.trim()),
 		};
 		this.activeTurns.set(targetConv.id, turn);
 		startTurnTiming(targetConv);
 		const conv = targetConv;
 		const isCurrent = () => this.activeTurns.get(conv.id) === turn && !this.disposed;
+		// Reachability for native-subagent traffic is **connection-scoped**, not turn-scoped:
+		// a background child may keep running after `finalizeTurn` removed the turn. It only
+		// requires that the conversation (and the host) is still alive.
+		const isReachable = () => !this.disposed && this.conversations.has(conv.id);
 		const now = Date.now();
 
 		try {
@@ -1764,18 +1707,44 @@ export class UniversalSession implements DispatchSession {
 
 			/** Cards for the native children announced in this turn, by child session id. */
 			const rootSubagentCards = new Map<string, AcpSubagentCard>();
+			/**
+			 * Card writes are turn-agnostic: before finalize they join the live assistant
+			 * message; after the turn ended they land directly in the transcript, so a
+			 * background child's prompt/completion still reaches its card.
+			 */
+			const appendRootBlock = (block: UiContentBlock): void => {
+				if (turn.streamingMessage) {
+					turn.streamingMessage.content.push(block);
+					return;
+				}
+				conv.messages.push({
+					id: `a-${Date.now()}-${randomUUID().slice(0, 6)}`,
+					role: "assistant",
+					content: [block],
+					timestamp: Date.now(),
+					model: this.currentModel,
+				});
+				if (!conv.isEphemeral) this.store.queueWrite(turn.cwd, conv);
+				this.flushSnapshot();
+			};
 			const rootCardHost: AcpSubagentCardHost = {
 				append: (block) => {
-					turn.streamingMessage?.content.push(block);
+					appendRootBlock(block);
 				},
 				pushResult: (message) => {
-					turn.pendingToolResults.push(message);
+					if (this.activeTurns.get(conv.id) === turn) {
+						turn.pendingToolResults.push(message);
+						return;
+					}
+					conv.messages.push(message);
+					if (!conv.isEphemeral) this.store.queueWrite(turn.cwd, conv);
+					this.flushSnapshot();
 				},
 				touch: () => this.flushSnapshot(),
 			};
-			const settleAcpSubagents = () => {
-				for (const card of rootSubagentCards.values()) card.finishUnknown();
-				this.markAcpSubagentDescendantsUnknown(conv.id);
+			const settleAcpSubagents = (reason?: string) => {
+				for (const card of rootSubagentCards.values()) card.finishUnknown(reason);
+				markAcpSubagentDescendantsUnknown(this.acpHost(), conv.id, reason);
 			};
 			turn.settleSubagents = settleAcpSubagents;
 
@@ -1786,7 +1755,8 @@ export class UniversalSession implements DispatchSession {
 					if (!conv.isEphemeral) this.store.queueWrite(turn.cwd, conv);
 				},
 				onThinkingDelta: (delta: string) => {
-					if (delta) turn.turnTimer.first();
+					if (!delta) return;
+					turn.turnTimer.first();
 					turn.streamingThinking += delta;
 					if (!turn.streamingMessage) return;
 					const lastBlock = turn.streamingMessage.content.at(-1);
@@ -1796,6 +1766,7 @@ export class UniversalSession implements DispatchSession {
 						turn.streamingMessage.content.push({ type: "thinking", thinking: delta });
 					}
 					this.emitDelta(turn, { type: "thinking_delta", delta });
+					this.scheduleTurnCheckpoint(turn);
 				},
 				onTextDelta: (delta: string) => {
 					if (delta) turn.turnTimer.first();
@@ -1810,6 +1781,7 @@ export class UniversalSession implements DispatchSession {
 								stripTrailingIncomplete: true,
 							});
 							this.scheduleThrottledSnapshot();
+							this.scheduleTurnCheckpoint(turn);
 							return;
 						}
 						(lastBlock as UiTextBlock).text += delta;
@@ -1819,10 +1791,12 @@ export class UniversalSession implements DispatchSession {
 						turn.streamingMessage.content.push({ type: "text", text });
 						if (hasMarker) {
 							this.scheduleThrottledSnapshot();
+							this.scheduleTurnCheckpoint(turn);
 							return;
 						}
 					}
 					this.emitDelta(turn, { type: "text_delta", delta });
+					this.scheduleTurnCheckpoint(turn);
 				},
 				onToolStart: (callId: string, toolName: string, args: Record<string, unknown>) => {
 					turn.pendingToolCalls += 1;
@@ -1855,6 +1829,7 @@ export class UniversalSession implements DispatchSession {
 					};
 					turn.pendingToolResults.push(toolMsg);
 					this.scheduleThrottledSnapshot();
+					this.checkpointTurn(turn);
 				},
 				onTurnComplete: (meta) => {
 					this.finalizeTurn(turn, meta);
@@ -1869,6 +1844,8 @@ export class UniversalSession implements DispatchSession {
 					this.applyContextUsage(conv, usage.contextTokens, usage.contextWindow);
 					this.scheduleThrottledSnapshot();
 				},
+				onCompactionUpdate: (update) => this.handleCompactionUpdate(turn, update),
+				onCompactionSummaryChunk: (chunk) => this.handleCompactionSummaryChunk(turn, chunk),
 				onPlanUpdate: (steps) => {
 					this.updatePlan(steps, undefined, conv.id);
 				},
@@ -1882,16 +1859,19 @@ export class UniversalSession implements DispatchSession {
 				},
 				onSubagentReset: () => {
 					rootSubagentCards.clear();
-					this.removeAcpSubagentConversations(conv.id);
+					dropDeferredAcpSettles(this.acpHost(), conv.id);
+					removeAcpSubagentConversations(this.acpHost(), conv.id);
 				},
 				onSubagentSpawned: (info) => {
-					const childConv = this.ensureAcpSubagentConversation(conv, info);
+					const childConv = ensureAcpSubagentConversation(this.acpHost(), conv, info);
 					let card: AcpSubagentCard | null = null;
-					if (!info.replaying && turn.streamingMessage) {
+					if (!info.replaying) {
+						// Keep the card even after this turn finalized: a background child may be
+						// announced or finish while the connection stays open.
 						card = makeAcpSubagentCard(rootCardHost, childConv.id, info);
 						rootSubagentCards.set(info.sessionId, card);
 					}
-					return this.createAcpSubagentSink(childConv, info, isCurrent, card);
+					return createAcpSubagentSink(this.acpHost(), childConv, info, isReachable, card);
 				},
 				onSubagentMessage: (message) => {
 					// The parent transcript is already in keel's store; replaying it would duplicate it.
@@ -1905,11 +1885,26 @@ export class UniversalSession implements DispatchSession {
 						rootSubagentCards.get(message.senderSessionId)?.reply(text);
 					}
 				},
+				onSubagentClosed: (reason) => {
+					// The connection is gone while some children were still live: settle their
+					// cards and say why the result is unknown. A normal turn end never fires this.
+					const why =
+						reason === "connection-lost"
+							? pick(this.lang, "与引擎的连接中断，子代理结果未知", "Engine connection lost; subagent result unknown")
+							: reason === "abort" || reason === "dispose"
+								? pick(
+										this.lang,
+										"父回合已中止或会话关闭，子代理结果未知",
+										"Parent turn aborted or conversation closed; subagent result unknown",
+									)
+								: undefined;
+					runDeferredAcpSettles(this.acpHost(), conv.id, why);
+					markAcpSubagentDescendantsUnknown(this.acpHost(), conv.id, why);
+				},
 				// Engine permission request (Claude Code `can_use_tool`) -> reuse the same
 				// tool_approval_* messages the pi engine already drives the approval dialog with.
-				// NOTE: do NOT flushSnapshot() here — the frontend merges `approval` from
-				// `snapshot.pendingApproval`, which this session never sets, so a snapshot right
-				// after this message wipes the dialog before it can be shown.
+				// NOTE: no flushSnapshot() right after this frame — the dialog is immediate.
+				// A later full snapshot restores it from `state.pendingApprovals` anyway.
 				// An engine prompt has no durable rule store behind it, so the answer is always
 				// one-shot: "always allow for this conversation" would be a lie (scopeless).
 				supportsApproval: true,
@@ -1932,14 +1927,24 @@ export class UniversalSession implements DispatchSession {
 			};
 
 			let internalMcpToken: string | null = null;
+			let releaseInternalTools: (() => void) | null = null;
 			try {
 				// Must return: async sink methods (onApprovalRequest wiring, future ones) rely on
 				// the value/promise; the original form swallowed it, so callers waited forever.
-				const guardedSink = this.guardSink(sink, isCurrent);
+				const guardedSink = this.guardSink(sink, isCurrent, isReachable);
 				driver.setSystemPromptAppendix?.(this.markerSvc.buildGuidance().trim());
 				const mcpUrl = this.internalMcpUrl?.();
 				const bridgeConfig = resolveToolBridgeConfig(this.stateStore?.getSettingsSnapshot(this.clientId), this.engine);
-				if (bridgeConfig.enabled && mcpUrl && driver.capabilities.mcpTransport === "http") {
+				// 宿主工具进引擎只有一条判据（能不能进程内收），两条运输方式，同一份 `buildInternalMcpTools()`：
+				// 进程内 ToolSource 优先，否则才走内部 MCP 端点。`capabilities` 未声明（旧驱动 / 测试 mock）= 没有进程内通道。
+				if (driver.capabilities?.inProcessTools) {
+					if (bridgeConfig.enabled) {
+						driver.setInternalTools?.(this.buildInternalMcpTools(conv.id));
+						releaseInternalTools = () => driver.setInternalTools?.(null);
+					} else {
+						driver.setInternalTools?.(null);
+					}
+				} else if (bridgeConfig.enabled && mcpUrl && driver.capabilities.mcpTransport === "http") {
 					internalMcpToken = internalMcpRegistry.register({
 						clientId: this.clientId,
 						conversationId: conv.id,
@@ -1951,8 +1956,36 @@ export class UniversalSession implements DispatchSession {
 				} else {
 					driver.setInternalMcp?.(null);
 				}
+				const parallelOn = this.stateStore?.getSettings(this.clientId)?.parallelReminderEnabled !== false;
+				const peers = parallelOn ? (this.parallelPeersProvider?.()?.(turn.cwd, conv.id, this.clientId) ?? []) : [];
+				if (parallelOn && peers.length > 0) {
+					const shown = peers
+						.map((o) =>
+							o.sameClient
+								? o.isSubagent
+									? `本窗口子代理「${o.title}」`
+									: `本窗口「${o.title}」`
+								: `另一处「${o.title}」`,
+						)
+						.slice(0, 3)
+						.join("、");
+					const more = peers.length > 3 ? `等 ${peers.length} 处` : "";
+					this.emitNotice(
+						"info",
+						`同项目并行提醒：${shown}${more}正在同一项目运行。你可以继续（适合改不同文件），改动同一文件前请先确认；拿不准就等它跑完。`,
+						`Parallel-work notice: ${shown}${more ? " and more" : ""} running in the same project. You may continue (fine for different files); confirm before touching the same files, or wait for it to finish when unsure.`,
+					);
+				}
+				const claimBriefing = claimBriefingText({
+					cwd: turn.cwd,
+					self: { convId: conv.id, title: conv.title },
+					claims: refreshClaimsForTurn(this.claimStore?.(), turn.cwd, conv.id),
+					peers,
+					touches: () => extractTouches(conv.messages as never),
+				});
+				const basePrompt = effectiveRebuiltContext ? `${effectiveRebuiltContext}\n\n${finalPrompt}` : finalPrompt;
 				await driver.sendPrompt(
-					effectiveRebuiltContext ? `${effectiveRebuiltContext}\n\n${finalPrompt}` : finalPrompt,
+					claimBriefing ? `${basePrompt}\n\n${claimBriefing}` : basePrompt,
 					effectiveAttachments,
 					guardedSink,
 				);
@@ -1969,45 +2002,16 @@ export class UniversalSession implements DispatchSession {
 						driver.setInternalMcp?.(null);
 					}
 				}
+				if (releaseInternalTools) {
+					const active = this.activeTurns.get(conv.id);
+					if (!this.disposed && (!active || active === turn)) releaseInternalTools();
+				}
 			}
 		} catch (err) {
 			if (!isCurrent()) return;
 			this.finalizeTurn(turn);
 			this.emitNotice("error", String(err), String(err));
 		}
-	}
-
-	/**
-	 * 回合被中断（stop / 驱动报错 / ACP 超时）时，已经发出去的 toolCall 拿不到结果。
-	 * 转录里留一条没有 `toolResult` 的调用，前端就会永远显示「运行中」，与左栏「已完成」矛盾（#1113）；
-	 * 这里补一条终态结果，保证落盘数据自洽。正常收尾的回合已有配对结果，是纯 no-op。
-	 * 判据与文案单源在 `packages/keel/src/dangling-tools.ts`（pi 侧修转录文件用的是同一套），
-	 * 本层只负责把合成结果当场落进会话，不另写第二套「哪些调用没结果」的规则。
-	 */
-	private closeOrphanToolCalls(conv: UniversalConversation, turnStartId?: string): number {
-		// 只扫**本回合**（从本轮 assistant 消息到转录末尾）：历史回合的孤儿不在每次收尾时重扫——
-		// 把陈年结果补在转录末尾会破坏「调用后面紧跟结果」的配对语义（重建上下文尤其敏感），
-		// 历史数据交给前端判 `interrupted` 兜底（#1113）。
-		const start = turnStartId ? conv.messages.findIndex((m) => m.id === turnStartId) : -1;
-		if (start < 0) return 0;
-		const dangling = findDanglingToolCalls(conv.messages.slice(start));
-		if (dangling.length === 0) return 0;
-		const text = danglingToolResultText("interrupted");
-		for (const call of dangling) {
-			conv.messages.push({
-				id: `t-${call.toolCallId}`,
-				role: "toolResult",
-				toolCallId: call.toolCallId,
-				content: [{ type: "text", text }],
-				isError: true,
-				timestamp: Date.now(),
-			});
-		}
-		return dangling.length;
-	}
-
-	private canSteerTurn(turn: ActiveUniversalTurn): boolean {
-		return turn.driver.getEngineCapabilities?.().steer !== false;
 	}
 
 	/**
@@ -2021,57 +2025,179 @@ export class UniversalSession implements DispatchSession {
 		attachments?: PromptAttachment[],
 	): Promise<boolean> {
 		const conv = turn.conv;
-		let finalPrompt: string;
-		let effectiveAttachments: ReturnType<typeof materializeUploads>;
+		turn.steeringInFlight = true;
 		try {
-			const availableSkills = await this.collectUniversalSkills(turn.cwd);
-			if (this.activeTurns.get(conv.id) !== turn) return false;
-			const scanResult = scanAtMentions(text, turn.cwd, availableSkills, attachments ?? []);
-			effectiveAttachments = materializeUploads([...(attachments ?? []), ...scanResult.detectedAttachments], {
-				clientId: this.clientId,
-				dataDir: this.dataDir,
-				maxInlineImageBytes: turn.driver.maxInlineImageBytes,
-			});
-			finalPrompt = formatPromptWithSkills(text, scanResult.detectedSkills);
-		} catch {
-			return false;
-		}
-		let outcome: SteerOutcome;
-		try {
-			outcome = await turn.driver.steer(finalPrompt, effectiveAttachments);
-		} catch {
-			return false;
-		}
-		if (outcome !== "injected") {
-			// `unsupported` 已由驱动自己落到能力位上（`getEngineCapabilities().steer === false`），
-			// 这里只需让界面立刻知道，不再维护第二份状态。
-			if (outcome === "unsupported") this.flushSnapshot();
-			return false;
-		}
-		// 注入是异步的（含 30s RPC 超时）：回来时这一轮可能已经收口。此时**内容不能丢**
-		// （引擎已经收下了），但也不能再给它开一条新的流式消息——那会留下一个永远等不到
-		// 后续的空消息。判定只影响「要不要开新段」，不影响「要不要落账」。
-		const turnStillLive = this.activeTurns.get(conv.id) === turn;
+			let finalPrompt: string;
+			let effectiveAttachments: ReturnType<typeof materializeUploads>;
+			try {
+				const availableSkills = await this.collectUniversalSkills(turn.cwd);
+				if (this.activeTurns.get(conv.id) !== turn) return false;
+				// 技能扫描期间如果刚启动了工具，抢占式注入不能再发，否则会掐断该工具。
+				if (turn.driver.steerPreempts && turn.pendingToolCalls > 0) return false;
+				const scanResult = scanAtMentions(text, turn.cwd, availableSkills, attachments ?? []);
+				effectiveAttachments = materializeUploads([...(attachments ?? []), ...scanResult.detectedAttachments], {
+					clientId: this.clientId,
+					dataDir: this.dataDir,
+					maxInlineImageBytes: turn.driver.maxInlineImageBytes,
+				});
+				finalPrompt = formatPromptWithSkills(text, scanResult.detectedSkills);
+			} catch {
+				return false;
+			}
+			let outcome: SteerOutcome;
+			try {
+				outcome = await turn.driver.steer(finalPrompt, effectiveAttachments);
+			} catch {
+				return false;
+			}
+			if (outcome !== "injected") {
+				// `unsupported` 已由驱动自己落到能力位上（`getEngineCapabilities().steer === false`），
+				// 这里只需让界面立刻知道，不再维护第二份状态。
+				if (outcome === "unsupported") this.flushSnapshot();
+				return false;
+			}
+			// 注入是异步的（含 30s RPC 超时）：回来时这一轮可能已经收口。此时**内容不能丢**
+			// （引擎已经收下了），但也不能再给它开一条新的流式消息——那会留下一个永远等不到
+			// 后续的空消息。判定只影响「要不要开新段」，不影响「要不要落账」。
+			const turnStillLive = this.activeTurns.get(conv.id) === turn;
 
-		// Split the assistant stretch at the injection point so the user message
-		// lands between what the model said before and after the steer, then start
-		// a fresh streaming message for the continuation.
-		this.flushAssistantStretch(turn);
-		const now = Date.now();
-		conv.messages.push({
-			id: `u-${now}-${randomUUID().slice(0, 6)}`,
-			role: "user",
-			content: [{ type: "text", text }],
-			timestamp: now,
-		});
-		if (effectiveAttachments.length > 0) {
-			for (const card of createAttachmentUiMessages(effectiveAttachments, now)) conv.messages.push(card);
+			// Split the assistant stretch at the injection point so the user message
+			// lands between what the model said before and after the steer, then start
+			// a fresh streaming message for the continuation.
+			this.flushAssistantStretch(turn);
+			const now = Date.now();
+			conv.messages.push({
+				id: `u-${now}-${randomUUID().slice(0, 6)}`,
+				role: "user",
+				content: [{ type: "text", text }],
+				timestamp: now,
+			});
+			if (effectiveAttachments.length > 0) {
+				for (const card of createAttachmentUiMessages(effectiveAttachments, now)) conv.messages.push(card);
+			}
+			conv.updatedAt = now;
+			if (!conv.isEphemeral) void this.store.saveConversation(turn.cwd, conv).catch(() => undefined);
+			this.sessionDrafts.delete(conv.id);
+			this.emitConversations();
+			if (turnStillLive) {
+				turn.streamingMessage = {
+					id: `a-${now}-${randomUUID().slice(0, 6)}`,
+					role: "assistant",
+					content: [],
+					timestamp: now,
+					model: this.currentModel,
+				};
+			}
+			this.flushSnapshot();
+			return true;
+		} finally {
+			turn.steeringInFlight = false;
 		}
-		conv.updatedAt = now;
-		if (!conv.isEphemeral) void this.store.saveConversation(turn.cwd, conv).catch(() => undefined);
-		this.sessionDrafts.delete(conv.id);
-		this.emitConversations();
-		if (turnStillLive) {
+	}
+
+	/**
+	 * ACP `compaction_update` → the existing compaction banner / summary card.
+	 * The terminal frame carries the complete summary; a chunk-only engine still
+	 * gets its text from `handleCompactionSummaryChunk`.
+	 */
+	private handleCompactionUpdate(turn: ActiveUniversalTurn, update: AgentCompactionUpdate): void {
+		if (!update.compactionId) return;
+		const status = update.status;
+		if (status === "in_progress") {
+			this.startCompaction(turn, update.compactionId, update.summary);
+			return;
+		}
+		if (status === "completed" || status === "failed" || status === "cancelled") {
+			this.finishCompaction(turn, update.compactionId, status, update.summary, update.error);
+		}
+	}
+
+	private handleCompactionSummaryChunk(turn: ActiveUniversalTurn, chunk: AgentCompactionSummaryChunk): void {
+		if (!chunk.compactionId || !chunk.text) return;
+		// ACP: the first frame seen for an id creates the compaction, so a chunk may
+		// arrive before the in_progress update. Treat it as the start.
+		if (turn.compaction?.id !== chunk.compactionId) this.startCompaction(turn, chunk.compactionId);
+		const state = turn.compaction;
+		if (state?.id === chunk.compactionId) state.summary += chunk.text;
+	}
+
+	private startCompaction(turn: ActiveUniversalTurn, compactionId: string, summary?: string): void {
+		if (this.activeTurns.get(turn.conv.id) !== turn) return;
+		if (turn.compaction?.id === compactionId) {
+			if (summary) turn.compaction.summary = summary;
+			return;
+		}
+		const stats = this.ensureStats(turn.conv);
+		const tokens = stats.contextUsage.tokens;
+		const percent = stats.contextUsage.percent;
+		const reason = turn.manualCompact ? "manual" : percent !== null && percent >= 100 ? "overflow" : "threshold";
+		const compaction: ActiveCompaction = {
+			id: compactionId,
+			reason,
+			startedAt: Date.now(),
+			summary: summary ?? "",
+			...(typeof tokens === "number" && Number.isFinite(tokens) ? { tokensBefore: tokens } : {}),
+		};
+		turn.compaction = compaction;
+		this.flushSnapshot();
+	}
+
+	private finishCompaction(
+		turn: ActiveUniversalTurn,
+		compactionId: string,
+		status: "completed" | "failed" | "cancelled",
+		summary?: string,
+		error?: string,
+	): void {
+		const live = this.activeTurns.get(turn.conv.id) === turn;
+		const state = turn.compaction?.id === compactionId ? turn.compaction : undefined;
+		const text = (summary ?? "").trim() || state?.summary.trim() || "";
+		const tokensBefore = state?.tokensBefore;
+		if (turn.compaction?.id === compactionId) turn.compaction = undefined;
+
+		if (status === "failed") {
+			const detail = (error ?? "").trim();
+			this.emitNotice(
+				"error",
+				`压缩失败${detail ? `：${detail}` : ""}`,
+				`Compaction failed${detail ? `: ${detail}` : ""}`,
+			);
+			this.flushSnapshot();
+			return;
+		}
+		if (status === "cancelled") {
+			this.emitNotice("info", "压缩已取消", "Compaction cancelled");
+			this.flushSnapshot();
+			return;
+		}
+		if (!text) {
+			this.flushSnapshot();
+			return;
+		}
+
+		const cardId = `c-${compactionId}`;
+		if (turn.conv.messages.some((m) => m.id === cardId)) {
+			// The SDK can duplicate terminal compact_result frames; the first one
+			// already inserted the card (and split the stretch).
+			this.flushSnapshot();
+			return;
+		}
+		const card: UiMessage = {
+			id: cardId,
+			role: "compactionSummary",
+			content: [{ type: "text", text }],
+			timestamp: Date.now(),
+			...(tokensBefore !== undefined ? { tokensBefore } : {}),
+			// Claude's folded history lives in the CLI/transcript, not in a card-local
+			// `compactedMessages` list: the "view compacted history" action would 404.
+			historyAvailable: false,
+		};
+		// Put the card where the compaction finished: flush what came before, insert
+		// the card, then open a fresh assistant stretch for what follows.
+		if (live) this.flushAssistantStretch(turn);
+		turn.conv.messages.push(card);
+		if (live) {
+			const now = Date.now();
 			turn.streamingMessage = {
 				id: `a-${now}-${randomUUID().slice(0, 6)}`,
 				role: "assistant",
@@ -2080,8 +2206,8 @@ export class UniversalSession implements DispatchSession {
 				model: this.currentModel,
 			};
 		}
+		if (!turn.conv.isEphemeral) this.store.queueWrite(turn.cwd, turn.conv);
 		this.flushSnapshot();
-		return true;
 	}
 
 	/**
@@ -2099,6 +2225,10 @@ export class UniversalSession implements DispatchSession {
 					}
 				}
 			}
+			// 落盘前清掉纯空白 thinking 块，避免对话结束后多出空思考胶囊
+			turn.streamingMessage.content = turn.streamingMessage.content.filter(
+				(block) => !(block.type === "thinking" && !(typeof block.thinking === "string" && block.thinking.trim())),
+			);
 			// 首 token 之前就插队时这一段是空的：推进转录只会在对话里留一个空气泡。
 			if (turn.streamingMessage.content.length > 0) {
 				turn.stretchStartId ??= turn.streamingMessage.id;
@@ -2129,8 +2259,56 @@ export class UniversalSession implements DispatchSession {
 		});
 	}
 
+	private checkpointTurn(turn: ActiveUniversalTurn): void {
+		if (this.disposed || turn.conv.isEphemeral) return;
+		if (this.activeTurns.get(turn.conv.id) !== turn) return;
+		if (turn.checkpointTimer) {
+			clearTimeout(turn.checkpointTimer);
+			turn.checkpointTimer = null;
+		}
+		const extra: UiMessage[] = [];
+		if (turn.streamingMessage && turn.streamingMessage.content.length > 0) {
+			const cleaned = turn.streamingMessage.content.filter(
+				(block) => !(block.type === "thinking" && !(typeof block.thinking === "string" && block.thinking.trim())),
+			);
+			if (cleaned.length > 0) {
+				const hasMarker = turn.streamingText.includes("[[");
+				extra.push({
+					...turn.streamingMessage,
+					content: hasMarker
+						? cleaned.map((b) =>
+								b.type === "text" && typeof b.text === "string" ? { ...b, text: stripMarkers(b.text) } : b,
+							)
+						: cleaned,
+				});
+			}
+		}
+		if (turn.pendingToolResults.length > 0) {
+			extra.push(...turn.pendingToolResults);
+		}
+		if (extra.length === 0) return;
+		this.store.queueWrite(turn.cwd, {
+			...turn.conv,
+			messages: [...turn.conv.messages, ...extra],
+			updatedAt: Date.now(),
+		});
+	}
+
+	private scheduleTurnCheckpoint(turn: ActiveUniversalTurn): void {
+		if (this.disposed || turn.conv.isEphemeral || turn.checkpointTimer) return;
+		turn.checkpointTimer = setTimeout(() => {
+			turn.checkpointTimer = null;
+			this.checkpointTurn(turn);
+		}, 2000);
+		turn.checkpointTimer.unref?.();
+	}
+
 	private finalizeTurn(turn: ActiveUniversalTurn, meta?: AgentTurnMeta): void {
 		if (this.activeTurns.get(turn.conv.id) !== turn) return;
+		if (turn.checkpointTimer) {
+			clearTimeout(turn.checkpointTimer);
+			turn.checkpointTimer = null;
+		}
 		this.askWaiter.cancelConversation(turn.conv.id, "Turn ended");
 		turn.turnTimer.end();
 		turn.turnTimer.clear();
@@ -2143,7 +2321,19 @@ export class UniversalSession implements DispatchSession {
 			at: Date.now(),
 		});
 		this.activeTurns.delete(turn.conv.id);
-		turn.settleSubagents?.();
+		// 在 settle 之前数：settle 会把仍 streaming 的原生子行标成 unknown。
+		noteAcpSubagentTurnEnd(this.acpHost(), turn.conv.id);
+		// The ACP connection stays open after this turn. If native children are still live,
+		// the turn ended for the user but not for them: keep their rows/cards live and settle
+		// them only when they finish (or when a forced close arrives).
+		// 原生子代理的活性只有一个来源（驱动 → 槽），回合收尾、孤儿收口、保活结算都用这一份，
+		// 不再另外走会话表再算一遍「谁还在跑」。
+		const liveNativeChildren = turn.driver.liveSubagentSessionIds?.() ?? [];
+		// 还有活子代理就把结算推迟，否则当场结算（规则本体在 `acp-subagent-runtime.ts`）。
+		settleAcpSubagentsAtTurnEnd(this.acpHost(), turn.conv.id, liveNativeChildren, turn.settleSubagents);
+		// A terminal frame that never arrived must not leave a banner (or a compaction
+		// gate) behind; the turn is over either way.
+		turn.compaction = undefined;
 		if (this.activeTurns.size === 0 && this.snapshotTimer) {
 			clearTimeout(this.snapshotTimer);
 			this.snapshotTimer = null;
@@ -2153,7 +2343,8 @@ export class UniversalSession implements DispatchSession {
 		this.flushAssistantStretch(turn);
 		// 从**本回合第一段** assistant 消息往后扫（只收本回合，不重扫历史）。
 		// 插队会把回合切成多段，用最后一段当起点会漏掉前面几段里的孤儿调用（#1113 的老形态）。
-		this.closeOrphanToolCalls(conv, turn.stretchStartId);
+		// 仍在跑的原生子代理卡不算孤儿：连接还会给它结果，不能提前写 `interrupted`。
+		closeOrphanToolCalls(conv, turn.stretchStartId, new Set(liveNativeChildren.map(acpSubagentCardId)));
 
 		const stats = this.ensureStats(conv);
 
@@ -2234,18 +2425,32 @@ export class UniversalSession implements DispatchSession {
 	/**
 	 * Wrap a sink so late callbacks from a superseded turn are dropped.
 	 *
+	 * Root-stream callbacks are turn-scoped. Native-subagent and approval callbacks are
+	 * **connection-scoped**: they must keep flowing after `finalizeTurn` removed the turn,
+	 * while the ACP connection still owns the conversation (background children). Only the
+	 * conversation being gone (or the host disposed) ends their reachability.
+	 *
 	 * Only *functions* are wrapped: plain data such as `supportsApproval` must pass through
 	 * unchanged, otherwise `sink.supportsApproval === true` reads as a function and the
 	 * driver concludes there is no approval channel. The wrapper also has to return the
 	 * call's value, or async sink methods never resolve.
 	 */
-	private guardSink(sink: AgentEventSink, isCurrent: () => boolean): AgentEventSink {
+	private guardSink(sink: AgentEventSink, isCurrent: () => boolean, isReachable: () => boolean): AgentEventSink {
+		const reachableKeys = new Set<keyof AgentEventSink>([
+			"onSubagentSpawned",
+			"onSubagentMessage",
+			"onSubagentReset",
+			"onSubagentClosed",
+			"onApprovalRequest",
+			"onAskUserQuestions",
+		]);
 		return new Proxy(sink, {
 			get: (target, key: keyof AgentEventSink) => {
 				const value = target[key];
 				if (typeof value !== "function") return value;
+				const allowed = reachableKeys.has(key) ? isReachable : isCurrent;
 				return (...args: unknown[]) => {
-					if (!isCurrent()) return undefined;
+					if (!allowed()) return undefined;
 					return (value as (...args: unknown[]) => unknown).apply(target, args);
 				};
 			},
@@ -2273,7 +2478,22 @@ export class UniversalSession implements DispatchSession {
 		},
 	): void {
 		const id = `${opts?.idPrefix ?? ""}${requestId}`;
-		if (this.sinks.size === 0) {
+		const convId = opts?.conversationId;
+		const frame: Extract<ServerMessage, { type: "tool_approval_pending" }> = {
+			type: "tool_approval_pending",
+			id,
+			toolCallId: `tc-${requestId}`,
+			toolName,
+			params,
+			reason: opts?.reason ?? "",
+			reasonEn: opts?.reasonEn ?? "",
+			scopeless: true,
+			argsEditable: driver.supportsApprovalEdit === true,
+			...(opts?.conversationTitle ? { conversationTitle: opts.conversationTitle } : {}),
+			...(convId ? { conversationId: convId } : {}),
+			...(opts?.suggestions ? { suggestions: opts.suggestions } : {}),
+		};
+		if (this.sinks.size === 0 && !this.canWaitForDetachedClient()) {
 			void driver.respondApproval(requestId, "deny", undefined, "no attached client");
 			this.emitNotice(
 				"warning",
@@ -2282,7 +2502,13 @@ export class UniversalSession implements DispatchSession {
 			);
 			return;
 		}
-		this.pendingApprovals.set(id, { requestId, toolName, driver, conversationId: opts?.conversationId });
+		this.pendingApprovals.set(id, {
+			requestId,
+			toolName,
+			driver,
+			conversationId: opts?.conversationId,
+			frame,
+		});
 		const timeoutMs = unattendedApprovalTimeoutMs(this.clientId);
 		if (timeoutMs !== null) {
 			const timer = setTimeout(() => {
@@ -2301,20 +2527,7 @@ export class UniversalSession implements DispatchSession {
 			timer.unref?.();
 			this.approvalTimers.set(id, timer);
 		}
-		const convId = opts?.conversationId;
-		this.send({
-			type: "tool_approval_pending",
-			id,
-			toolCallId: `tc-${requestId}`,
-			toolName,
-			params,
-			reason: opts?.reason ?? "",
-			reasonEn: opts?.reasonEn ?? "",
-			scopeless: true,
-			...(opts?.conversationTitle ? { conversationTitle: opts.conversationTitle } : {}),
-			...(convId ? { conversationId: convId } : {}),
-			...(opts?.suggestions ? { suggestions: opts.suggestions } : {}),
-		});
+		this.send(frame);
 	}
 
 	resolveToolApproval(
@@ -2528,6 +2741,150 @@ export class UniversalSession implements DispatchSession {
 		});
 	}
 
+	async setPlanMode(enabled: boolean, conversationId?: string): Promise<void> {
+		const conv = this.conversations.get(conversationId ?? this.activeConvId);
+		if (!conv || conv.planMode === enabled) return;
+		conv.planMode = enabled;
+		conv.updatedAt = Date.now();
+		this.conversationDriver(conv).setPlanMode?.(enabled);
+		const notice = planModeNoticeText(enabled);
+		this.emitNotice("info", notice.text, notice.textEn);
+		if (!conv.isEphemeral) void this.store.saveConversation(conv.cwd ?? this.cwd, conv).catch(() => undefined);
+		this.flushSnapshot();
+	}
+
+	/** 派活路由本体在 `server/universal/delegate-dispatch.ts`（分支可直测）；这里只接宿主能力。 */
+	private maybeDispatchToDelegate(conv: UniversalConversation, text: string): boolean {
+		if (conv.delegateMode !== true) return false;
+		return dispatchToDelegate(
+			{
+				getConversation: (id) =>
+					this.conversations.get(id) ?? this.store.loadConversation(conv.cwd ?? this.cwd, id) ?? undefined,
+				createExecutor: (parent, title) => {
+					const exec = this.createEmptyConversation(title, false);
+					exec.cwd = parent.cwd ?? this.cwd;
+					this.conversations.set(exec.id, exec);
+					void this.store.saveConversation(exec.cwd, exec).catch(() => undefined);
+					this.emitConversations();
+					return exec;
+				},
+				setDelegateConvId: (parentId, execId) => {
+					const parent = this.conversations.get(parentId);
+					if (!parent) return;
+					parent.delegateConvId = execId ?? undefined;
+					void this.store.saveConversation(parent.cwd ?? this.cwd, parent).catch(() => undefined);
+				},
+				sendTo: (executor, trimmed) => {
+					void this.prompt(trimmed, undefined, false, executor)
+						.then(() => {
+							const notice = delegateCompletionNotice(executor);
+							if (notice) this.emitNotice("info", notice.text, notice.textEn);
+							this.flushSnapshot();
+						})
+						.catch(() => undefined);
+				},
+				notice: (level, text, textEn) => this.emitNotice(level, text, textEn),
+				lang: () => this.lang,
+				flush: () => this.flushSnapshot(),
+			},
+			conv,
+			text,
+		);
+	}
+
+	/**
+	 * 跨引擎交接：把当前对话的**任务状态**（不是逐条历史）交给另一个引擎，新建一条目标对话。
+	 * 源对话保持不动；目标对话带 `handoffFrom`，首轮上下文由 `pendingContextRebuild` 注入简报。
+	 *
+	 * `detailed = true` 时先让模型生成摘要（一次额外调用）；没有摘要器就**失败**，不静默降级。
+	 */
+	async handoffConversation(
+		conversationId: string,
+		targetEngine: string,
+		options: { readonly detailed?: boolean } = {},
+	): Promise<string | null> {
+		const source = this.conversations.get(conversationId) ?? this.store.loadConversation(this.cwd, conversationId);
+		if (!source) return null;
+		if (source.engine === targetEngine) {
+			this.emitNotice("warning", "目标引擎与当前对话相同，无需交接", "Target engine is the same; nothing to hand off");
+			return null;
+		}
+
+		let summary: string | undefined;
+		if (options.detailed) {
+			// 「先生成简报」= 先让源引擎压缩当前对话（一次真实的模型调用），再把压缩摘要带进简报。
+			// 不支持手动压缩的引擎明确失败，不假装生成了摘要。
+			const canCompact = Boolean(this.conversationDriver(source).handlesNativeSlashCommand?.("compact"));
+			if (!canCompact) {
+				this.emitNotice(
+					"error",
+					`${this.driver.name} 引擎不支持手动压缩，无法「先生成简报」；请改用直接交接`,
+					`${this.driver.name} does not support manual compaction, so a briefing cannot be generated; use direct handoff`,
+				);
+				return null;
+			}
+			try {
+				await this.prompt("/compact", undefined, false, source);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				this.emitNotice("error", `生成交接简报失败：${message}`, `Handoff briefing failed: ${message}`);
+				return null;
+			}
+			const card = [...source.messages].reverse().find((message) => message.role === "compactionSummary");
+			summary = card ? messageText(card) : undefined;
+		}
+		const plan = this.planStore.getPlan(source.id, source.id);
+		const brief = buildHandoffBrief({
+			conversation: {
+				id: source.id,
+				title: source.title,
+				engine: source.engine ?? this.engine,
+				messages: source.messages,
+			},
+			...(plan?.steps ? { planSteps: plan.steps.map((step) => ({ text: step.content, status: step.status })) } : {}),
+			...(summary ? { summary } : {}),
+		});
+
+		const target = this.createEmptyConversation(source.title, false);
+		const at = Date.now();
+		target.cwd = source.cwd ?? this.cwd;
+		target.engine = targetEngine;
+		target.handoffFrom = { conversationId: source.id, engine: source.engine ?? this.engine, at };
+		// 简报作为一条卡片消息落库：用户看得见带了什么，首轮上下文由重建机制注入同一条文本。
+		target.messages = [
+			{
+				id: `handoff-${at}`,
+				role: "user",
+				content: [{ type: "text", text: renderHandoffPrompt(brief, this.lang === "zh" ? "zh" : "en") }],
+				timestamp: at,
+				customType: "handoff",
+			},
+		];
+		target.pendingContextRebuild = true;
+		this.conversations.set(target.id, target);
+		this.activeConvId = target.id;
+		if (!target.isEphemeral) await this.store.saveConversation(target.cwd, target);
+		this.emitConversations();
+		this.flushSnapshot();
+		this.emitNotice(
+			"info",
+			`已交接给 ${targetEngine}（只带简报与最近几轮，原对话保留）`,
+			`Handed off to ${targetEngine} (brief + recent turns only; source kept)`,
+		);
+		return target.id;
+	}
+	async setDelegateMode(enabled: boolean, conversationId?: string): Promise<void> {
+		const conv = this.conversations.get(conversationId ?? this.activeConvId);
+		if (!conv || conv.delegateMode === enabled) return;
+		conv.delegateMode = enabled;
+		conv.updatedAt = Date.now();
+		this.conversationDriver(conv).setDelegateMode?.(enabled);
+		const notice = delegateNoticeText(enabled);
+		this.emitNotice("info", notice.text, notice.textEn);
+		if (!conv.isEphemeral) void this.store.saveConversation(conv.cwd ?? this.cwd, conv).catch(() => undefined);
+		this.flushSnapshot();
+	}
+
 	async renameConversation(id: string, name: string): Promise<void> {
 		const trimmed = (name ?? "").trim();
 		if (!trimmed) return;
@@ -2621,6 +2978,7 @@ export class UniversalSession implements DispatchSession {
 			}
 			this.conversationDrivers.delete(conv.id);
 			this.conversations.delete(conv.id);
+			this.uiBridge.release(conv.id);
 			this.sessionDrafts.delete(conv.id);
 			this.sessionCwdById.delete(conv.id);
 			if (this.activeConvId === conv.id) activeRemoved = true;
@@ -2690,6 +3048,8 @@ export class UniversalSession implements DispatchSession {
 		}
 		this.conversationDrivers.delete(id);
 		this.conversations.delete(id);
+		// 对话没了，插件命令 / 扩展写的桌面部到此为止（条目只有这一个回收时机）。
+		this.uiBridge.release(id);
 		this.sessionDrafts.delete(id);
 
 		if (this.activeConvId === id) {
@@ -2748,11 +3108,12 @@ export class UniversalSession implements DispatchSession {
 		}
 	}
 
-	saveDraft(sessionId: string, text: string, ts: number): void {
-		if (!text) {
+	saveDraft(sessionId: string, text: string, ts: number, attachments?: QueuedPromptAttachment[]): void {
+		const refs = normalizeDraftAttachments(attachments);
+		if (!text && refs.length === 0) {
 			this.sessionDrafts.delete(sessionId);
 		} else {
-			this.sessionDrafts.set(sessionId, { text, ts: ts || Date.now() });
+			this.sessionDrafts.set(sessionId, { text, attachments: refs, ts: ts || Date.now() });
 		}
 	}
 
@@ -2953,6 +3314,7 @@ export class UniversalSession implements DispatchSession {
 		const questionsByConversation = new Map(
 			this.askWaiter.list().map((question) => [question.conversationId, question]),
 		);
+		const editedAtById = new Map(listed.map((c) => [c.id, lastUserMessageAt(c.messages)]));
 		const convs: ConversationSummary[] = listed.map((c) => ({
 			id: c.id,
 			title: c.title,
@@ -2962,6 +3324,9 @@ export class UniversalSession implements DispatchSession {
 			isSubagent: Boolean(c.isSubagent),
 			pinned: Boolean(c.pinned),
 			sessionId: c.id,
+			...(c.handoffFrom
+				? { handoffFrom: { conversationId: c.handoffFrom.conversationId, engine: c.handoffFrom.engine } }
+				: {}),
 			...(questionsByConversation.has(c.id)
 				? {
 						hasQuestion: true,
@@ -2970,13 +3335,17 @@ export class UniversalSession implements DispatchSession {
 					}
 				: {}),
 			modified: c.updatedAt,
+			...(editedAtById.get(c.id) ? { editedAt: editedAtById.get(c.id) } : {}),
 			rowKind: conversationRowKind({
 				isStreaming: Boolean(this.activeTurns.has(c.id) || c.subagentStreaming),
 				isSubagent: c.isSubagent,
 				parentId: c.subagentParentId,
 				pinned: c.pinned,
 				isEphemeral: c.isEphemeral,
-				hasHistoryRow: UniversalSession.hasHistoryRow(c),
+				hasQuestion: questionsByConversation.has(c.id),
+				// 「已发出去的」而不是「该发的」：`hasHistoryRow` 的判据不看 `limit`，拿它收口会让
+				// 超出当前页的对话在左栏两行都不出（历史行被截断、运行行又被判为 history）。
+				hasHistoryRow: this.sentHistory.sentFor(normalizePathKey(this.cwd)).has(c.id),
 				forceOpen: subagentParentIds.has(c.id),
 			}),
 			...(c.isEphemeral ? { isEphemeral: true as const } : {}),
@@ -2996,15 +3365,23 @@ export class UniversalSession implements DispatchSession {
 			this.lastPluginConversationId = this.activeConvId;
 			this.onConversationChanged?.();
 		}
+		// 与 core 的 `pushConversations() → uiBridge.refresh()` 同一口径（切到没有条目的对话也要清空面板）。
+		this.uiBridge.refresh();
 		return allList;
 	}
 
 	async refreshSessions(): Promise<void> {
-		const allList = this.emitConversations();
-		this.sendSessionList(this.cwd, allList);
+		// 顺序不能反：先算出「这一帧真正会发出去的历史行」并记账，再出 `conversations` 帧。
+		// 反过来就会出现「裁决为 history，但历史行没发」—— 超出当前页的对话两行都不画。
+		const frame = this.historyRowsFor(this.cwd, this.sessionConversations(this.cwd));
+		this.sentHistory.note(normalizePathKey(this.cwd), frame.rows);
+		this.emitConversations();
+		this.sendSessionList(this.cwd, frame);
 	}
 
 	private readonly sessionCwdById = new Map<string, string>();
+	/** 「上一帧真正发出去的历史行」：`rowKind` 只读它（已发 ≠ 该发）。 */
+	private readonly sentHistory = new SentHistoryRows();
 	private readonly sessionListLimits = new Map<string, number>();
 	setSessionListLimit(cwd: string, limit?: number): number {
 		const key = normalizePathKey(cwd);
@@ -3015,7 +3392,9 @@ export class UniversalSession implements DispatchSession {
 
 	async pushSessionsForCwd(targetCwd: string): Promise<void> {
 		try {
-			this.sendSessionList(targetCwd, this.sessionConversations(targetCwd));
+			const frame = this.historyRowsFor(targetCwd, this.sessionConversations(targetCwd));
+			this.sentHistory.note(normalizePathKey(targetCwd), frame.rows);
+			this.sendSessionList(targetCwd, frame);
 		} catch {
 			this.emitNotice(
 				"error",
@@ -3025,40 +3404,35 @@ export class UniversalSession implements DispatchSession {
 		}
 	}
 
-	private sendSessionList(targetCwd: string, allList: UniversalConversation[]) {
-		for (const c of allList) {
-			this.sessionCwdById.set(c.id, targetCwd);
-		}
-		const sessionSummaries: SessionSummary[] = allList
+	private sendSessionList(targetCwd: string, frame: HistoryRowsPage) {
+		this.send({ type: "sessions", sessions: frame.rows, cwd: targetCwd, hasMore: frame.hasMore });
+	}
+
+	/** 这一轮历史行：返回的就是会发出去的那一页（截断 + `hasMore` 与记账同源）。 */
+	private historyRowsFor(targetCwd: string, allList: UniversalConversation[]): HistoryRowsPage {
+		for (const c of allList) this.sessionCwdById.set(c.id, targetCwd);
+		const sources: HistoryRowSource[] = allList
 			.filter((c) => UniversalSession.hasHistoryRow(c))
 			.map((c) => {
-				const firstUser = c.messages.find((m) => m.role === "user");
-				const firstText = firstUser?.content.find((b) => b.type === "text");
+				const firstText = c.messages.find((m) => m.role === "user")?.content.find((b) => b.type === "text");
 				const firstMsg =
 					firstText && "text" in firstText && typeof (firstText as UiTextBlock).text === "string"
 						? (firstText as UiTextBlock).text
 						: c.title;
-				const displayName = this.resolveSessionDisplayName(c, firstMsg);
+				// `updatedAt` 是「最近活动」：引擎在流式输出里会一直推它，不能当排序键。
+				const editedAt = lastUserMessageAt(c.messages);
 				return {
-					path: c.id,
-					sessionId: c.id,
-					// Ids carry no project slug; without cwd the left panel attaches them to every project.
-					cwd: targetCwd,
-					name: c.title,
-					displayName,
+					id: c.id,
+					title: c.title,
+					updatedAt: c.updatedAt,
+					...(editedAt ? { editedAt } : {}),
+					pinned: c.pinned,
 					firstMessage: firstMsg,
 					messageCount: c.messages.length,
-					modified: c.updatedAt,
-					pinned: Boolean(c.pinned),
+					displayName: this.resolveSessionDisplayName(c, firstMsg),
 				};
 			});
-		const limit = this.setSessionListLimit(targetCwd);
-		this.send({
-			type: "sessions",
-			sessions: sessionSummaries.slice(0, limit),
-			cwd: targetCwd,
-			hasMore: sessionSummaries.length > limit,
-		});
+		return historyRowsPage(sources, targetCwd, this.setSessionListLimit(targetCwd));
 	}
 
 	resolveSessionDisplayName(conv: UniversalConversation, firstMsg: string): string {
@@ -3239,12 +3613,9 @@ export class UniversalSession implements DispatchSession {
 		return this.cwd;
 	}
 
-	async killBackgroundServer(port?: number, taskId?: string): Promise<boolean> {
+	async killBackgroundServer(taskId?: string): Promise<boolean> {
 		if (taskId?.startsWith("job:")) return (await this.backgroundTasks?.killJob(this.clientId, taskId)) ?? false;
-		if (port === undefined) return false;
-		const killed = await this.bg.killOne(port);
-		if (killed) this.bg.push();
-		return killed;
+		return false;
 	}
 
 	async killAllBackgroundServers(): Promise<string[]> {
@@ -3257,17 +3628,9 @@ export class UniversalSession implements DispatchSession {
 		this.bg.push();
 	}
 
-	setBackgroundKeep(port: number, keep: boolean): boolean {
-		return this.bg.setKeep(port, keep);
-	}
-
-	async cleanBackgroundLeftovers(minutesOverride?: number): Promise<number[]> {
-		// 阈值解析只有一处（入参 > 设置项 > 兜底），与 core 适配器同口径；端口行与已结束的 job 行共用它。
-		const override = Number(minutesOverride);
-		const policy = Number(this.stateStore?.getSettings(this.clientId)?.bgAutoCleanupMin ?? 0);
-		const minutes = Number.isFinite(override) && override > 0 ? override : policy;
-		const thresholdMs = (minutes > 0 ? minutes : BG_CLEANUP_FALLBACK_MIN) * 60_000;
-		return this.bg.cleanup(thresholdMs, { manual: true });
+	async cleanBackgroundLeftovers(minutesOverride?: number): Promise<string[]> {
+		// 阈值解析单源在 `bg-servers.resolveCleanupThresholdMs`（入参 > 设置项 > 兜底），与 core 适配器同口径。
+		return this.bg.clean(minutesOverride);
 	}
 
 	private isModelCompatible(modelId: string): boolean {
@@ -3359,7 +3722,7 @@ export class UniversalSession implements DispatchSession {
 	}
 
 	async setModel(modelId: string): Promise<void> {
-		if (this.driver.id === "claude-code") modelId = normalizeClaudeModelId(modelId);
+		modelId = this.driver.normalizeModelId?.(modelId) ?? modelId;
 		this.currentModel = modelId;
 		if (this.stateStore) {
 			this.stateStore.saveProjectModel(this.clientId, this.cwd, modelId, this.engine);
@@ -3575,22 +3938,19 @@ export class UniversalSession implements DispatchSession {
 			getLang: () => this.lang as ServerLang,
 			pageCall: (req, signal, convId) => this.pageCall(req, signal, convId ?? conversationId),
 			terminals: this.terminals,
-			background: () =>
-				this.backgroundTasks
-					? ({
-							listJobs: () =>
-								this.backgroundTasks!.rows(this.clientId).map((r) => ({
-									id: r.taskId ?? String(r.pid ?? 0),
-									pid: r.pid ?? 0,
-									command: r.command ?? r.name ?? r.taskId ?? "",
-									since: r.since,
-									logPath: r.logPath ?? "",
-								})),
-							killJob: (id: string) => ({ ok: Boolean(this.backgroundTasks!.killJob(this.clientId, id)) }),
-						} as unknown as import("../../packages/keel/src/contracts/background.js").BackgroundPort)
-					: undefined,
+			// 后台任务的工具面：**不在这里手写投影**。list/status/send_input/kill 的单源在
+			// `server/bg-tasks/tool-face.ts`，这里只把「本客户端的注册表视图」交给它 —— 与标准引擎
+			// 同一套隔离判据（`ClientJobs`），同一个工具在两种引擎下语义一致。
+			// 以前这里是 `as unknown as BackgroundPort` 的假实现：`Boolean(promise)` 恒报成功、
+			// 面板行（含端口行）被冒充成任务列表、status / send_input 压根没实现。
+			background: () => {
+				const tasks = this.backgroundTasks;
+				if (!tasks) return undefined;
+				return backgroundToolFace(tasks.registryFor(this.clientId));
+			},
 			// 定时任务：调度器只有一个，list/cancel 与标准引擎看到的是同一批任务。
-			...(this.schedulerStore ? { schedule: { store: () => this.schedulerStore?.() } } : {}),
+			// `engine` 是本会话的引擎 id：任务要记住「谁建的」，否则无头时会被悄悄当成 pi。
+			...(this.schedulerStore ? { schedule: { store: () => this.schedulerStore?.(), engine: () => this.engine } } : {}),
 			// 并行认领表同理：一份表给所有引擎共用，跨引擎互斥才成立。
 			...(this.claimStore
 				? {
@@ -3604,6 +3964,8 @@ export class UniversalSession implements DispatchSession {
 			...(this.agentDir ? { obsRecall: { sessionsDir: join(this.agentDir, "sessions") } } : {}),
 			// 画布：runtime/broadcaster 是服务端单源，工具只认 dataDir 与 cwd。
 			canvas: { dataDir: this.dataDir },
+			// 引擎自带插件行（DSH profile）：外部引擎经内部 MCP 调同一支工具，覆盖层落在 dataDir。
+			...(this.dataDir ? { enginePlugin: { dataDir: () => this.dataDir } } : {}),
 			// 全局记忆：共享进程单例，外部引擎经 Tool Bridge/MCP 复用同一份工作区+全局记忆。
 			...(this.dataDir ? { memory: { service: getSharedMemoryService(this.dataDir) } } : {}),
 			skills: () => this.bridgeSkills(cwd),
@@ -4105,9 +4467,18 @@ export class UniversalSession implements DispatchSession {
 
 	pushSettings(): void {
 		const s = this.stateStore?.getSettings(this.clientId);
+		const isKeelNative = this.engine === "keel";
+		if (isKeelNative && s) {
+			this.driver.applySettingsSnapshot?.(s as unknown as Record<string, unknown>);
+		}
+		const mcpInv = isKeelNative ? currentCorePluginsHandle()?.listMcpServers(this.cwd) : undefined;
 		const bridgeConfig = resolveToolBridgeConfig(s, this.engine);
 		const bridgeTransport: ToolBridgeTransport =
-			this.engine === "durable" ? "in-process" : this.driver.capabilities.mcpTransport === "http" ? "http-mcp" : "none";
+			this.engine === "durable" || isKeelNative
+				? "in-process"
+				: this.driver.capabilities.mcpTransport === "http"
+					? "http-mcp"
+					: "none";
 		const settings: UiSettingsState = {
 			...normalizeQuickAskSettings(s ?? {}),
 			...normalizeComposerCompleteSettings(s ?? {}),
@@ -4118,9 +4489,9 @@ export class UniversalSession implements DispatchSession {
 			customSystemPrompt: s?.customSystemPrompt ?? "",
 			disabledSkills: s?.disabledSkills ?? [],
 			disabledExtensions: s?.disabledExtensions ?? [],
-			disabledAgentTools: [...bridgeConfig.disabledHostTools],
-			toolOnDemandTools: [],
-			disabledPluginTools: [...bridgeConfig.disabledPluginTools],
+			disabledAgentTools: isKeelNative ? [...(s?.disabledAgentTools ?? [])] : [...bridgeConfig.disabledHostTools],
+			toolOnDemandTools: isKeelNative ? [...(s?.toolOnDemandTools ?? [])] : [],
+			disabledPluginTools: isKeelNative ? [...(s?.disabledPluginTools ?? [])] : [...bridgeConfig.disabledPluginTools],
 			nativeCliInheritModel: { ...s?.nativeCliInheritModel },
 			terminalToolsEnabled: s?.terminalToolsEnabled ?? true,
 			terminalBash: s?.terminalBash ?? true,
@@ -4129,55 +4500,57 @@ export class UniversalSession implements DispatchSession {
 			toolWatchdogTimeoutMs: s?.toolWatchdogTimeoutMs ?? 1200000,
 			readDirEnabled: true,
 			bgAutoCleanupMin: s?.bgAutoCleanupMin ?? 0,
-			toolLazyLoading: false,
+			toolLazyLoading: isKeelNative ? Boolean(s?.toolLazyLoading) : false,
 			internalMcpEnabled: bridgeConfig.enabled,
-			codemodeMode: "on",
-			codemodeInlineBudget: 3000,
-			retryMaxAttempts: 0,
-			softCapTokens: 0,
-			softCapByModel: {},
-			autoCompactionInstructions: "",
+			codemodeMode: isKeelNative ? (s?.codemodeMode ?? "on") : "on",
+			codemodeInlineBudget: isKeelNative ? (s?.codemodeInlineBudget ?? 3000) : 3000,
+			retryMaxAttempts: isKeelNative ? (s?.retryMaxAttempts ?? 0) : 0,
+			softCapTokens: isKeelNative ? (s?.softCapTokens ?? 0) : 0,
+			softCapByModel: isKeelNative ? { ...(s?.softCapByModel ?? {}) } : {},
+			autoCompactionInstructions: isKeelNative ? (s?.autoCompactionInstructions ?? "") : "",
 			questionnaireEnabled: s?.questionnaireEnabled ?? true,
 			questionPresentation: s?.questionPresentation ?? "queue",
 			questionTimeoutSeconds: s?.questionTimeoutSeconds ?? 0,
-			toolApprovalEnabled: true,
+			toolApprovalEnabled: isKeelNative ? (s?.toolApprovalEnabled ?? true) : true,
 			approvalPolicy: { allowAll: false, categories: [] },
 			approvalRules: [],
-			goalModeEnabled: false,
-			parallelReminderEnabled: false,
+			goalModeEnabled: isKeelNative ? Boolean(s?.goalModeEnabled) : false,
+			parallelReminderEnabled: isKeelNative ? Boolean(s?.parallelReminderEnabled) : false,
 			thinkingWrap: s?.thinkingWrap ?? false,
 			toolsWrap: s?.toolsWrap ?? false,
 			toolImagesEnabled: s?.toolImagesEnabled ?? true,
 			keepRecentMessages: s?.keepRecentMessages ?? 0,
-			showForkedParentSessions: true,
-			retainFinishedConversations: false,
-			openRecentSessionOnProjectSwitch: true,
-			skillsFullText: [],
-			skillsCatalogMaxDesc: 250,
-			skillsCatalogShowLocation: false,
-			skillsCatalogBudget: 20000,
-			skillsMaxFileBytes: 8192,
-			skillsFullTextMaxBytes: 32768,
+			showForkedParentSessions: isKeelNative ? (s?.showForkedParentSessions ?? true) : true,
+			retainFinishedConversations: isKeelNative ? Boolean(s?.retainFinishedConversations) : false,
+			openRecentSessionOnProjectSwitch: isKeelNative ? (s?.openRecentSessionOnProjectSwitch ?? true) : true,
+			skillsFullText: isKeelNative ? [...(s?.skillsFullText ?? [])] : [],
+			skillsCatalogMaxDesc: isKeelNative ? (s?.skillsCatalogMaxDesc ?? 250) : 250,
+			skillsCatalogShowLocation: isKeelNative ? Boolean(s?.skillsCatalogShowLocation) : false,
+			skillsCatalogBudget: isKeelNative ? (s?.skillsCatalogBudget ?? 20000) : 20000,
+			skillsMaxFileBytes: isKeelNative ? (s?.skillsMaxFileBytes ?? 8192) : 8192,
+			skillsFullTextMaxBytes: isKeelNative ? (s?.skillsFullTextMaxBytes ?? 32768) : 32768,
 			chatUploadMaxMb: s?.chatUploadMaxMb ?? 20,
 			workspaceUploadMaxMb: s?.workspaceUploadMaxMb ?? 100,
 			folderUploadMaxMb: s?.folderUploadMaxMb ?? 32,
-			visionBridgeEnabled: false,
-			visionBridgeModel: null,
-			visionBridgePromptMode: "append",
-			visionBridgePrompt: "",
+			visionBridgeEnabled: isKeelNative ? Boolean(s?.visionBridgeEnabled) : false,
+			visionBridgeModel: isKeelNative ? (s?.visionBridgeModel ?? null) : null,
+			visionBridgePromptMode: isKeelNative && s?.visionBridgePromptMode === "replace" ? "replace" : "append",
+			visionBridgePrompt: isKeelNative ? (s?.visionBridgePrompt ?? "") : "",
 			scmCommitMsgPromptMode: s?.scmCommitMsgPromptMode === "replace" ? "replace" : "append",
 			scmCommitMsgPrompt: s?.scmCommitMsgPrompt ?? "",
-			planModePromptMode: "append",
-			planModePrompt: "",
+			planModePromptMode: isKeelNative && s?.planModePromptMode === "replace" ? "replace" : "append",
+			planModePrompt: isKeelNative ? (s?.planModePrompt ?? "") : "",
 			planModeDefaultPrompt: "",
 			botDraftDefaultPrompt: "",
-			reviewPrompt: "",
-			reviewDisabledSkills: [],
+			reviewPrompt: isKeelNative ? (s?.reviewPrompt ?? "") : "",
+			reviewDisabledSkills: isKeelNative ? [...(s?.reviewDisabledSkills ?? [])] : [],
+			...(mcpInv ? { mcpServers: mcpInv.servers } : {}),
 			disabledPlugins: s?.disabledPlugins ?? [],
 			uiLayout: normalizeUiLayout(s?.uiLayout),
-			promptTemplate: s?.promptTemplate ?? "",
+			promptTemplate: s?.promptTemplate || (isKeelNative ? DEFAULT_PROMPT_TEMPLATE : ""),
 			promptOverrides: s?.promptOverrides ?? {},
-			promptDisabled: [...(s?.promptDisabled ?? [])],
+			promptDisabled:
+				s?.promptDisabled !== undefined ? [...s.promptDisabled] : isKeelNative ? [...DEFAULT_PROMPT_DISABLED] : [],
 			toolPromptOverrides: s?.toolPromptOverrides ?? {},
 			toolBridge: {
 				engine: this.engine,
@@ -4186,9 +4559,14 @@ export class UniversalSession implements DispatchSession {
 				supported: bridgeTransport !== "none" && Boolean(this.internalMcpUrl),
 				transport: bridgeTransport,
 			},
-			effectiveSystemPrompt: "",
-			promptSourceDefaults: {},
-			toolsSchema: "",
+			...(() => {
+				const preview = this.driver.getPromptPreview?.();
+				return {
+					effectiveSystemPrompt: preview?.effectiveSystemPrompt ?? "",
+					promptSourceDefaults: preview?.promptSourceDefaults ?? {},
+					toolsSchema: preview?.toolsSchema ?? "",
+				};
+			})(),
 			visionBridgeDefaultPrompt: "",
 			scmCommitMsgDefaultPrompt: "",
 			visionModels: [],
@@ -4249,7 +4627,7 @@ export class UniversalSession implements DispatchSession {
 				}
 			}
 			const bridgePatch = rawBridgePatch as { engine?: unknown } | undefined;
-			if (bridgePatch === undefined) {
+			if (bridgePatch === undefined && this.engine !== "keel") {
 				const hasLegacyBridgePatch =
 					partial.internalMcpEnabled !== undefined ||
 					partial.disabledAgentTools !== undefined ||
@@ -4715,231 +5093,37 @@ export class UniversalSession implements DispatchSession {
 		});
 	}
 
-	private getLiveSubagentsCount(): number {
-		let count = 0;
-		for (const conv of this.conversations.values()) {
-			if (conv.isSubagent && conv.subagentStreaming) {
-				count++;
-			}
-		}
-		return count;
-	}
-
-	/** Create (or reuse) the host conversation for one ACP native child session. */
-	private ensureAcpSubagentConversation(
-		parentConv: UniversalConversation,
-		info: AgentSubagentInfo,
-	): UniversalConversation {
-		const id = acpSubagentConversationId(info.sessionId);
-		const existing = this.conversations.get(id);
-		if (existing) {
-			let changed = false;
-			const title = info.title?.trim();
-			if (title && existing.title !== title) {
-				existing.title = title;
-				changed = true;
-			}
-			if (existing.subagentParentId !== parentConv.id) {
-				existing.subagentParentId = parentConv.id;
-				changed = true;
-			}
-			if (existing.subagentAcpSessionId !== info.sessionId) {
-				existing.subagentAcpSessionId = info.sessionId;
-				changed = true;
-			}
-			if (info.capabilities) {
-				const cancelable = Boolean(info.capabilities.cancel);
-				if (existing.subagentCancelable !== cancelable) {
-					existing.subagentCancelable = cancelable;
-					changed = true;
-				}
-			}
-			if (changed) this.emitConversations();
-			return existing;
-		}
-		const now = Date.now();
-		const conv: UniversalConversation = {
-			id,
-			// 子代理可以在 worktree 里跑，但点开它的只读转录不能把用户的工作区切走。
-			cwd: parentConv.cwd ?? this.cwd,
-			title: info.title?.trim() || info.description?.trim() || pick(this.lang, "子代理", "Subagent"),
-			createdAt: now,
-			updatedAt: now,
-			messages: [],
-			isEphemeral: true,
-			isSubagent: true,
-			subagentType: info.description?.trim() || "general",
-			subagentPrompt: "",
-			subagentParentId: parentConv.id,
-			subagentState: info.replaying ? "unknown" : "running",
-			subagentStreaming: !info.replaying,
-			subagentReadOnly: true,
-			subagentAcpSessionId: info.sessionId,
-			subagentCancelable: Boolean(info.capabilities?.cancel),
-			subagentUnknown: Boolean(info.replaying),
-			stats: this.emptyStats(),
-		};
-		this.conversations.set(id, conv);
-		this.emitConversations();
-		return conv;
-	}
-
 	/**
-	 * The event sink for one native child conversation. It owns the child's transcript and
-	 * creates a nested card/sink for each subagent the child itself launches.
+	 * `acp-subagent-runtime.ts` 的端口：状态表直接给（同一张 Map），会变的读时求值——闭包捕获值
+	 * 会在切工作区 / 换模型之后变成旧世界。只在第一次用到时装配一次。
 	 */
-	private createAcpSubagentSink(
-		childConv: UniversalConversation,
-		info: AgentSubagentInfo,
-		isCurrent: () => boolean,
-		card: AcpSubagentCard | null,
-	): AgentSubagentSink {
-		let assistantMsg: UiMessage | null = null;
-		let lastText = "";
-		const startedTools = new Set<string>();
-		const endedTools = new Set<string>();
-		const childCards = new Map<string, AcpSubagentCard>();
-		const touch = () => {
-			childConv.updatedAt = Date.now();
-			if (this.activeConvId === childConv.id) this.scheduleThrottledSnapshot(true);
+	private acpHost(): AcpSubagentRuntimeHost {
+		const cached = this.acpHostCache;
+		if (cached) return cached;
+		const host: AcpSubagentRuntimeHost = {
+			conversations: this.conversations,
+			acpReplay: this.acpReplay,
+			getActiveConvId: () => this.activeConvId,
+			setActiveConvId: (id) => {
+				this.activeConvId = id;
+			},
+			cwd: () => this.cwd,
+			lang: () => this.lang,
+			currentModel: () => this.currentModel,
+			isDisposed: () => this.disposed,
+			defaultDriver: () => this.driver,
+			conversationDriverOf: (convId) => this.conversationDrivers.get(convId),
+			conversationDriver: (conv) => this.conversationDriver(conv),
+			hasActiveTurn: (convId) => this.activeTurns.has(convId),
+			emptyStats: () => this.emptyStats(),
+			emitConversations: () => this.emitConversations(),
+			flushSnapshot: () => this.flushSnapshot(),
+			scheduleThrottledSnapshot: (forceFull) => this.scheduleThrottledSnapshot(forceFull),
+			releaseUiBridge: (convId) => this.uiBridge.release(convId),
+			notifySubagentWaitListeners: () => this.notifySubagentWaitListeners(),
 		};
-		const ensureAssistant = (): UiMessage => {
-			if (!assistantMsg) {
-				assistantMsg = {
-					id: `a-${Date.now()}-${randomUUID().slice(0, 6)}`,
-					role: "assistant",
-					content: [],
-					timestamp: Date.now(),
-					model: this.currentModel,
-				};
-				childConv.messages.push(assistantMsg);
-			}
-			return assistantMsg;
-		};
-		const host: AcpSubagentCardHost = {
-			append: (block) => {
-				ensureAssistant().content.push(block);
-			},
-			pushResult: (message) => {
-				childConv.messages.push(message);
-			},
-			touch,
-		};
-
-		return {
-			onState: (next) => {
-				if (!isCurrent()) return;
-				const flags = subagentStateFlags(next);
-				if (next.replaying || flags.unknown) {
-					childConv.subagentStreaming = false;
-					childConv.subagentState = "unknown";
-					childConv.subagentUnknown = true;
-				} else {
-					childConv.subagentStreaming = flags.streaming;
-					childConv.subagentState = flags.state;
-					childConv.subagentUnknown = false;
-					if (flags.error) childConv.subagentError = flags.error;
-					if (flags.state === "canceled") childConv.subagentCanceled = true;
-				}
-				if (next.title?.trim()) childConv.title = next.title.trim();
-				if (next.capabilities) childConv.subagentCancelable = Boolean(next.capabilities.cancel);
-				childConv.updatedAt = Date.now();
-				this.emitConversations();
-				if (this.activeConvId === childConv.id) this.flushSnapshot();
-				// 重放里的 idle 是历史状态，不能据此结算卡片；真正的当前状态在 load 响应之后。
-				if (!flags.streaming && !next.replaying) {
-					if (card && !card.replied) card.finish(lastText || undefined, flags.error);
-					assistantMsg = null;
-					lastText = "";
-				}
-			},
-			onTextDelta: (delta) => {
-				if (!isCurrent() || !delta) return;
-				lastText += delta;
-				const message = ensureAssistant();
-				const last = message.content.at(-1);
-				if (last?.type === "text") (last as UiTextBlock).text += delta;
-				else message.content.push({ type: "text", text: delta });
-				touch();
-			},
-			onThinkingDelta: (delta) => {
-				if (!isCurrent() || !delta) return;
-				const message = ensureAssistant();
-				const last = message.content.at(-1);
-				if (last?.type === "thinking") (last as { thinking: string }).thinking += delta;
-				else message.content.push({ type: "thinking", thinking: delta });
-				touch();
-			},
-			onToolStart: (callId, toolName, args) => {
-				if (!isCurrent() || !callId || startedTools.has(callId)) return;
-				startedTools.add(callId);
-				ensureAssistant().content.push(makeToolCallBlock(callId, toolName, args));
-				touch();
-			},
-			onToolArgs: (callId, args) => {
-				if (!isCurrent() || !callId) return;
-				if (applyToolCallArgs(assistantMsg?.content, callId, args)) touch();
-			},
-			// 子会话目前只保留最终输出；声明该方法避免驱动把每个 partial update 当成新的
-			// tool_call（那会重复调用 onToolStart）。
-			onToolUpdate: () => {},
-			onToolEnd: (callId, result) => {
-				if (!isCurrent() || !callId || endedTools.has(callId)) return;
-				endedTools.add(callId);
-				if (!startedTools.has(callId)) {
-					startedTools.add(callId);
-					ensureAssistant().content.push(makeToolCallBlock(callId, "tool", undefined));
-				}
-				const text = result.output ?? result.error ?? "";
-				childConv.messages.push({
-					id: `t-${callId}`,
-					role: "toolResult",
-					toolCallId: callId,
-					content: text ? [{ type: "text", text }] : [],
-					isError: Boolean(result.error),
-					timestamp: Date.now(),
-				});
-				touch();
-			},
-			onMessage: (message) => {
-				if (!isCurrent()) return;
-				const text = subagentContentText(message.content);
-				const mySession = info.sessionId;
-				const sender = message.senderSessionId;
-				const recipient = message.recipientSessionId;
-				if (recipient === mySession && sender !== mySession) {
-					// 这是父会话发来的委派 prompt（或 steer），在子转录里开一个新回合。
-					if (!text) return;
-					childConv.messages.push({
-						id: `u-${Date.now()}-${randomUUID().slice(0, 6)}`,
-						role: "user",
-						content: [{ type: "text", text }],
-						timestamp: Date.now(),
-					});
-					if (!childConv.subagentPrompt) childConv.subagentPrompt = text;
-					assistantMsg = null;
-					lastText = "";
-					touch();
-					return;
-				}
-				if (sender === mySession && recipient) {
-					childCards.get(recipient)?.setPrompt(text);
-					return;
-				}
-				if (recipient === mySession && sender) {
-					childCards.get(sender)?.reply(text);
-				}
-			},
-			onSubagentSpawned: (next) => {
-				if (!isCurrent()) return undefined;
-				const grandConv = this.ensureAcpSubagentConversation(childConv, next);
-				// 子会话在重放前已被清空并重建，所以重放时补卡片不会重复；主会话则由上方
-				// 的 root 分支跳过，因为它的历史已经在 keel 自己的转录里。
-				const grandCard = makeAcpSubagentCard(host, grandConv.id, next);
-				childCards.set(next.sessionId, grandCard);
-				return this.createAcpSubagentSink(grandConv, next, isCurrent, grandCard);
-			},
-		};
+		this.acpHostCache = host;
+		return host;
 	}
 
 	/**
@@ -4952,159 +5136,7 @@ export class UniversalSession implements DispatchSession {
 	private activateConversation(conv: UniversalConversation): void {
 		this.conversations.set(conv.id, conv);
 		this.activeConvId = conv.id;
-		this.scheduleAcpReplay(conv.id);
-	}
-
-	/** Native child conversation ids the saved root transcript's synthesized cards point at. */
-	private expectedAcpChildConvIds(conv: UniversalConversation): Set<string> {
-		const ids = new Set<string>();
-		for (const message of conv.messages) {
-			for (const block of message.content) {
-				if (block.type !== "toolCall" || block.name !== CONVERSATION_TOOL_NAME) continue;
-				const text = block.argumentsText;
-				if (typeof text !== "string" || !text.includes("acp-sa-")) continue;
-				try {
-					const args = JSON.parse(text) as { convId?: unknown };
-					if (typeof args.convId === "string" && args.convId.startsWith("acp-sa-")) ids.add(args.convId);
-				} catch {}
-			}
-		}
-		return ids;
-	}
-
-	private scheduleAcpReplay(convId: string): void {
-		if (this.disposed) return;
-		if (this.acpReplayTimer) clearTimeout(this.acpReplayTimer);
-		this.acpReplayPending = convId;
-		this.acpReplayTimer = setTimeout(() => {
-			this.acpReplayTimer = null;
-			const id = this.acpReplayPending;
-			this.acpReplayPending = null;
-			if (id) this.maybeReplayAcpSubagents(id);
-		}, 250);
-		this.acpReplayTimer.unref?.();
-	}
-
-	/**
-	 * A historical root conversation references native child rows that no longer exist in
-	 * memory (children are ephemeral). Rebuild them once from `session/load` replay, without
-	 * starting a prompt turn. Skipped while the conversation runs, when the rows are still
-	 * live, when the engine is not ACP, and after one successful/failed attempt per session.
-	 */
-	private maybeReplayAcpSubagents(convId: string): void {
-		if (this.disposed) return;
-		const conv = this.conversations.get(convId);
-		if (!conv || conv.isSubagent || !conv.driverSessionId) return;
-		if (this.activeTurns.has(conv.id)) return;
-		const expected = this.expectedAcpChildConvIds(conv);
-		if (expected.size === 0) return;
-		for (const id of expected) {
-			if (this.conversations.has(id)) return; // rows are still live: nothing to rebuild
-		}
-		const key = `${conv.id}:${conv.driverSessionId}`;
-		if (this.acpReplayInFlight.has(key) || this.acpReplayAttempts.has(key)) return;
-		const known = this.conversationDrivers.get(conv.id) ?? this.driver;
-		if (known.capabilities.supportsSubagents !== true) return;
-		const driver = this.conversationDriver(conv);
-		if (driver.capabilities.supportsSubagents !== true) return;
-		const isCurrent = () => !this.disposed && this.conversations.has(conv.id);
-		const sink: AgentEventSink = {
-			onTextDelta: () => {},
-			onThinkingDelta: () => {},
-			onToolStart: () => {},
-			onToolUpdate: () => {},
-			onToolEnd: () => {},
-			onTurnComplete: () => {},
-			onError: () => {},
-			supportsApproval: false,
-			onSubagentReset: () => {
-				if (isCurrent()) this.removeAcpSubagentConversations(conv.id);
-			},
-			onSubagentSpawned: (info) => {
-				if (!isCurrent()) return undefined;
-				const childConv = this.ensureAcpSubagentConversation(conv, info);
-				return this.createAcpSubagentSink(childConv, info, isCurrent, null);
-			},
-			// The root transcript is keel's own store; replay views must not duplicate it.
-			onSubagentMessage: () => {},
-		};
-		const replay = driver.replaySession?.(conv.driverSessionId, sink);
-		if (!replay) return;
-		this.acpReplayAttempts.add(key);
-		this.acpReplayInFlight.add(key);
-		const tracked = replay
-			.then((ok) => {
-				this.acpReplayInFlight.delete(key);
-				if (ok) {
-					this.emitConversations();
-					this.flushSnapshot();
-					return;
-				}
-				this.acpReplayAttempts.delete(key);
-				this.removeAcpSubagentConversations(conv.id);
-			})
-			.catch(() => {
-				this.acpReplayInFlight.delete(key);
-				this.acpReplayAttempts.delete(key);
-				this.removeAcpSubagentConversations(conv.id);
-			})
-			.finally(() => {
-				if (this.acpReplayPromises.get(conv.id) === tracked) this.acpReplayPromises.delete(conv.id);
-			});
-		this.acpReplayPromises.set(conv.id, tracked);
-	}
-
-	/** Discard the in-memory children of a conversation before its history is replayed. */
-	private removeAcpSubagentConversations(rootConvId: string): void {
-		const remove = new Set<string>();
-		let changed = true;
-		while (changed) {
-			changed = false;
-			for (const conv of this.conversations.values()) {
-				if (!conv.subagentParentId || remove.has(conv.id)) continue;
-				if (conv.subagentParentId === rootConvId || remove.has(conv.subagentParentId)) {
-					remove.add(conv.id);
-					changed = true;
-				}
-			}
-		}
-		if (remove.size === 0) return;
-		for (const id of remove) this.conversations.delete(id);
-		// 不走 `activateConversation`：这里是重放/新回合开始前的清场，再排一次重放只会自己打自己。
-		if (remove.has(this.activeConvId)) this.activeConvId = rootConvId;
-		this.emitConversations();
-		this.flushSnapshot();
-	}
-
-	/** The turn ended while a native child still streamed: do not present it as live. */
-	private markAcpSubagentDescendantsUnknown(rootConvId: string): void {
-		const descendants = new Set<string>();
-		let changed = true;
-		while (changed) {
-			changed = false;
-			for (const conv of this.conversations.values()) {
-				if (!conv.subagentParentId || descendants.has(conv.id)) continue;
-				if (conv.subagentParentId === rootConvId || descendants.has(conv.subagentParentId)) {
-					descendants.add(conv.id);
-					changed = true;
-				}
-			}
-		}
-		let touched = false;
-		for (const id of descendants) {
-			const conv = this.conversations.get(id);
-			// 只处理 ACP 原生子会话；pi 引擎的子代理是独立 driver，可能比父回合活得更久。
-			if (!conv?.subagentStreaming || !conv.subagentReadOnly) continue;
-			conv.subagentStreaming = false;
-			conv.subagentState = "unknown";
-			conv.subagentUnknown = true;
-			conv.updatedAt = Date.now();
-			touched = true;
-		}
-		if (touched) {
-			this.emitConversations();
-			this.flushSnapshot();
-		}
+		scheduleAcpReplay(this.acpHost(), conv.id);
 	}
 
 	/**
@@ -5184,6 +5216,7 @@ export class UniversalSession implements DispatchSession {
 		if (!conv.isEphemeral) this.store.queueWrite(conv.cwd ?? this.cwd, conv);
 	}
 
+	/** 位置参数入口（测试与内部直连调用用）：只把参数落成规格，判定与副作用全在 `spawnHostSubagent`。 */
 	async spawnSubagent(
 		prompt: string,
 		type: string,
@@ -5193,26 +5226,32 @@ export class UniversalSession implements DispatchSession {
 		parentId?: string,
 		persist = false,
 		title?: string,
-		_thinking?: string,
+		thinking?: string,
 		notifyOnDone?: boolean | "manual",
 	): Promise<{ convId: string }> {
-		if (notifyOnDone === "manual") {
-			throw new Error("notifyOnDone=manual is only supported by the pi engine.");
-		}
-		assertEngineWorkspaceSupported(this.sandboxes, cwd, this.engine);
+		return this.spawnHostSubagent({
+			prompt,
+			type,
+			cwd,
+			templateName,
+			model,
+			parentId,
+			persist,
+			title,
+			thinking,
+			notifyOnDone,
+		});
+	}
+
+	/**
+	 * 宿主派发子代理的唯一实现（一份规格）。`extra`（受限子代理白名单）**接受但不强制**：那是 pi 宿主侧
+	 * 工具门的输入，ACP 子会话的工具在引擎进程里。待定口径见 `docs/architecture-universal-cordis.md` §八。
+	 */
+	private async spawnHostSubagent(spec: UniversalSubagentSpawnSpec): Promise<{ convId: string }> {
+		const { prompt, type, cwd, templateName, model, parentId, persist = false, title, notifyOnDone } = spec;
 		if (this.switchingProject || this.disposed) throw new Error("Workspace is switching");
-		const generation = this.projectGeneration;
-		const maxSubagents = Number(process.env.KEEL_MAX_SUBAGENTS) || 8;
-		const liveCount = this.getLiveSubagentsCount();
-		if (liveCount >= maxSubagents) {
-			throw new Error(
-				pick(
-					this.lang as ServerLang,
-					`同时运行的子代理数量已达上限（${maxSubagents} 个），请先用 wait 等一部分完成、或用 stop 停掉不需要的再派发`,
-					`Active subagent limit reached (${maxSubagents} live). Wait for some with wait_all or stop unneeded ones with stop before spawning more`,
-				),
-			);
-		}
+		assertEngineWorkspaceSupported(this.sandboxes, cwd, this.engine);
+		spec.signal?.throwIfAborted();
 
 		let template: SubagentTemplate | undefined;
 		let effectivePrompt = prompt;
@@ -5229,6 +5268,19 @@ export class UniversalSession implements DispatchSession {
 				effectivePrompt = `${tplPrompt.trim()}\n\n${prompt}`;
 			}
 		}
+
+		// 能不能派、要带什么档位：纯函数判定（`subagent-spawn-plan`），这里只负责抛。
+		const plan = planSubagentSpawn({
+			spec,
+			lang: this.lang as ServerLang,
+			engine: this.engine,
+			template,
+			liveCount: getLiveSubagentsCount(this.acpHost()),
+			maxLive: Number(process.env.KEEL_MAX_SUBAGENTS) || 8,
+		});
+		if (!plan.ok) throw new Error(plan.error);
+
+		const generation = this.projectGeneration;
 
 		const now = Date.now();
 		const convId = `subconv-${now}-${randomUUID().slice(0, 8)}`;
@@ -5312,6 +5364,13 @@ export class UniversalSession implements DispatchSession {
 
 		const effectiveModel = modelPolicy.appliedModel ?? undefined;
 
+		// 档位必须赶在 sendPrompt 之前落到驱动上（支持集按刚换过的模型算）。
+		const thinkingLevel = resolveSubagentThinking(
+			plan.thinking,
+			subDriver.getSupportedThinkingLevels?.(effectiveModel),
+		);
+		if (thinkingLevel) subDriver.setThinkingLevel?.(thinkingLevel);
+
 		const subConv: UniversalConversation = {
 			id: convId,
 			title: effectiveTitle,
@@ -5350,6 +5409,14 @@ export class UniversalSession implements DispatchSession {
 
 		if (this.disposed || generation !== this.projectGeneration || this.subagentDrivers.get(convId) !== subDriver)
 			return { convId };
+		// 派发方（工具侧）可能带着 AbortSignal：取消就停这一条子代理，不误伤同引擎的其它运行。
+		spec.signal?.addEventListener(
+			"abort",
+			() => {
+				if (this.subagentDrivers.get(convId) === subDriver) void this.stopSubagent(convId);
+			},
+			{ once: true },
+		);
 		void this.runSubagent(convId, subDriver, effectivePrompt, targetCwd);
 
 		return { convId };
@@ -5462,7 +5529,7 @@ export class UniversalSession implements DispatchSession {
 					conv.stats.cost += this.settleTurnCost(conv, subDriver, meta);
 				}
 				// 落盘前先把中断留下的孤儿 toolCall 补成终态（#1113）：左栏与工卡不能对不上。
-				this.closeOrphanToolCalls(conv, assistantMsg.id);
+				closeOrphanToolCalls(conv, assistantMsg.id);
 				if (!conv.isEphemeral) {
 					this.store.queueWrite(cwd, conv);
 				}
@@ -5481,7 +5548,7 @@ export class UniversalSession implements DispatchSession {
 				conv.subagentStreaming = false;
 				conv.subagentState = "done";
 				conv.updatedAt = Date.now();
-				this.closeOrphanToolCalls(conv, assistantMsg.id);
+				closeOrphanToolCalls(conv, assistantMsg.id);
 				if (!conv.isEphemeral) {
 					this.store.queueWrite(cwd, conv);
 				}
@@ -5503,7 +5570,7 @@ export class UniversalSession implements DispatchSession {
 				conv.driverSessionId = sid;
 			}
 			if (!isCurrent()) return;
-			await subDriver.sendPrompt(prompt, undefined, this.guardSink(sink, isCurrent));
+			await subDriver.sendPrompt(prompt, undefined, this.guardSink(sink, isCurrent, isCurrent));
 		} catch (err: unknown) {
 			if (!isCurrent()) return;
 			const msg = err instanceof Error ? err.message : String(err);
@@ -5789,11 +5856,12 @@ export class UniversalSession implements DispatchSession {
 
 	dispose(): void {
 		this.disposed = true;
-		if (this.acpReplayTimer) {
-			clearTimeout(this.acpReplayTimer);
-			this.acpReplayTimer = null;
+		this.clearDetachGrace();
+		if (this.acpReplay.timer) {
+			clearTimeout(this.acpReplay.timer);
+			this.acpReplay.timer = null;
 		}
-		this.acpReplayPending = null;
+		this.acpReplay.pending = null;
 		for (const item of this.askWaiter.list()) {
 			this.askWaiter.cancelConversation(item.conversationId, "Session disposed");
 		}

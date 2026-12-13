@@ -9,14 +9,7 @@ import {
 	resolveModelProtocol,
 	resolveProviderCredential,
 } from "../../model-resolver.js";
-import {
-	AcpAgentDriver,
-	DEFAULT_CLIENT_CAPABILITIES,
-	type AcpConnection,
-	type AcpInitializeOptions,
-	type AcpInitializeResult,
-	type AcpLaunchSpec,
-} from "../acp/index.js";
+import { AcpAgentDriver, type AcpConnection, type AcpInitializeResult, type AcpLaunchSpec } from "../acp/index.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -163,7 +156,6 @@ export class OpenCodeAcpDriver extends AcpAgentDriver {
 		nativeAskUser: false,
 		supportsSubagents: true,
 		mcpTransport: "http",
-		systemPromptChannel: "turn-prefix",
 	};
 
 	private readonly discoveryStore?: CliModelDiscoveryStore;
@@ -188,12 +180,6 @@ export class OpenCodeAcpDriver extends AcpAgentDriver {
 
 	protected override get bridgeTaskToolToSubagent(): boolean {
 		return true;
-	}
-
-	protected override getInitializeOptions(): AcpInitializeOptions {
-		return {
-			clientCapabilities: { ...DEFAULT_CLIENT_CAPABILITIES, subagents: {} },
-		};
 	}
 
 	protected override getCurrentModel(): string {

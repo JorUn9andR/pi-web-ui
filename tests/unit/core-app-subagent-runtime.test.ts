@@ -2,11 +2,11 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createSubagentRuntime } from "../../packages/keel/src/app/subagent-runtime.js";
-import { Conversation, ConversationRegistry } from "../../packages/keel/src/kernel/conversation/index.js";
-import { ClientRuntime } from "../../packages/keel/src/app/client-runtime.js";
-import type { SessionRegistry } from "../../packages/keel/src/app/session-registry.js";
-import { getSubagentLedger } from "../../packages/keel/src/subagent-ledger.js";
+import { createSubagentRuntime } from "../../server/core/runtime/app/subagent-runtime.js";
+import { Conversation, ConversationRegistry } from "../../server/core/runtime/kernel/conversation/index.js";
+import { ClientRuntime } from "../../server/core/runtime/app/client-runtime.js";
+import type { SessionRegistry } from "../../server/core/runtime/app/session-registry.js";
+import { getSubagentLedger } from "../../server/core/runtime/subagent-ledger.js";
 
 function fakeRuntime() {
 	const registry = new ConversationRegistry<Conversation>();
@@ -144,6 +144,7 @@ describe("app · 子代理派发的运行态", () => {
 			{ name: "inheritor", description: "跟随主对话", enabled: true, model: "", thinkingLevel: "" },
 			{ name: "retired", description: "已停用", enabled: false, model: "", thinkingLevel: "max" },
 		];
+		const spawnedChildren: Array<{ persist?: boolean }> = [];
 		const runtime = {
 			clientId: "client-1",
 			registry,
@@ -159,12 +160,14 @@ describe("app · 子代理派发的运行态", () => {
 				resolveModel: async (provider: string, id: string) => modelMap.get(`${provider}/${id}`),
 			},
 			activeConversationId: () => "parent",
-			openChildConversation: (init: { parentId: string; title: string; cwd?: string }) => {
+			openChildConversation: (init: { parentId: string; title: string; cwd?: string; persist?: boolean }) => {
+				spawnedChildren.push({ persist: init.persist });
 				const conv = new Conversation({
 					id: `sa-${++seq}`,
 					clientId: "client-1",
 					cwd: init.cwd ?? "/work",
-					kind: "subagent",
+					kind: init.persist === true ? "child" : "subagent",
+					...(init.persist === true ? {} : { ephemeral: true }),
 					createdAt: 1,
 					parentId: init.parentId,
 					title: init.title,
@@ -197,12 +200,36 @@ describe("app · 子代理派发的运行态", () => {
 			childSession,
 			sessions,
 			callOrder,
+			spawnedChildren,
 			parentModel,
 			templateModel,
 			explicitModel,
 			defaultSubagentModel,
 		};
 	}
+
+	it("派发把 `persist` 原样交给工厂：缺省 = 一次性运行，true = 派生普通对话（#1135）", async () => {
+		const plain = makeSpawn();
+		await plain.tool.execute("t1", { action: "spawn", prompt: "干活" }, undefined, undefined, { cwd: "/work" });
+		expect(plain.spawnedChildren).toEqual([{ persist: undefined }]);
+		expect(plain.subagents.registry.list()[0]?.state).toBeDefined();
+
+		const persisted = makeSpawn();
+		await persisted.tool.execute("t2", { action: "spawn", prompt: "干活", persist: true }, undefined, undefined, {
+			cwd: "/work",
+		});
+		expect(persisted.spawnedChildren).toEqual([{ persist: true }]);
+		// 派生的普通对话仍然是「运行」（`get_result` / `wait_all` / 账本靠它），只是不再是子代理。
+		expect(persisted.subagents.registry.list()).toHaveLength(1);
+	});
+
+	it("派发意图不被静默改写：spawn 的 `persist: false` 与缺省同口径", async () => {
+		const s = makeSpawn();
+		await s.tool.execute("t1", { action: "spawn", prompt: "干活", persist: false }, undefined, undefined, {
+			cwd: "/work",
+		});
+		expect(s.spawnedChildren).toEqual([{ persist: undefined }]);
+	});
 
 	it("模板档位落到子代理会话上", async () => {
 		const { tool, childSession, templateModel, callOrder } = makeSpawn();
@@ -457,7 +484,7 @@ describe("#1128 · steer 空闲返工与回执 + resume 上下文", () => {
 				),
 				steer: vi.fn(async () => {}),
 			};
-			const noteConversation = vi.fn(async () => {});
+			const noteConversation = vi.fn(async (_conversationId: string, _text: string) => {});
 			const runtime = {
 				clientId: "client-1",
 				registry,
@@ -505,6 +532,8 @@ describe("#1128 · steer 空闲返工与回执 + resume 上下文", () => {
 
 			await tool.execute("t1", { action: "spawn", prompt: "写初稿" }, undefined, undefined, { cwd: "/work" });
 			finishTurn!();
+			// 回合结算只有一个出口（`client-assembly.onTurnSettled` → `settle`）：这里就是那个边沿。
+			subagents.settle("sa-rework01", "done");
 			await vi.waitFor(() => expect(noteConversation).toHaveBeenCalledTimes(1), { timeout: 2000 });
 
 			// 空闲态 steer → 在同一会话重启新一轮
@@ -520,6 +549,7 @@ describe("#1128 · steer 空闲返工与回执 + resume 上下文", () => {
 			expect(getSubagentLedger(dataDir).read("sa-rework01")?.state).toBe("running");
 
 			finishTurn!();
+			subagents.settle("sa-rework01", "done");
 			await vi.waitFor(() => expect(noteConversation).toHaveBeenCalledTimes(2), { timeout: 2000 });
 			expect(getSubagentLedger(dataDir).read("sa-rework01")?.state).toBe("done");
 		} finally {
@@ -706,6 +736,128 @@ describe("#1128 · steer 空闲返工与回执 + resume 上下文", () => {
 			expect(dup.details).toEqual({ ok: false, error: "already_resumed", runId: "sa-new02" });
 		} finally {
 			await getSubagentLedger(dataDir).flush();
+			await rm(dataDir, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("#1136 · 插话（中断接续）的回执时机", () => {
+	/** 一个注册好的子代理 run：会话在、注册表在、账本里有 running 记录。 */
+	async function makeInterrupted() {
+		const dataDir = await mkdtemp(join(tmpdir(), "keel-sa-interject-"));
+		const ledger = getSubagentLedger(dataDir);
+		const registry = new ConversationRegistry<Conversation>();
+		const parent = registry.add(
+			new Conversation({ id: "parent", clientId: "client-1", cwd: "/work", kind: "user", createdAt: 1 }),
+		);
+		registry.activate(parent.id);
+		const child = registry.add(
+			new Conversation({
+				id: "sa-interject01",
+				clientId: "client-1",
+				cwd: "/work",
+				kind: "subagent",
+				createdAt: 1,
+				parentId: "parent",
+				title: "被打断的活",
+			}),
+		);
+		child.beginTurn(100);
+		const noteConversation = vi.fn(async (_conversationId: string, _text: string) => {});
+		const runtime = {
+			clientId: "client-1",
+			registry,
+			turns: { start: vi.fn(async () => "done" as const), steer: vi.fn(async () => {}) },
+			noteConversation,
+			isDisposed: () => false,
+			options: {
+				clientId: "client-1",
+				sessions: {
+					get: vi.fn((id: string) =>
+						id === "sa-interject01"
+							? { session: { getLastAssistantText: () => "做了一半", dispose: () => {} } }
+							: undefined,
+					),
+				},
+				transport: { send: vi.fn(), isClosed: () => false },
+				stateStore: () => ({ dataDir, getSettingsSnapshot: () => ({}) }),
+			},
+			activeConversationId: () => "parent",
+		} as unknown as ClientRuntime;
+		const subagents = createSubagentRuntime({
+			runtime,
+			sessions: runtime.options.sessions as unknown as SessionRegistry,
+			now: () => 2000,
+		});
+		subagents.registry.register({
+			id: "sa-interject01",
+			parentId: "parent",
+			title: "被打断的活",
+			type: "general",
+			prompt: "写初稿",
+		});
+		ledger.upsert({
+			runId: "sa-interject01",
+			parentRunId: "parent",
+			cwd: "/work",
+			type: "general",
+			title: "被打断的活",
+			prompt: "写初稿",
+			state: "running",
+			createdAt: 100,
+			updatedAt: 100,
+			bootId: "",
+			persisted: false,
+		});
+		return { dataDir, ledger, subagents, noteConversation, registry };
+	}
+
+	it("被掐断的一轮只写 canceled，不发完成通知；接上的一段跑完才发那一条", async () => {
+		const { dataDir, ledger, subagents, noteConversation, registry } = await makeInterrupted();
+		try {
+			// 用户插话：宿主先 abort，回合收口成 aborted → stopped（账本 canceled，父对话不该收到「已完成」）。
+			subagents.settle("sa-interject01", "stopped");
+			expect(noteConversation).not.toHaveBeenCalled();
+			expect(ledger.read("sa-interject01")?.state).toBe("canceled");
+			expect(subagents.registry.get("sa-interject01")?.state).toBe("stopped");
+
+			// 插话开了新一轮：中断的 run 重新挂回在跑（`continuation` 只对被中断的重开）。
+			const conv = registry.get("sa-interject01");
+			if (!conv) throw new Error("child missing");
+			conv.beginTurn(200);
+			subagents.reopen("sa-interject01", "continuation");
+			expect(subagents.registry.get("sa-interject01")?.state).toBe("running");
+			expect(ledger.read("sa-interject01")?.state).toBe("running");
+
+			// 这一段真的跑完了，才是父对话该看到的回执。
+			subagents.settle("sa-interject01", "done");
+			await vi.waitFor(() => expect(noteConversation).toHaveBeenCalledTimes(1), { timeout: 2000 });
+			expect(noteConversation.mock.calls[0]?.[0]).toBe("parent");
+			expect(String(noteConversation.mock.calls[0]?.[1])).toContain("做了一半");
+			expect(ledger.read("sa-interject01")?.state).toBe("done");
+			expect(ledger.read("sa-interject01")?.notifiedAt).toBeTypeOf("number");
+		} finally {
+			await ledger.flush();
+			await rm(dataDir, { recursive: true, force: true });
+		}
+	});
+
+	it("`continuation` 不重开已完成的 run：用户自己接着聊不会给父对话再发一条完成通知", async () => {
+		const { dataDir, ledger, subagents, noteConversation, registry } = await makeInterrupted();
+		try {
+			subagents.settle("sa-interject01", "done");
+			await vi.waitFor(() => expect(noteConversation).toHaveBeenCalledTimes(1), { timeout: 2000 });
+
+			const conv = registry.get("sa-interject01");
+			if (!conv) throw new Error("child missing");
+			conv.beginTurn(300);
+			subagents.reopen("sa-interject01", "continuation");
+			expect(subagents.registry.get("sa-interject01")?.state).toBe("done");
+
+			subagents.settle("sa-interject01", "done");
+			expect(noteConversation).toHaveBeenCalledTimes(1);
+		} finally {
+			await ledger.flush();
 			await rm(dataDir, { recursive: true, force: true });
 		}
 	});

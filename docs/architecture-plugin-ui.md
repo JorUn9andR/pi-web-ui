@@ -21,10 +21,11 @@
   - [`host.ui.*`：运行时注册](#hostui运行时注册)
   - [内置条目的实现留在组件里（踩过的坑）](#内置条目的实现留在组件里踩过的坑)
   - [弹窗（`modal.dialog`）](#弹窗modaldialog)
+  - [无壳弹窗与「一键开弹窗」入口（`chrome` / `opens`）](#无壳弹窗与一键开弹窗入口chrome--opens)
 
 ## fenced-code 渲染插件（renderer plugins）
 
-> 让消息里 ` ```lang ` 围栏由插件渲染成自定义 DOM（第一个实现：mermaid → SVG）。
+> 让消息里 ` ```lang ` 围栏由插件渲染成自定义 DOM（第三方语言扩展；`mermaid` 已收回宿主内建，见 `web/src/mermaid-render.ts`）。
 
 **形态**：`manifest.json` 声明 `view:false, renderers:["lang"]`，`client/entry.mjs`
 默认导出 `{ renderers: { lang: (code, ctx) => HTMLElement|null } }`。返回 `null`
@@ -33,10 +34,13 @@
 
 **协议**：`UiPluginInfo` 新增 `renderers`/`view` 两个可选字段，随 plugins 清单推送。
 
+**宿主内建语言优先**：`web/src/plugin-fence.ts` 里的 `HOST_FENCE_LANGUAGES` 是「宿主自己的
+渲染器」清单（当前只有 `mermaid`）。插件认领这些语言会被**忽略**：老用户装过的同语言插件
+（没有平移缩放、移动端还会被整体跳过）在升级后不能把渲染抢回去，一份能力只有一条实现。
+
 **分发**：普通插件随 GitHub 仓库分发；Superagent 等明确随包的内置模块除外。普通插件使用 `pi-web-ui install <owner>/<repo>/<subdir>`
 （install 原生支持子路径 source）或复制目录到 `<dataDir>/plugins/`。需要大引擎的
-renderer 插件可自带 vendor（如 mermaid 插件 `vendor/mermaid.bundle.mjs`，构建产物随
-插件分发，本地优先加载、缺省回退 CDN）。
+renderer 插件应自带 vendor（打包产物随插件分发，本地优先加载、缺省回退 CDN）。
 
 **前端路由**：`web/src/plugin-fence.ts` 维护「语言 → 插件 id」注册表（由 plugins
 清单构建），`Markdown.tsx` 的 `PreWithCopy` 遇到 ` ```lang ` 围栏时查表——有插件
@@ -46,8 +50,7 @@ renderer 插件可自带 vendor（如 mermaid 插件 `vendor/mermaid.bundle.mjs`
 
 **注意**：renderer 是浏览器直接执行的裸 ESM，**不能 import npm 包**（无 bare
 specifier 解析）。需要大依赖的插件自带打包 bundle（如 vscode-editor）或自带
-vendor 本地加载（如 mermaid 插件 `vendor/mermaid.bundle.mjs`，本地优先、缺省回退 CDN）。
-
+vendor 本地加载（本地优先、缺省回退 CDN）。
 
 ## 聊天正文装饰（`chatDecorations`）
 
@@ -57,29 +60,39 @@ vendor 本地加载（如 mermaid 插件 `vendor/mermaid.bundle.mjs`，本地优
 
 **形态**：`permissions: ["decorate"]` + `chatDecorations` 数组。规则字段：
 
-| 字段 | 可选 | 说明 |
-| --- | --- | --- |
-| `pattern` | 否 | 正则源字面量，或 `{ "setting": "<text/select 设置>" }`（用户没填 = 静默不生效） |
-| `flags` | 是 | 只允许 `gimsu`，自动补 `g` |
-| `scope` | 是 | `assistant` / `user` / `all`（默认）：靠消息根的 `data-role` 分流 |
-| `enabledBy` | 是 | 一个或多个 **boolean** 设置（AND）：实现总开关 + 分组开关；关掉的分组连正则都不编译 |
-| `style` | 否 | `color` / `backgroundColor` / `fontWeight`，值可写 `{ "setting": "<key>" }` |
+| 字段        | 可选 | 说明                                                                                |
+| ----------- | ---- | ----------------------------------------------------------------------------------- |
+| `pattern`   | 否   | 正则源字面量，或 `{ "setting": "<text/select 设置>" }`（用户没填 = 静默不生效）     |
+| `flags`     | 是   | 只允许 `gimsu`，自动补 `g`                                                          |
+| `scope`     | 是   | `assistant` / `user` / `all`（默认）：靠消息根的 `data-role` 分流                   |
+| `enabledBy` | 是   | 一个或多个 **boolean** 设置（AND）：实现总开关 + 分组开关；关掉的分组连正则都不编译 |
+| `style`     | 否   | `color` / `backgroundColor` / `fontWeight`，值可写 `{ "setting": "<key>" }`         |
 
 ```json
 {
-  "permissions": ["decorate"],
-  "settings": [
-    { "key": "enabled", "type": "boolean", "default": true },
-    { "key": "quotes", "type": "boolean", "default": true },
-    { "key": "color", "type": "text", "default": "var(--accent)" },
-    { "key": "custom", "type": "text", "default": "" }
-  ],
-  "chatDecorations": [
-    { "id": "quotes", "pattern": "“[^”\\n]+?”", "flags": "gu", "scope": "assistant",
-      "enabledBy": ["enabled", "quotes"], "style": { "color": { "setting": "color" } } },
-    { "id": "custom", "pattern": { "setting": "custom" }, "enabledBy": ["enabled"],
-      "style": { "color": { "setting": "color" } } }
-  ]
+	"permissions": ["decorate"],
+	"settings": [
+		{ "key": "enabled", "type": "boolean", "default": true },
+		{ "key": "quotes", "type": "boolean", "default": true },
+		{ "key": "color", "type": "text", "default": "var(--accent)" },
+		{ "key": "custom", "type": "text", "default": "" }
+	],
+	"chatDecorations": [
+		{
+			"id": "quotes",
+			"pattern": "“[^”\\n]+?”",
+			"flags": "gu",
+			"scope": "assistant",
+			"enabledBy": ["enabled", "quotes"],
+			"style": { "color": { "setting": "color" } }
+		},
+		{
+			"id": "custom",
+			"pattern": { "setting": "custom" },
+			"enabledBy": ["enabled"],
+			"style": { "color": { "setting": "color" } }
+		}
+	]
 }
 ```
 
@@ -88,11 +101,11 @@ vendor 本地加载（如 mermaid 插件 `vendor/mermaid.bundle.mjs`，本地优
 
 **分层（一份实现，三个使用者）**：
 
-| 层                              | 文件                                                                                    | 职责                                                                                                                                                       |
-| ------------------------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 契约 + 限额 + 编译 + 匹配       | `shared/chat-decorations.ts`                                                            | 纯函数（无 DOM / 无进程），服务端与浏览器共用；`compileChatDecorations()` 是**唯一语义阑门**（权限、正则合法性、样式白名单、设置引用、名字唯一性、总条数） |
-| manifest 形状归一 + 面板告警    | `server/plugins.ts`（`normalizeChatDecorations`）、`server/plugin-manifest-validate.ts` | 只收形状（类型 / 条数 / 长度）；「声明了 decorations 但没有 `decorate` 能力」给一条 warning 进插件面板                                                     |
-| 注入                            | `web/src/plugin-decorations.ts`                                                         | `useChatDecorations(enabledPlugins)` 在 App 挂一次；一个 `<style>` + 每规则一个 `Highlight`                                                                |
+| 层                           | 文件                                                                                    | 职责                                                                                                                                                       |
+| ---------------------------- | --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 契约 + 限额 + 编译 + 匹配    | `shared/chat-decorations.ts`                                                            | 纯函数（无 DOM / 无进程），服务端与浏览器共用；`compileChatDecorations()` 是**唯一语义阑门**（权限、正则合法性、样式白名单、设置引用、名字唯一性、总条数） |
+| manifest 形状归一 + 面板告警 | `server/plugins.ts`（`normalizeChatDecorations`）、`server/plugin-manifest-validate.ts` | 只收形状（类型 / 条数 / 长度）；「声明了 decorations 但没有 `decorate` 能力」给一条 warning 进插件面板                                                     |
+| 注入                         | `web/src/plugin-decorations.ts`                                                         | `useChatDecorations(enabledPlugins)` 在 App 挂一次；一个 `<style>` + 每规则一个 `Highlight`                                                                |
 
 **作用域**：只装饰 `[data-chat-transcript]`（`MessageList` 的消息滚动容器）里的 `.md`；插件页、笔记等 markdown 不受影响。属性名与常量的一致性由 `tests/unit/plugin-decorations-dom.test.ts` 守着。
 
@@ -116,7 +129,6 @@ vendor 本地加载（如 mermaid 插件 `vendor/mermaid.bundle.mjs`，本地优
 **示例**：内置插件 `plugins/chat-highlight/`（正文高亮）就是纯 manifest —— 11 组规则、零代码、零 `dom` 授权；
 用户插件 `dialogue-color` 也能同样退化成「纯 manifest」。验证：`tests/unit/chat-highlight-plugin.test.ts`
 （真 manifest → 真编译：分组、scope、颜色令牌、自定义正则、引用键都存在）。
-
 
 ## 前端集成
 
@@ -165,13 +177,11 @@ App 按 chat.plugins 动态 import 各插件的 client bundle（`/* @vite-ignore
 
 **设置 → 工具页不留写死文案**：三态标签、批量按钮、搜索框占位、插件兑底名一律走 i18n key，分类标题只由 `web/src/tool-inventory.ts` 的 `titleKey` / `subKey` 给出（渲染层不再按 id 另写一套标题），守卫在 `tests/unit/settings-tool-rows.test.ts`。
 
-
 ## 常驻播放器：红果短剧
 
 `plugins/hongguo/` 将 [dsh-hongguo](https://github.com/frostming/dsh-hongguo) 移植到原生插件接口，支持搜索、选集、续播、自动连播以及悬浮 / 分屏切换。布局只使用 `dom.anchors().app`，同一个视频元素常驻，切换布局和对话不会重新加载视频。部署、FFmpeg、缓存及接口细节见 [红果短剧插件](plugin-hongguo.md)。
 
 常驻 `preload: true` 客户端可在默认导出中提供 `dispose(): void`。`plugin-loader.ts` 在插件禁用、移除、报错、epoch 重载以及异步加载结果过期时调用它；插件应暂停媒体、取消请求 / 订阅、移除浮层并恢复布局。无此方法的旧插件继续按原协议加载。
-
 
 ## 静态服务
 
@@ -202,11 +212,10 @@ slot 框架的原则是「插件声明、宿主渲染」——插件碰不到宿
 设计取舍：限制的不是**能力**（授权后就是完整 DOM），而是**谁可以**——用户在设置面板
 点一次头。服务端 `index.mjs` 本来就是完整 Node 可信代码，不在此门禁内。
 
-
 ## UI 扩展点（slot 框架，issue #146）
 
 插件对宿主 UI 的贡献走**声明式挂载点（slot）**：插件只声明「有什么条目、想放哪儿」，渲染 / 排序 /
-溢出 / 可访问性全部归宿主，**插件不碰 DOM**。契约在 `packages/keel/src/protocol.ts`（`UiSlotId` /
+溢出 / 可访问性全部归宿主，**插件不碰 DOM**。契约在 `server/core/runtime/protocol.ts`（`UiSlotId` /
 `UiContribution` / `UiArrangeOp` / `UiPluginUi` / `UiLayoutPrefs` / `UiSlotSpec`），服务端解析与运行时注册在
 `server/plugins.ts`（`parseUiItem` / `parseUiContributions` / `parseUiArrange` / `UI_SLOTS` /
 `UI_SLOT_ALIASES`），前端合并引擎是 `web/src/ui-slots.ts` 的 `buildUiSlots()`（纯函数，有单测）。
@@ -251,8 +260,8 @@ slot 框架的原则是「插件声明、宿主渲染」——插件碰不到宿
 | `settings.pages`             | 插件自定义页：声明几页就在「设置 → 插件 → 安装的插件 → 详情」里占几个标签（懒挂载，`ctx.page` = 该页 itemId；`hidden: true` 不进导航，界面布局里可再隐藏/排序）。没声明页但带 `client/entry.mjs` 的插件退回一个通用「插件页」标签（`ctx.page` 为 undefined） |
 | `leftpanel.projects.actions` | 左栏「最近项目」标题栏按钮（宿主「管理项目」按钮之后追加；无条目不画）                                                                                                                                                                                       |
 | `leftpanel.project`          | 左栏项目行内嵌区（项目名旁的徽标 / 快捷按钮；点击回传 `target={id: 项目路径, kind: "project"}`）                                                                                                                                                             |
-| `leftpanel.running.actions`  | 左栏「运行的对话」标题栏按钮                                                                                                                                                                                                                                 |
-| `leftpanel.history.actions`  | 左栏「历史对话」标题栏按钮（宿主「新对话」按钮之后追加）                                                                                                                                                                                                     |
+| `leftpanel.running.actions`  | 左栏运行行内嵌动作区（只在运行行上出现；与 `leftpanel.running` / `leftpanel.sessions` 并集，条目按 `kind` 渲染成按钮/徽标/下拉）                                                                                                                             |
+| `leftpanel.history.actions`  | 左栏历史行内嵌动作区（只在历史行上出现；同上并集口径）                                                                                                                                                                                                       |
 | `contextmenu.project`        | 左栏项目行右键菜单（`target.kind="project"`；无可见条目时不抢浏览器右键）                                                                                                                                                                                    |
 | `leftpanel.running`          | 左栏「运行的对话」行内嵌区（只在运行行上出现；与 leftpanel.sessions 并集）                                                                                                                                                                                   |
 | `leftpanel.history`          | 左栏「历史对话」行内嵌区（只在历史行上出现；与 leftpanel.sessions 并集）                                                                                                                                                                                     |
@@ -380,20 +389,20 @@ slot 框架的原则是「插件声明、宿主渲染」——插件碰不到宿
 
 **宿主内置条目同样受这些规则管**（这是「设置里看到的 == 界面上看到的」这条不变量的关键一半）：
 
-| 位置                                                         | 渲染方式                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 隐藏 / 调序的效果                                                                                                                                                                                                                                                                                                                                                            |
-| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 顶栏全条目（品牌/历史/文件/新对话/视图三连/插件视图/工具组） | `TopBar.tsx`：**单一扁直流** —— 所有条目都是 `.topbar-flow` 的直接子节点（无任何按种类包裹的容器，也无两端贴边例外），宿主查 `hostNodes` 节点工厂、插件通用渲染（插件视图经 `withPluginViewItems` 合成 `kind="view"` 条目），`align` 只决定落两个 `.tb-spacer` 划出的 start/center/end 哪一段                                                                                                                                                                                                                      | 勾掉 → 从主栏消失并进「⋯」溢出菜单（点回仍可用）；↑↓ 换位置；align 搬分区 —— 三者对**每一个**条目生效；**菜单型条目（声音/语言/主题/版本/GitHub/浏览器）整块组件搬进菜单**（不是只剩一个点了没反应的标题）；**桌面与手机同一份数据**：宽度放不下的条目按视觉顺序从尾部退进同一个「⋯」（`web/src/topbar-fit.ts` 实测宽度），旧版手机端那套 CSS 整组隐藏 + 硬编码「⋯」面板已删 |
-| 底栏                                                         | 按 slot 顺序从 `bottombarItems` 渲染（`FooterBar.tsx`），左/中/右三区按 `align` 落位                                                                                                                                                                                                                                                                                                                                                                                                                               | 勾掉 / ↑↓ / 对齐三者都生效                                                                                                                                                                                                                                                                                                                                                   |
-| 输入框动作区（`composer.actions`）                           | `ChatInput.tsx`：宿主 7 项（上传/模板库/模型/思考/DSH 权限/预设/发送簇）＋插件按 slot 顺序交错渲染                                                                                                                                                                                                                                                                                                                                                                                                                 | 勾掉 / ↑↓ / 对齐三者都生效（发送簇 `align=end` 落右侧；藏掉发送后回车仍可发送）                                                                                                                                                                                                                                                                                              |
-| 输入框前置区（`composer.leading`）                           | `ChatInput.tsx` 按 slot 顺序渲染在上传按钮左侧                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | 勾掉 / ↑↓ 都生效（纯插件位，无内置条目）                                                                                                                                                                                                                                                                                                                                     |
-| 消息 hover 工具条                                            | `Message.tsx` 跳过 `hidden` 的条目                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 全被隐藏 → 整条容器都不画（不留空壳）                                                                                                                                                                                                                                                                                                                                        |
-| 左右停靠栏（`sidebar.left` / `sidebar.right`）               | `SideDock.tsx`：`align` 读作竖轴（start=靠上 / center=居中 / end=靠下），三段各画一颗**内容高**的贴边药丸（空段不画底、也不吃点击），弹性格子把停靠栏撑满整列                                                                                                                                                                                                                                                                                                                                                      | 勾掉 / ↑↓ / 对齐三者都生效；折叠按钮**只在悬浮模式**出现（流内收起省不下宽度），收起后只剩一个展开小按钮。回归 `side-dock-align-ui-test.mjs`                                                                                                                                                                                                                                 |
-| 右栏 tab                                                     | `RightPanel.tsx` 按 slot 顺序渲染（含内置「文件」tab 的位置，不再固定第一）                                                                                                                                                                                                                                                                                                                                                                                                                                        | 勾掉（含内置「文件」tab）/ ↑↓ 都生效                                                                                                                                                                                                                                                                                                                                         |
-| 左栏分区（最近项目 / 群组 / 智能体；运行的对话与历史已并入项目树）    | `LeftPanel.tsx` 按 `web/src/left-sections.ts` 的计划渲染：顺序与显隐走宿主 `leftpanel.sections` 的条目（`host:lp-projects` / `host:lp-groups` / `host:lp-agents`，布局页可勾选 / 调序；插件 arrange 可隐藏，不能挪走）。`host:lp-running` / `host:lp-history` 两个条目仍在注册表里（`leftpanel.running` / `leftpanel.history` 行内插槽与插件 arrange 兼容用），但 `sectionNodes` 的 `convs` / `sessions` 恒为 `null` —— 运行中与历史会话都在「最近项目」树内按时间分组渲染，所以这两条不再进布局页（`HIDDEN_FROM_LAYOUT_ITEM_IDS`）。 | 勾掉 → 整区不渲染、不占权重；上下调序生效（分隔条按可见分区重新配对）。左栏不再有「项目 / 群组」tab：智能体、群组两块与项目树同层排开，群组块跟 `host:lp-groups` 的显隐走（勾掉就整块不渲染），且一条群组都没有时不占位；智能体块同理跟 `host:lp-agents` 的显隐走（`left-sections.ts` 的 `isAgentsSectionShown()`，旧布局快照没有这条目时 fail-open 照常显示），它不进 flex 计划（高度自适应、不参与上下拖拽），勾掉只影响这一块，不动其它分区的权重与分隔条。                                                                                                                                                    |
-| 文件预览头栏                                                 | `FilePreview.tsx` 的 `.fp-head-actions`：宿主 9 项＋插件按 slot 顺序交错                                                                                                                                                                                                                                                                                                                                                                                                                                           | 勾掉 / ↑↓ 都生效（markdown/html/编辑/换行/缩放仍受文件类型条件约束）                                                                                                                                                                                                                                                                                                         |
-| 目标条                                                       | `GoalBar.tsx`：编辑行（设目标/提炼/锁定/收起）/ 选项行（审查模型/轮次）/ 活跃行（清除）/ 收起 pill 四簇分别按 slot 排序，插件跟随同行                                                                                                                                                                                                                                                                                                                                                                              | 勾掉 / ↑↓ 都生效（pill 全藏且无插件条目时整条不占位）                                                                                                                                                                                                                                                                                                                        |
-| SCM 面板                                                     | `SCMPanel.tsx`：头栏（视图 tab/刷新＋插件）与分支行（分支/切换/推送/拉取/提交输入/提交/全部提交）分别按 slot 排序                                                                                                                                                                                                                                                                                                                                                                                                  | 勾掉 / ↑↓ 都生效（分支名展示是纯信息不进槽位；底部「去终端」按钮只跟显隐）                                                                                                                                                                                                                                                                                                   |
-| 终端面板                                                     | `TerminalPanel.tsx`：命令列表头（刷新/新建）与终端 tab 头（新建＋插件）分别按 slot 排序                                                                                                                                                                                                                                                                                                                                                                                                                            | 勾掉 / ↑↓ 都生效（命令/标签行是数据，不动）                                                                                                                                                                                                                                                                                                                                  |
+| 位置                                                               | 渲染方式                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | 隐藏 / 调序的效果                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 顶栏全条目（品牌/历史/文件/新对话/视图三连/插件视图/工具组）       | `TopBar.tsx`：**单一扁直流** —— 所有条目都是 `.topbar-flow` 的直接子节点（无任何按种类包裹的容器，也无两端贴边例外），宿主查 `hostNodes` 节点工厂、插件通用渲染（插件视图经 `withPluginViewItems` 合成 `kind="view"` 条目），`align` 只决定落两个 `.tb-spacer` 划出的 start/center/end 哪一段                                                                                                                                                                                                                                                                                                     | 勾掉 → 从主栏消失并进「⋯」溢出菜单（点回仍可用）；↑↓ 换位置；align 搬分区 —— 三者对**每一个**条目生效；**菜单型条目（声音/语言/主题/版本/GitHub/浏览器）整块组件搬进菜单**（不是只剩一个点了没反应的标题）；**桌面与手机同一份数据**：宽度放不下的条目按视觉顺序从尾部退进同一个「⋯」（`web/src/topbar-fit.ts` 实测宽度），旧版手机端那套 CSS 整组隐藏 + 硬编码「⋯」面板已删                                                                                   |
+| 底栏                                                               | 按 slot 顺序从 `bottombarItems` 渲染（`FooterBar.tsx`），左/中/右三区按 `align` 落位                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | 勾掉 / ↑↓ / 对齐三者都生效                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| 输入框动作区（`composer.actions`）                                 | `ChatInput.tsx`：宿主 7 项（上传/模板库/模型/思考/DSH 权限/预设/发送簇）＋插件按 slot 顺序交错渲染                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | 勾掉 / ↑↓ / 对齐三者都生效（发送簇 `align=end` 落右侧；藏掉发送后回车仍可发送）                                                                                                                                                                                                                                                                                                                                                                                |
+| 输入框前置区（`composer.leading`）                                 | `ChatInput.tsx` 按 slot 顺序渲染在上传按钮左侧                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | 勾掉 / ↑↓ 都生效（纯插件位，无内置条目）                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| 消息 hover 工具条                                                  | `Message.tsx` 跳过 `hidden` 的条目                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | 全被隐藏 → 整条容器都不画（不留空壳）                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| 左右停靠栏（`sidebar.left` / `sidebar.right`）                     | `SideDock.tsx`：`align` 读作竖轴（start=靠上 / center=居中 / end=靠下），三段各画一颗**内容高**的贴边药丸（空段不画底、也不吃点击），弹性格子把停靠栏撑满整列                                                                                                                                                                                                                                                                                                                                                                                                                                     | 勾掉 / ↑↓ / 对齐三者都生效；折叠按钮**只在悬浮模式**出现（流内收起省不下宽度），收起后只剩一个展开小按钮。回归 `side-dock-align-ui-test.mjs`                                                                                                                                                                                                                                                                                                                   |
+| 右栏 tab                                                           | `RightPanel.tsx` 按 slot 顺序渲染（含内置「文件」tab 的位置，不再固定第一）                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | 勾掉（含内置「文件」tab）/ ↑↓ 都生效                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| 左栏分区（最近项目 / 群组 / 智能体；运行的对话与历史已并入项目树） | `LeftPanel.tsx` 按 `web/src/left-sections.ts` 的计划渲染：顺序与显隐走宿主 `leftpanel.sections` 的条目（`host:lp-projects` / `host:lp-groups` / `host:lp-agents`，布局页可勾选 / 调序；插件 arrange 可隐藏，不能挪走）。`host:lp-running` / `host:lp-history` 两个条目仍在注册表里（`leftpanel.running` / `leftpanel.history` / `leftpanel.running.actions` / `leftpanel.history.actions` 行内插槽与插件 arrange 兼容用），但 `sectionNodes` 的 `convs` / `sessions` 恒为 `null` —— 运行中与历史会话都在「最近项目」树内按时间分组渲染，所以这两条不再进布局页（`HIDDEN_FROM_LAYOUT_ITEM_IDS`）。 | 勾掉 → 整区不渲染、不占权重；上下调序生效（分隔条按可见分区重新配对）。左栏不再有「项目 / 群组」tab：智能体、群组两块与项目树同层排开，群组块跟 `host:lp-groups` 的显隐走（勾掉就整块不渲染），且一条群组都没有时不占位；智能体块同理跟 `host:lp-agents` 的显隐走（`left-sections.ts` 的 `isAgentsSectionShown()`，旧布局快照没有这条目时 fail-open 照常显示），它不进 flex 计划（高度自适应、不参与上下拖拽），勾掉只影响这一块，不动其它分区的权重与分隔条。 |
+| 文件预览头栏                                                       | `FilePreview.tsx` 的 `.fp-head-actions`：宿主 9 项＋插件按 slot 顺序交错                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | 勾掉 / ↑↓ 都生效（markdown/html/编辑/换行/缩放仍受文件类型条件约束）                                                                                                                                                                                                                                                                                                                                                                                           |
+| 目标条                                                             | `GoalBar.tsx`：编辑行（设目标/提炼/锁定/收起）/ 选项行（审查模型/轮次）/ 活跃行（清除）/ 收起 pill 四簇分别按 slot 排序，插件跟随同行                                                                                                                                                                                                                                                                                                                                                                                                                                                             | 勾掉 / ↑↓ 都生效（pill 全藏且无插件条目时整条不占位）                                                                                                                                                                                                                                                                                                                                                                                                          |
+| SCM 面板                                                           | `SCMPanel.tsx`：头栏（视图 tab/刷新＋插件）与分支行（分支/切换/推送/拉取/提交输入/提交/全部提交）分别按 slot 排序                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 | 勾掉 / ↑↓ 都生效（分支名展示是纯信息不进槽位；底部「去终端」按钮只跟显隐）                                                                                                                                                                                                                                                                                                                                                                                     |
+| 终端面板                                                           | `TerminalPanel.tsx`：命令列表头（刷新/新建）与终端 tab 头（新建＋插件）分别按 slot 排序                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | 勾掉 / ↑↓ 都生效（命令/标签行是数据，不动）                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
 顶栏还支持**直接拖拽换位**（issue #920）：用的是 Pointer 事件（不是 HTML5 DnD，触屏同样可用 —— 见 `docs/agent-rules.md`「拖拽与触控交互标准」）。桌面按住移动过 6px 即拖；触屏先长按 420ms 再拖（未长按就滑动视为滚动，不抢手势）。拖到同 `align` 分区内另一条目前/后松手，等价于布局页的 ↑↓ —— 落点写回 `uiLayout.order`（`TopBar.tsx` 复用 `applyIconDrop` 生成同一份偏好，随即 `set_settings` 持久化），刷新后保持。
 
@@ -461,5 +470,32 @@ window.__piWebUiHost.onUiAction("my-plugin:open", () => {
 - 开关状态是浏览器本地态（不进快照、不进 layout）：刷新即关；`hidden` 只管“能不能开”。
 - 布局页有独立“弹窗”分组（可隐藏条目；排序无意义——弹窗一次只开一个）。
 
+### 无壳弹窗与「一键开弹窗」入口（`chrome` / `opens`）
 
+默认弹窗裹着宿主的标题栏与关闭键（`.modal`）。想做一整套自己的视觉（毛玻璃卡、自定义头部），
+给条目加 `"chrome": "bare"`：**宿主只留遮罩、叠层号、Esc、滚动锁与点遮罩关闭**，`.modal` 的底/边框/
+阴影/内边距/宽度上限全被剥掉，面板本体由插件自己画。层号因此仍然只有一个来源——插件不要自己写
+`position: fixed` + `z-index`。
 
+```json
+"ui": {
+  "modal.dialog": [
+    { "id": "workbench", "label": "工作台", "kind": "view", "view": "plugin:my-plugin", "chrome": "bare" }
+  ],
+  "topbar": [
+    { "id": "__view", "label": "工作台", "kind": "view", "view": "plugin:my-plugin", "opens": "workbench" }
+  ]
+}
+```
+
+- `opens`：点击这一项时**改开** `modal.dialog` 里 id 为该值的条目，而不是切工作区视图。
+  顶栏/底栏因此不需要「先切页、再自己浮一层」的绕路；关掉弹窗就回到用户原来的界面。
+  目标条目不存在（插件被禁用）时自动退回普通视图跳转，不吞点击。
+- `chrome: "bare"` 只认 `"bare"` 一个值（其余当作没写），避免未知字符串漏进渲染层。
+- 插件侧拿到的 `ctx.surface` 区分挂载面：`"view"` = 工作区页，`"modal"` = 宿主弹窗内。
+  弹窗面只需要画面板本体（遮罩与 Esc 都是宿主的）；关弹窗调 `closeModal()`。
+- **`"view"` 面的 `mount()` 不许自己开弹窗**：宿主把所有插件视图预先挂在隐藏的 `.view-pane`
+  里（切视图不丢状态），mount 里一调 `openModal()` 就变成「每次刷新页面都自动弹窗」。
+  开弹窗只由用户点击触发——顶栏条目的 `opens` 直连 `modal.dialog`，或视图页里留一张卡片
+  让用户点。同理，任何 `mount()` 都不该有导航副作用。
+- 参考实现：`plugins/qq`（`qq-workspace` 弹窗 + 顶栏 `opens` 入口；视图面只留「打开工作台」卡片）。

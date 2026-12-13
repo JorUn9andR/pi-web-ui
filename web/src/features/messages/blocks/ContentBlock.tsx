@@ -184,10 +184,12 @@ export function Block({
 	const thinking = asThinking(block);
 	if (thinking) {
 		if (hideProcessBlocks) return null;
+		const isStreamingThinking = streaming && isLast && isTrailing;
+		if (!isStreamingThinking && !thinking.thinking.trim()) return null;
 		return (
 			<ThinkingBlock
 				thinking={thinking.thinking}
-				streaming={streaming && isLast && isTrailing}
+				streaming={isStreamingThinking}
 				wrap={thinkingWrap}
 				forceOpen={searchActive || forceThinking}
 				startTimestamp={parentTimestamp}

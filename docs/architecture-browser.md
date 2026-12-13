@@ -19,7 +19,7 @@
 
 ## 模块与边界
 
-- `browser/contracts.ts`：浏览器公共状态和宿主接口；页面请求类型从 `packages/keel/src/protocol.ts` 派生。
+- `browser/contracts.ts`：浏览器公共状态和宿主接口；页面请求类型从 `server/core/runtime/protocol.ts` 派生。
 - `browser/runtime/manager.ts`：唯一标签状态源，管理 WebContentsView、导航、恢复、持久 session、下载和释放。
 - `browser/storage/index.ts`：书签树、历史、设置、加密凭据和旧数据导入。
 - `browser/renderer/`：独立浏览器外壳、新标签页、书签/历史/设置/下载面板、文档与媒体页面，使用既有主题基线。
@@ -97,6 +97,17 @@ Agent 服务 → 页面已有 WebSocket → page_request
 `__piWebUiHost` 仍由 Web 应用维护。Web 前端优先检测 `__piBrowser`，无原生能力时继续原有 page-picker 路径。无需隐藏 Electron UA、额外用户插件或固定 7801 匿名 HTTP API。普通系统浏览器中网页的行为保持原有扩展接入方式。
 
 此模式要求承载 Agent 网页的连接在线；它不自动提供无人值守或跨设备执行。也不自动读取系统 Chrome 的标签及登录态。
+
+## 服务端无头兜底（`server/headless-browser.ts`）
+
+没有任何在线桌面端 / 浏览器连接时（典型场景：`scheduler:` 后台任务调 `browser_page`），服务端直接拉起本机 Chrome / Edge / Chromium，用原生 CDP 通信。**生命周期 = 一个 `Scope`**：
+
+- 进程、每标签的 CDP 会话、临时 profile 目录（`mkdtemp`）、空闲计时器全部登记在 `runtime()` 返回的 scope 上；收尾只有 `close()` → `scope.dispose("close")` 一条路，逆序执行「停表 → 关 CDP 会话 → 停进程并删 profile」。重复 `close()` 幂等（等同一份 `stopPromise`）。
+- **空闲计时按活动续期**，不是按启动时刻。以前只在启动时 arm 一次 5 分钟计时器：连续用一个超过 5 分钟的页面会被空闲关闭从中间掐掉。现在每次 `handle()` 进出都 `touch()`；还有调用在飞（`inflight > 0`）时不排关闭。
+- 空闲关闭不是「退休」：下一次调用懒建一个新 scope、重新拉起并换一个新 profile 目录。
+- 隐藏的定时器不再漏：启动期的 15 秒超时计时器、`stderr` 与 `exit`/`error` 监听都登记在 scope 上，关掉时一并清掉并让等待中的调用立刻失败（不会挂到 15 秒）。
+
+守卫：`tests/unit/headless-browser-scope.test.ts`（注入假 spawn / http / socket 跑完整生命周期）——用着不关、停手 5 分钟才关；在飞期间不关；`close()` 幂等且定时器归零、profile 目录删除、子进程只停一次；关掉后仍能懒启动。
 
 ## 权限与数据
 
@@ -200,7 +211,7 @@ Agent 可以给网页注入脚本：`browser_script` 工具（`server/browser-sc
 
   **落成 chip，不落成文字**：与「浏览器面板里的引用 / @页面」完全同一种——页面 chip（`mode: "page"`，`pageCitation()`，`path` = 原生 tabId（模型就是拿它当 `browser_page` 的 target）/ `name` = 标题）；页面里选中了文字时再补一条 `mode: "quote"` 的引用 chip（`role: "page"`，卡片显示「网页」），页面 chip 仍跟着走，否则模型不知道这段话出自哪个页面。选段去行尾空白、去首尾空行，超 6000 字按行边界截断并标注（主进程 `QUOTE_MAX_CHARS` 同一量级）。
 
-  标题只留到能认出来为止（`BROWSER_REFERENCE_TITLE_MAX_CHARS` = 10，超了按字符边界加 `…`，再长的部分靠 chip 的单行省略号兜底），别把整条 PR 标题铺满输入框。只带地址、标题与选段，不带整页正文：模型要内容自己调 `browser_page`（`packages/keel/src/browser-page-tool.ts` 的 target 接受原生 tabId 或 origin）。同一页重复引用靠 chip 自己去重（`page:<tabId|origin>`），不会堆出两枚。Agent 未就绪时降级成「已复制到剪贴板」，不假装成功；纯浏览器模式下引用成功会自动切成分栏，用户能直接看到那一枚 chip。
+  标题只留到能认出来为止（`BROWSER_REFERENCE_TITLE_MAX_CHARS` = 10，超了按字符边界加 `…`，再长的部分靠 chip 的单行省略号兜底），别把整条 PR 标题铺满输入框。只带地址、标题与选段，不带整页正文：模型要内容自己调 `browser_page`（`server/core/runtime/browser-page-tool.ts` 的 target 接受原生 tabId 或 origin）。同一页重复引用靠 chip 自己去重（`page:<tabId|origin>`），不会堆出两枚。Agent 未就绪时降级成「已复制到剪贴板」，不假装成功；纯浏览器模式下引用成功会自动切成分栏，用户能直接看到那一枚 chip。
 
 - **这条通道要握手（壳与界面各自更新）**：界面（`web/dist`）由**内核**提供，壳（`desktop/`）与内核是两份可以互不同步的代码——壳升了、内核还是老版本时，老界面根本没有订阅口，`send` 过去只会被丢掉，而 `agentReady`（页面加载完了）照样是 `true`。所以：界面订阅成功时调 `piDesktop.browserReferenceReady()`（IPC `pi-desktop:browser-reference-ready`，主进程只认 Agent 视图自己的主帧）把自己「能收」报上去，壳用 `agentReferenceReady` 记账，**没报到就按不支持处理**：写剪贴板 + 回执「当前内核界面不支持引用（请升级内核后再试）」。每次**开始加载**（`did-start-loading`）就清零重报，别让刷新前的旧声明生效；不能在 `did-finish-load` 里清——界面报到早于 load 事件结束，那样会把刚到的声明抹掉。这类「壳与界面两侧都得改」的能力不能只靠 `SHELL_CAPABILITY_VERSION`（那条只管壳自己的能力）。
 

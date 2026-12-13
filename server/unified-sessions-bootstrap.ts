@@ -1,6 +1,7 @@
 import { readdir, readFile, stat } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { piSessionsRoot, readCwdFromSessionHeader } from "./session-search.js";
+import { lastUserMessageAt } from "./core/runtime/domains/history/edited-at.js";
 import type { EngineId, SessionSummary } from "./protocol.js";
 import type { UnifiedSessionIndex } from "./unified-sessions.js";
 import type { UniversalConversation } from "./universal/universal-types.js";
@@ -10,7 +11,7 @@ export interface UnifiedBootstrapOptions {
 	agentDir?: string;
 }
 
-const UNIVERSAL_ENGINES: readonly EngineId[] = ["claude", "codex", "agy", "opencode", "dsh", "durable"];
+const UNIVERSAL_ENGINES: readonly EngineId[] = ["claude", "codex", "agy", "opencode", "dsh", "pi-acp", "durable"];
 
 async function scanUniversalDir(index: UnifiedSessionIndex, dataDir: string, engine: EngineId): Promise<void> {
 	const base = join(dataDir, "universal-sessions", engine);
@@ -40,6 +41,7 @@ async function scanUniversalDir(index: UnifiedSessionIndex, dataDir: string, eng
 				const firstUser = conv.messages.find((m) => m.role === "user");
 				const textBlock = firstUser?.content?.find((b) => b.type === "text") as { text?: string } | undefined;
 				const firstMsg = textBlock?.text ?? conv.title ?? "";
+				const editedAt = lastUserMessageAt(conv.messages);
 				const list = byCwd.get(conv.cwd) ?? [];
 				list.push({
 					path: conv.id,
@@ -50,6 +52,7 @@ async function scanUniversalDir(index: UnifiedSessionIndex, dataDir: string, eng
 					firstMessage: firstMsg,
 					messageCount: conv.messages.length,
 					modified: conv.updatedAt ?? conv.createdAt ?? 0,
+					...(editedAt ? { editedAt } : {}),
 					pinned: Boolean(conv.pinned),
 				});
 				byCwd.set(conv.cwd, list);

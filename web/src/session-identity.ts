@@ -1,3 +1,4 @@
+import { normalizeSessionPathKey } from "./path-key";
 import { extractSessionIdFromPath } from "./session-url";
 
 /**
@@ -24,8 +25,8 @@ export interface SessionIdentitySource {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const normalizePath = (value: string | null | undefined): string =>
-	value ? value.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase() : "";
+/** 路径归一化单源：`path-key.ts`（排序、去重、项目归属必须用同一套比较口径）。 */
+const normalizePath = normalizeSessionPathKey;
 
 const isTranscriptPath = (value: string): boolean => value.endsWith(".jsonl");
 

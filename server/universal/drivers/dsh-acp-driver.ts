@@ -11,12 +11,12 @@ import {
 	resolveProviderCredential,
 } from "../../model-resolver.js";
 import { spawnChildPiped } from "../../spawn-child.js";
+import { writeAtomic } from "../../atomic-file.js";
+import { dshOverlayPatch, readDshOverlay } from "../../dsh-plugin-overlay.js";
 import {
 	AcpAgentDriver,
 	AcpConnection,
 	AcpRpcError,
-	DEFAULT_CLIENT_CAPABILITIES,
-	type AcpInitializeOptions,
 	type AcpInitializeResult,
 	type AcpLaunchSpec,
 } from "../acp/index.js";
@@ -192,7 +192,6 @@ export class DshAcpDriver extends AcpAgentDriver {
 		nativeAskUser: false,
 		supportsSubagents: true,
 		mcpTransport: "http",
-		systemPromptChannel: "turn-prefix",
 	};
 
 	private readonly discoveryStore?: CliModelDiscoveryStore;
@@ -217,12 +216,6 @@ export class DshAcpDriver extends AcpAgentDriver {
 		return "DSH ACP";
 	}
 
-	protected override getInitializeOptions(): AcpInitializeOptions {
-		return {
-			clientCapabilities: { ...DEFAULT_CLIENT_CAPABILITIES, subagents: {} },
-		};
-	}
-
 	protected override getCurrentModel(): string {
 		return this.model;
 	}
@@ -239,15 +232,32 @@ export class DshAcpDriver extends AcpAgentDriver {
 		}
 		const customPatch = buildDshCustomProvidersPatch(this.options.agentDir);
 		if (customPatch) {
-			if (!this.patchDir) {
-				this.patchDir = mkdtempSync(join(tmpdir(), "keel-dsh-patch-"));
-			}
-			const patchFile = join(this.patchDir, "providers.json");
+			const patchFile = join(this.ensurePatchDir(), "providers.json");
 			writeFileSync(patchFile, JSON.stringify(customPatch.patch), { encoding: "utf8", mode: 0o600 });
 			args.push("--patch", patchFile);
 			Object.assign(env, customPatch.env);
 		}
 		return Object.keys(env).length > 0 ? { file: launch.file, args, env } : { file: launch.file, args };
+	}
+
+	private ensurePatchDir(): string {
+		if (!this.patchDir) this.patchDir = mkdtempSync(join(tmpdir(), "keel-dsh-patch-"));
+		return this.patchDir;
+	}
+
+	/**
+	 * 插件行覆盖层是**我们自己的**一层（`<dataDir>/dsh/overlay.json`，由 `engine_plugin` 工具写）。
+	 * 它排在最后一层，所以开关以我们为准；用户 `~/.dsh` 里的 patch 文件一个字都不改。
+	 * 读覆盖层要 IO，所以走 async 启动钩子，而不是在 `resolveLaunch` 里同步读盘。
+	 */
+	protected override async resolveLaunchAsync(cwd: string): Promise<AcpLaunchSpec> {
+		const base = this.resolveLaunch(cwd);
+		if (!this.options.dataDir) return base;
+		const patch = dshOverlayPatch(await readDshOverlay(this.options.dataDir));
+		if (patch.length === 0) return base;
+		const file = join(this.ensurePatchDir(), "overlay.json");
+		await writeAtomic(file, JSON.stringify(patch, null, 2) + "\n");
+		return { ...base, args: [...base.args, "--patch", file] };
 	}
 
 	private hasDeepSeekCredential(): boolean {
@@ -384,7 +394,9 @@ export class DshAcpDriver extends AcpAgentDriver {
 					await connection.request("session/close", { sessionId: sessionResult.sessionId }, 2_000).catch(() => {});
 				}
 			} finally {
-				connection.close();
+				// 探测完必须收掉子进程：`close()` 只拒 pending、清缓冲，不发 kill，
+				// 用它会每次列模型都留一个常驻 `dsh acp`（`stop()` 是唯一收场出口）。
+				await connection.stop();
 			}
 		} catch (err) {
 			probeError = err instanceof Error ? err.message : String(err);

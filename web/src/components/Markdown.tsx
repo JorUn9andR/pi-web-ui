@@ -13,7 +13,7 @@ import rehypeSanitize from "rehype-sanitize";
 import { CopyButton } from "./copy-button";
 import { RunInTerminalButton } from "./terminal-run-button";
 import { splitCodeLines } from "../code-lines";
-import { childrenText, fenceLanguage } from "./mermaid";
+import { childrenText, fenceLanguage, MERMAID_FENCE_LANGUAGE } from "./mermaid";
 import {
 	getFenceRegistryVersion,
 	hasFenceRenderer,
@@ -25,6 +25,7 @@ import {
 import type { FenceRenderContext } from "../plugin-loader";
 import { useT } from "../i18n";
 import { PluginFenceBlock } from "./PluginFenceBlock";
+import { MermaidBlock } from "./MermaidBlock";
 import { openFilePreview } from "../file-preview-bridge";
 import { HostIcon } from "../host-icon";
 import { openImageLightbox } from "../image-lightbox-bridge";
@@ -239,6 +240,8 @@ function MdImage({ node: _node, src, alt, ...rest }: JSX.IntrinsicElements["img"
 function PreWithCopy({ children, ...props }: JSX.IntrinsicElements["pre"]) {
 	useSyncExternalStore(subscribeFenceRegistry, getFenceRegistryVersion, getFenceRegistryVersion);
 	const lang = fenceLanguage(children);
+	// mermaid 是宿主内建的渲染器（不靠插件）：宿主语言优先于插件认领，见 plugin-fence 的宿主围栏清单。
+	if (lang === MERMAID_FENCE_LANGUAGE) return <MermaidBlock code={childrenText(children)} />;
 	if (lang && hasFenceRenderer(lang)) {
 		return <PluginFenceBlock lang={lang} code={childrenText(children)} />;
 	}

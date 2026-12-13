@@ -1,3 +1,4 @@
+import { createMemoryToolDefinitions, makeMemoryTool } from "./memory/tools.js";
 import type { ParsedToken, ApplyResult, MarkerOverlay, MarkerContext, MarkerTool } from "./markers/index.js";
 import { registerMarker, unregisterMarker, isBuiltinMarker } from "./markers/index.js";
 import {
@@ -11,9 +12,7 @@ import {
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ttsService, type TtsClient, type TtsEngine } from "./tts-service.js";
 import {
-	createMemoryToolDefinitions,
 	getSharedMemoryService,
-	makeMemoryTool,
 	type MemoryCaller,
 	type MemoryDocMeta,
 	type MemoryReadResult,
@@ -71,6 +70,9 @@ import {
 	flushScheduleRecords,
 	type CronParts,
 } from "./plugin-schedule.js";
+// 槽位数学只有一份（`nextSlotFrom`）：插件定时任务和面板任务共用同一条「周期不漂」不变量，
+// 旧实现用「本次跑完 + 间隔」推进，慢一轮就把后续每次触发都往后拖一个执行时长。
+import { nextSlotFrom } from "./scheduler-model.js";
 import { PluginPermissionStore, type PermissionFamily } from "./plugin-permissions.js";
 import { getAppVersion } from "./pkg-info.js";
 import {
@@ -209,6 +211,10 @@ export interface PluginChatRequest {
 	accountId?: string;
 	cwd?: string;
 	conversationId?: string;
+	/** 稳定身份 = 会话文件；插件存盘后回传，重启也能接回同一段对话（见 `chatFromPlugin`）。 */
+	sessionId?: string;
+	/** 会话标题：插件要「固定的一条对话」（如 QQ 对话）时用它把标题钉住，宿主负责落盘。 */
+	title?: string;
 	model?: string;
 	thinkingLevel?: string;
 }
@@ -974,6 +980,7 @@ export function parseUiItem(raw: unknown, slot: string, diagnostics?: string[]):
 	if (wasTruncated(actionStr, 64)) diag(`ui item "${id}": action truncated to 64 chars`);
 	if (wasTruncated(view, 64)) diag(`ui item "${id}": view truncated to 64 chars`);
 	if (wasTruncated(o.badge, 24)) diag(`ui item "${id}": badge truncated to 24 chars`);
+	if (wasTruncated(o.opens, 64)) diag(`ui item "${id}": opens truncated to 64 chars`);
 	if (typeof o.value === "string" && o.value.length > 500) diag(`ui item "${id}": value truncated to 500 chars`);
 	if (typeof o.progress === "number" && Number.isFinite(o.progress) && (o.progress < 0 || o.progress > 100))
 		diag(`ui item "${id}": progress out of range, clamped to 0-100`);
@@ -1004,6 +1011,8 @@ export function parseUiItem(raw: unknown, slot: string, diagnostics?: string[]):
 			? { progress: Math.max(0, Math.min(100, o.progress)) }
 			: {}),
 		...(options ? { options } : {}),
+		...(o.chrome === "bare" ? { chrome: "bare" } : {}),
+		...(trimStr(o.opens, 64) ? { opens: trimStr(o.opens, 64) } : {}),
 	};
 }
 
@@ -1481,6 +1490,11 @@ function saveSettingsValues(
 
 export class PluginManager {
 	private loaded = new Map<string, LoadedPlugin>();
+	/**
+	 * 已经 warn 过的「代码已更新但内核没重载」：键 `id@loaded->disk`。
+	 * 不靠用户记得重启：磁盘上的版本变了就一定要在界面上说清楚，日志只负责给一条追查线索。
+	 */
+	private staleCodeWarned = new Set<string>();
 	private attempted = new Set<string>();
 	private senders = new Set<Sender>();
 	/**
@@ -2803,8 +2817,20 @@ export class PluginManager {
 		}
 		this.cascadeRequiresRefusals(found, lang);
 		return found.map((f) => {
-			const base = this.loaded.get(f.id)?.info ?? f;
-			const withPhase = { ...base, active: this.loaded.has(f.id) };
+			const loaded = this.loaded.get(f.id);
+			const base = loaded?.info ?? f;
+			const withPhase: UiPluginInfo = { ...base, active: Boolean(loaded) };
+			// 磁盘上的 manifest 版本 ≠ 正在跑这份代码的版本 = 内核还没重载它（用户换了插件文件 / 热修）。
+			// 版本号就是「代码变了没有」的合约：`plugin-version-bump-guard` 强制改代码必递增版本，
+			// 所以比版本就够，不必逐文件算 hash（这是每次列插件都会走的热路径）。
+			if (loaded && f.version && base.version && f.version !== base.version) {
+				withPhase.staleVersion = f.version;
+				const warnKey = `${f.id}@${base.version}->${f.version}`;
+				if (!this.staleCodeWarned.has(warnKey)) {
+					this.staleCodeWarned.add(warnKey);
+					console.warn(`[plugin:${f.id}] 代码已更新到 v${f.version}（当前运行 v${base.version}）：重启服务后生效`);
+				}
+			}
 			const agentTools = this.agentToolsSnapshot(f.id);
 			if (agentTools.length) return { ...withPhase, agentTools };
 			const { agentTools: _drop, ...rest } = withPhase as UiPluginInfo & { agentTools?: unknown };
@@ -2812,7 +2838,7 @@ export class PluginManager {
 		});
 	}
 
-	private releaseEntry(p: LoadedPlugin): void {
+	private releaseEntry(p: LoadedPlugin, opts?: { quiet?: boolean }): void {
 		const failed = p.effects?.release() ?? [];
 		if (failed.length > 0)
 			console.warn(`[plugin:${p.info.id}] ${failed.length} effect(s) failed to clean up: ${failed.join(", ")}`);
@@ -2822,7 +2848,8 @@ export class PluginManager {
 		for (const [name, hit] of this.pluginServices) {
 			if (hit.pluginId === p.info.id) {
 				this.pluginServices.delete(name);
-				const listeners = this.serviceListeners.get(name);
+				// quiet（全量收摊）保持历史语义：不向监听者广播「服务消失」，监听者本身也随宿主一起清掉。
+				const listeners = opts?.quiet ? undefined : this.serviceListeners.get(name);
 				if (listeners) {
 					for (const fn of listeners) {
 						try {
@@ -2847,9 +2874,16 @@ export class PluginManager {
 		}
 	}
 
-	private deactivateEntry(id: string, p: LoadedPlugin): void {
+	/**
+	 * 拆掉一个插件的**唯一路径**：插件自己的 `deactivate` → 副作用栈（`releaseEntry`）→ 宿主记账。
+	 *
+	 * 为什么强调「唯一」：宿主有 8 张按插件 id 记账的表。以前 `dispose()` 另有一份手写清单，
+	 * 与这里这份必然漂移——新加一张宿主表，两处都要记得改，漏一处就变成「插件已卸载，工具/命令
+	 * 还在列表里」。现在 `dispose()` 也只是「对每个插件调一次这个方法」。
+	 */
+	private deactivateEntry(id: string, p: LoadedPlugin, opts?: { quiet?: boolean }): void {
 		this.runDeactivate(id, p.deactivate);
-		this.releaseEntry(p);
+		this.releaseEntry(p, opts);
 		this.loaded.delete(id);
 		this.messageHandlers.delete(id);
 		this.attempted.delete(id);
@@ -2858,8 +2892,12 @@ export class PluginManager {
 		this.manifestDiags.delete(id);
 		this.runtimeDiags.delete(id);
 		this.pluginLogs.delete(id);
-		this.epochCounter += 1;
-		console.log(`[plugin:${id}] removed`);
+		// quiet（来自 dispose 的全量收摊）不动 epoch：`reload()` 自己会加一次，
+		// 逐个插件再加就把「一次重载」算成了 N 次变更。
+		if (!opts?.quiet) {
+			this.epochCounter += 1;
+			console.log(`[plugin:${id}] removed`);
+		}
 	}
 
 	async dispose(): Promise<void> {
@@ -2869,31 +2907,34 @@ export class PluginManager {
 		await Promise.all([...this.ledgers.values()].map((entry) => entry.delivery.dispose()));
 		this.ledgers.clear();
 		this.inboxes.clear();
-		this.attempted.clear();
 		this.activatingGates.clear();
 		for (const effects of this.activatingEffects) effects.release();
 		this.activatingEffects.clear();
-		const pluginIds = new Set<string>();
-		for (const [id, p] of this.loaded) {
-			pluginIds.add(id);
-			this.runDeactivate(id, p.deactivate);
-		}
-		for (const [id, p] of this.loaded) {
-			p.effects?.release();
-			this.loaded.delete(id);
-		}
-		for (const id of pluginIds) {
+		// 单插件拆解只走 `deactivateEntry`（插件自己的 deactivate → 副作用栈 → 宿主记账）。
+		// 常驻后台任务先停一遍：它们是进程资源，不能等插件自己的清理钩子（可能压根没注册注销）。
+		for (const [id, p] of [...this.loaded]) {
 			for (const t of this.pluginBgTasks.get(id)?.values() ?? []) {
 				try {
 					t.stop?.();
 				} catch {}
 			}
+			this.deactivateEntry(id, p, { quiet: true });
 		}
-		for (const prefix of this.proxyRoutes.keys()) {
-			if (pluginIds.has(this.proxyRoutes.get(prefix)!.pluginId)) this.proxyRoutes.delete(prefix);
-		}
+		// 兜底（不承担正确性）：只兜「激活到一半就失败」的残片——那种插件从没进过 `loaded`。
 		this.pluginServices.clear();
 		this.serviceListeners.clear();
+		this.agentTools.clear();
+		this.pluginMarkers.clear();
+		this.pluginCommands.clear();
+		this.uiRuntime.clear();
+		this.uiBase.clear();
+		this.proxyRoutes.clear();
+		this.pluginBgTasks.clear();
+		this.messageHandlers.clear();
+		this.attempted.clear();
+		this.manifestDiags.clear();
+		this.runtimeDiags.clear();
+		this.pluginLogs.clear();
 		if (this.panelPushTimer) {
 			clearTimeout(this.panelPushTimer);
 			this.panelPushTimer = null;
@@ -2902,18 +2943,6 @@ export class PluginManager {
 			clearInterval(this.panelSweepTimer);
 			this.panelSweepTimer = null;
 		}
-		this.agentTools.clear();
-		this.pluginMarkers.clear();
-		this.pluginCommands.clear();
-		this.uiRuntime.clear();
-		this.uiBase.clear();
-		this.proxyRoutes.clear();
-		this.pluginBgTasks.clear();
-		this.loaded.clear();
-		this.messageHandlers.clear();
-		this.manifestDiags.clear();
-		this.runtimeDiags.clear();
-		this.pluginLogs.clear();
 		// 清理全部做完后再等落盘：dispose() 的同步部分必须保持「立即释放」，否则卸载期间的宿主调用会被拖住。
 		await this.flushPersistence();
 	}
@@ -3730,6 +3759,10 @@ export class PluginManager {
 			if (cwd) passthrough.cwd = cwd.slice(0, 1024);
 			const conversationId = String(r.conversationId ?? "").trim();
 			if (conversationId) passthrough.conversationId = conversationId.slice(0, 128);
+			const title = String(r.title ?? "").trim();
+			if (title) passthrough.title = title.slice(0, 60);
+			const sessionId = String(r.sessionId ?? "").trim();
+			if (sessionId) passthrough.sessionId = sessionId.slice(0, 4096);
 			const model = String(r.model ?? "").trim();
 			if (model) passthrough.model = model.slice(0, 256);
 			const thinkingLevel = String(r.thinkingLevel ?? "").trim();
@@ -4602,6 +4635,8 @@ export class PluginManager {
 				let timer: NodeJS.Timeout | undefined;
 				let grace: NodeJS.Timeout | undefined;
 				let cancelled = false;
+				/** 上一轮还没结束：定时到达的新一轮直接跳过（不叠并发）。 */
+				let running = false;
 				const nextText = (): string | null => {
 					if (parts) {
 						try {
@@ -4615,7 +4650,8 @@ export class PluginManager {
 				};
 				const statusText = (): string => {
 					const next = nextText();
-					return next === null ? "不再触发（表达式在一年内不会命中）" : `下次 ${next}`;
+					const suffix = running ? "（上一轮仍在执行）" : "";
+					return next === null ? "不再触发（表达式在一年内不会命中）" : `下次 ${next}${suffix}`;
 				};
 				let bgRefresh: (() => void) | undefined;
 				let bgUnreg: (() => void) | undefined;
@@ -4651,6 +4687,12 @@ export class PluginManager {
 				}
 				const fire = (): void => {
 					if (cancelled) return;
+					// 重入保护：fn 比间隔慢时不能叠着跑（内置调度器的 `running` 是同一口径）。
+					// 没这一道，一个“每分钟检查一次”的慢任务会跑到 N 层并发，日志/内存/downstream 全乱。
+					if (running) {
+						console.warn(`[plugin:${info.id}] scheduled task ${sid} still running; skipped this tick`);
+						return;
+					}
 					if (persistent) {
 						const records = loadScheduleRecords(stateDir);
 						const rec = records[sid];
@@ -4659,48 +4701,63 @@ export class PluginManager {
 							saveScheduleRecords(stateDir, records);
 						}
 					}
+					const settle = (): void => {
+						running = false;
+						bgRefresh?.();
+					};
+					running = true;
+					bgRefresh?.();
 					try {
 						const r = (fn as () => unknown)();
 						if (r instanceof Promise) {
-							r.catch((err) => console.error(`[plugin:${info.id}] scheduled task failed:`, err));
+							r.then(settle, (err) => {
+								console.error(`[plugin:${info.id}] scheduled task failed:`, err);
+								settle();
+							});
+						} else {
+							settle();
 						}
 					} catch (err) {
 						console.error(`[plugin:${info.id}] scheduled task failed:`, err);
+						settle();
 					}
-					bgRefresh?.();
 				};
-				let dueAt = parts ? nextCronFire(parts, Date.now()) : null;
-				const armCron = (): void => {
-					if (cancelled || !parts || dueAt === null) return;
+				// 排期形状（与 `SchedulerStore` 同一份槽位数学）：这里没有任务行，只借 `nextSlotFrom` 的纯函数。
+				const scheduleShape: { kind: "cron" | "interval"; spec: string } = {
+					kind: parts ? "cron" : "interval",
+					spec: specText,
+				};
+				const nextSlot = (slot: number, at: number): number | null => nextSlotFrom(scheduleShape, slot, at);
+				let dueAt: number | null = nextSlot(Date.now(), Date.now());
+				const armNext = (): void => {
+					if (cancelled || dueAt === null) return;
 					timer = setTimeout(
 						() => {
 							if (cancelled || dueAt === null) return;
-							if (Date.now() >= dueAt) {
+							const now = Date.now();
+							if (now >= dueAt) {
+								const slot = dueAt;
+								// 下一格锁在**计划槽位**上（不是「本次跑完 + 间隔」）：慢一轮只跳过槽位，不把周期拖长。
+								dueAt = nextSlot(slot, now);
 								fire();
-								dueAt = nextCronFire(parts, Date.now());
 							}
-							armCron();
+							armNext();
 						},
 						armDelay(dueAt, Date.now()),
 					);
 					timer.unref?.();
 				};
-				if (parts) armCron();
-				else {
-					timer = setInterval(fire, ms);
-					timer.unref?.();
-				}
+				armNext();
 				if (persistent && catchUp === "once") {
 					const refTime =
 						loadScheduleRecords(stateDir)[sid]?.lastRun ?? loadScheduleRecords(stateDir)[sid]?.createdAt ?? Date.now();
-					const missed = parts
-						? (() => {
-								const at = nextCronFire(parts, refTime);
-								return at !== null && at <= Date.now();
-							})()
-						: refTime + ms <= Date.now();
+					// 「错过了一格」= 从上次记录往后推的第一格已经到点（cron / 间隔同一条口径）。
+					const firstSlotAfter = nextSlot(refTime, refTime);
+					const missed = firstSlotAfter !== null && firstSlotAfter <= Date.now();
 					if (missed) {
-						grace = setTimeout(() => fire(), 15_000);
+						grace = setTimeout(() => {
+							if (!cancelled) fire();
+						}, 15_000);
 						grace.unref?.();
 					}
 				}

@@ -262,7 +262,7 @@ describe("工具 schema 脱水（只留字段名与类型，说明归唯一归�
 		expect(tools.ask_user_question.description).toBe("Ask the user 1-3 questions via interactive dialog.");
 		expect(tools.browser_page.description).toBe("Read or act on AI Browser tabs or page-picker.");
 		expect(tools.claim_files.description).toBe(
-			"Advisory file reservation for parallel runs (auto-releases on run end).",
+			"Advisory file reservation for parallel runs: first-wins, released when this conversation starts its next turn (or by TTL).",
 		);
 		expect(tools.present_files.description).toBe("Show workspace files (1-12) as preview cards in chat.");
 		expect(tools.skill.description).toBe("Load skill text or list catalog.");
@@ -307,7 +307,7 @@ describe("工具 schema 脱水（只留字段名与类型，说明归唯一归�
 		const actions: Record<string, string[]> = {
 			sandbox: ["list", "create", "diff", "reset", "persist", "promote", "apply_to_source", "destroy"],
 			worktree: ["list", "create", "switch", "remove"],
-			schedule: ["create", "list", "cancel"],
+			schedule: ["create", "update", "list", "cancel"],
 			mcp_manage: ["list", "check", "install", "remove", "reload"],
 			terminal: ["create", "list", "close", "input", "key", "read", "wait"],
 			lsp: [

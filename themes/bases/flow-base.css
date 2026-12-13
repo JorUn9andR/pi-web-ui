@@ -2,15 +2,25 @@
 	--flow-inline-stream: 1;
 }
 
+body {
+	background: var(--bg);
+}
+
 #root,
-.app,
 .layout,
 .view-pane,
 .main,
 .chat-view,
 .chat-scroll,
-.messages {
-	background: var(--bg);
+.messages,
+.app {
+	background: transparent;
+}
+
+body:not(.has-wallpaper) .app {
+	background:
+		radial-gradient(860px 620px at 78% 15%, var(--flow-mesh-a, transparent), transparent 62%),
+		radial-gradient(760px 580px at 18% 85%, var(--flow-mesh-b, transparent), transparent 60%), var(--bg);
 }
 
 .messages-wrap,
@@ -20,20 +30,20 @@
 
 .topbar {
 	background: var(--topbar-bg, var(--bg-elev));
-	border-bottom: 1px solid var(--border-soft);
-	box-shadow: 0 1px 3px var(--sunken-bg, color-mix(in srgb, var(--flow-shadow) 15%, transparent));
-	backdrop-filter: none;
-	-webkit-backdrop-filter: none;
+	border-bottom: none;
+	box-shadow: inset 0 1px 0 var(--flow-glass-edge, transparent);
+	backdrop-filter: blur(18px) saturate(145%);
+	-webkit-backdrop-filter: blur(18px) saturate(145%);
 	z-index: 50;
 }
 
 .footer-bar,
 .statusbar {
 	background: var(--statusbar-bg, var(--bg-elev));
-	border-top: 1px solid var(--border-soft);
-	box-shadow: 0 -1px 3px var(--sunken-bg, color-mix(in srgb, var(--flow-shadow) 15%, transparent));
-	backdrop-filter: none;
-	-webkit-backdrop-filter: none;
+	border-top: none;
+	box-shadow: inset 0 1px 0 var(--flow-glass-edge, transparent);
+	backdrop-filter: blur(18px) saturate(145%);
+	-webkit-backdrop-filter: blur(18px) saturate(145%);
 	z-index: 50;
 }
 
@@ -42,10 +52,22 @@
 .drawer-right .panel,
 .lp-panel {
 	background: var(--panel-bg, var(--bg-elev));
-	border-color: var(--border-soft);
-	backdrop-filter: none;
-	-webkit-backdrop-filter: none;
+	border-color: transparent;
+	backdrop-filter: blur(18px) saturate(145%);
+	-webkit-backdrop-filter: blur(18px) saturate(145%);
 	box-shadow: none;
+}
+
+body.has-wallpaper .topbar,
+body.has-wallpaper .footer-bar,
+body.has-wallpaper .statusbar,
+body.has-wallpaper .panel,
+body.has-wallpaper .drawer-left .panel,
+body.has-wallpaper .drawer-right .panel,
+body.has-wallpaper .lp-panel {
+	background: color-mix(in srgb, var(--bg-elev) 18%, transparent);
+	backdrop-filter: blur(8px) saturate(135%);
+	-webkit-backdrop-filter: blur(8px) saturate(135%);
 }
 
 .panel-header,
@@ -140,7 +162,12 @@
 	backdrop-filter: none;
 	-webkit-backdrop-filter: none;
 	overflow: visible;
-	display: block;
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	align-content: flex-start;
+	justify-content: flex-start;
+	gap: 8px;
 	padding: 0;
 	margin: 0;
 	line-height: 1.62;
@@ -148,6 +175,24 @@
 	font-size: var(--fs-14);
 	color: var(--text);
 	word-break: break-word;
+}
+
+.msg-assistant .msg-body > * {
+	flex: 0 0 100%;
+	min-width: 0;
+	max-width: 100%;
+	margin: 0;
+}
+
+.msg-assistant .msg-body > .toolcall,
+.msg-assistant .msg-body > .thinking,
+.msg-assistant .msg-body > .thinking-wait {
+	flex: 0 0 auto;
+	align-self: center;
+	height: 22px;
+	line-height: 20px;
+	margin: 0;
+	padding: 0 7px;
 }
 
 .msg-text,
@@ -570,35 +615,39 @@
 }
 
 .msg-user .msg-body {
-	background: var(--card-bg, var(--bg-elev));
+	background: transparent;
 	border: none;
-	border-radius: 14px;
-	padding: 8px 14px;
-	box-shadow: 0 2px 8px color-mix(in srgb, var(--flow-shadow) 25%, transparent);
+	border-left: 2.5px solid var(--accent);
+	border-radius: 0;
+	padding: 2px 0 2px 16px;
+	box-shadow: none;
 	backdrop-filter: none;
 	-webkit-backdrop-filter: none;
 	color: var(--text);
+	font-weight: 500;
 }
 
 .inputbox {
-	background: var(--card-bg, var(--bg-elev));
-	border: 1px solid var(--border);
+	background: var(--inputbox-bg, var(--card-bg, var(--bg-elev)));
+	border: none;
 	border-radius: 18px;
 	box-shadow:
-		0 4px 24px color-mix(in srgb, var(--flow-shadow) 45%, transparent),
-		0 1px 2px color-mix(in srgb, var(--flow-shadow) 30%, transparent);
-	backdrop-filter: none;
-	-webkit-backdrop-filter: none;
+		0 16px 40px -14px color-mix(in srgb, var(--flow-shadow) 28%, transparent),
+		0 2px 8px -2px color-mix(in srgb, var(--flow-shadow) 14%, transparent),
+		inset 0 1px 0 var(--flow-glass-edge, transparent);
+	backdrop-filter: blur(20px) saturate(145%);
+	-webkit-backdrop-filter: blur(20px) saturate(145%);
 	transition:
-		border-color 0.2s ease,
-		box-shadow 0.2s ease;
+		box-shadow 0.2s ease,
+		background 0.2s ease;
 }
 
 .inputbox:focus-within {
-	border-color: color-mix(in srgb, var(--text) 20%, transparent);
+	border-color: transparent;
 	box-shadow:
-		0 6px 32px color-mix(in srgb, var(--flow-shadow) 55.00000000000001%, transparent),
-		0 0 0 1px var(--border);
+		0 20px 48px -14px color-mix(in srgb, var(--flow-shadow) 36%, transparent),
+		0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent),
+		inset 0 1px 0 var(--flow-glass-edge, transparent);
 }
 
 .inputbox textarea {
@@ -793,7 +842,9 @@
 .ctx-menu,
 .pm-panel,
 .modal-dialog {
-	background: var(--card-bg, var(--bg-elev));
+	background: var(--menu-bg, var(--bg-elev));
+	backdrop-filter: blur(22px) saturate(150%);
+	-webkit-backdrop-filter: blur(22px) saturate(150%);
 	border: 1px solid var(--border);
 	box-shadow:
 		0 16px 40px color-mix(in srgb, var(--flow-shadow) 65%, transparent),
@@ -802,7 +853,9 @@
 
 [data-pi-floating-panel],
 .floating-panel {
-	background: var(--card-bg, var(--bg-elev));
+	background: var(--menu-bg, var(--bg-elev));
+	backdrop-filter: blur(22px) saturate(150%);
+	-webkit-backdrop-filter: blur(22px) saturate(150%);
 	border: 1px solid var(--border);
 	box-shadow:
 		0 12px 32px color-mix(in srgb, var(--flow-shadow) 55.00000000000001%, transparent),

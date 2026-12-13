@@ -17,10 +17,15 @@ describe("conversationRowKind", () => {
 		expect(conversationRowKind({ hasQuestion: true, hasHistoryRow: true })).toBe("open");
 	});
 
-	it("子代理与子代理父节点自占一行（要画树）", () => {
+	it("一次性子代理与强制父行自占一行（要画树）", () => {
 		expect(conversationRowKind({ isSubagent: true, hasHistoryRow: true })).toBe("open");
-		expect(conversationRowKind({ parentId: "p1", hasHistoryRow: true })).toBe("open");
 		expect(conversationRowKind({ forceOpen: true, hasHistoryRow: true })).toBe("open");
+	});
+
+	// #1135：「有父对话」不是身份，只是树边。`persist: true` 派生的普通对话也是「有父对话」的，
+	// 但它有转录、要回历史；单靠 `parentId` 判 open 会把它永远钉在运行列表里。
+	it("有父对话但已落盘：交给历史行（parentId 不再决定行归属）", () => {
+		expect(conversationRowKind({ hasHistoryRow: true })).toBe("history");
 	});
 
 	it("固定 / 临时 / 原生 CLI 自占一行", () => {

@@ -653,15 +653,6 @@ export function TopBar({
 								</>
 							)}
 							<div className="dd-header">{classics.length > 0 ? t("themeGroupBuiltin") : t("theme")}</div>
-							<DropdownItem
-								active={theme === null}
-								onClick={() => {
-									onThemeChange(null);
-									setThemeOpen(false);
-								}}
-							>
-								{t("themeDefault")}
-							</DropdownItem>
 							{builtins.map((th) => (
 								<DropdownItem
 									key={th.id}

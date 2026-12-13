@@ -24,6 +24,7 @@ import { resolveDefaultDataDir } from "../shared/data-dir.js";
 import { detectFileManagerOpener, readFileManagerConfig, writeFileManagerConfig } from "./shell-activate.js";
 import { sleep } from "./async-utils.js";
 import * as compactionSidecar from "./compaction-state.js";
+import { createPendingCheckpointStore } from "./pending-checkpoint-store.js";
 import { UnifiedSessionIndex } from "./unified-sessions.js";
 import { bootstrapUnifiedSessionIndex } from "./unified-sessions-bootstrap.js";
 import { botExecutionMessageAllowed } from "./device-center/bot-execution.js";
@@ -54,7 +55,8 @@ import { basename, delimiter, isAbsolute, join, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { registerTtsRoutes } from "./tts-routes.js";
-import { getSharedMemoryService, makeMemoryTool, registerMemoryRoutes, workspaceScopeForCwd } from "./memory/index.js";
+import { makeMemoryTool } from "./memory/tools.js";
+import { getSharedMemoryService, registerMemoryRoutes, workspaceScopeForCwd } from "./memory/index.js";
 import {
 	getSharedNotificationService,
 	registerNotificationRoutes,
@@ -72,12 +74,14 @@ import { VERSION, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { sdkCopies, sdkOriginNote } from "./sdk-origin.js";
 import { PROTOCOL_VERSION } from "./protocol-version.js";
 import { workspacePath } from "./files-service.js";
-import { CoreEngine } from "../packages/keel/src/app/core-engine.js";
-import { QuiesceRejectedError, isQuiesceRejection } from "../packages/keel/src/contracts/quiesce.js";
-import { resolvePiEngineAttach } from "../packages/keel/src/app/engine-mode.js";
+import { CoreEngine } from "./core/runtime/app/core-engine.js";
+import { QuiesceRejectedError, isQuiesceRejection } from "./core/runtime/contracts/quiesce.js";
+import { resolvePiEngineAttach } from "./core/runtime/app/engine-mode.js";
 import { createGroupRouterModelDirectory } from "./group-router-models.js";
 import { createCoreModelAdmin } from "./core-model-adapter.js";
 import { createCoreSettingsAdapter } from "./core-settings-adapter.js";
+import { createApprovalRuleDecider } from "./approval-rule-decider.js";
+import { ApprovalRulesStore } from "./core/runtime/approval-rules.js";
 import { MarkerService } from "./marker-service.js";
 import { createCoreSlashCommands } from "./core-commands-adapter.js";
 import { createCoreAttachments } from "./core-attachments-adapter.js";
@@ -107,10 +111,12 @@ import { WS_MAX_PAYLOAD_BYTES } from "./payload-limits.js";
 import { httpHostAllowed, isLoopbackHost } from "./host-guard.js";
 import { registerFileTransferRoutes } from "./file-transfer-routes.js";
 import { initAttachmentStore, findAttachment } from "./attachment-store.js";
+import { registerAttachmentUploadRoute } from "./attachment-upload-route.js";
+import { uploadLimitBytes } from "./payload-limits.js";
 import { isOfficeFile, OFFICE_MAX_FILE_BYTES, unzipFiles } from "./office-parse.js";
 import { startControlServer } from "./control-socket.js";
 import { scheduleUploadCleanup } from "./uploads.js";
-import { ensureWindowsBash, windowsBashDir } from "./ensure-bash.js";
+import { ensureWindowsBash, prependWindowsBashToPath } from "./ensure-bash.js";
 import { augmentNodePath, augmentNodePathFromShell } from "./node-path.js";
 import { listThemes, readThemeCss, resolveThemeFile } from "./themes.js";
 import {
@@ -174,14 +180,16 @@ import { makePhoneTool } from "./phone-tool.js";
 import { runWorkspaceCommand } from "./workspace-queue.js";
 import { makeBrowserScriptTool } from "./browser-script-tool.js";
 import { makeBrowserDesignTool } from "./browser-design-tool.js";
-import { makeClaimFilesTool } from "./claim-files-tool.js";
+import { claimBriefingText, makeClaimFilesTool, refreshClaimsForTurn } from "./claim-files-tool.js";
+import { extractTouches } from "./conversation-touches.js";
+import { makeEnginePluginTool } from "./engine-plugin-tool.js";
 import { makeObsRecallTool } from "./obs-recall-tool.js";
 import { ClaimStore } from "./claim-store.js";
 import { makeCanvasTool } from "./canvas/canvas-agent-tool.js";
 import { buildCompactionInstructions, makeCompactContextTool } from "./compact-context-tool.js";
 import { discoverDiskSkills } from "./skill-discovery.js";
-import { SchedulerStore } from "./scheduler-tasks.js";
-import { deliverScheduledRun, type SchedulerWakeReceipt } from "./scheduler-delivery.js";
+import { schedulerHealth, SchedulerStore } from "./scheduler-tasks.js";
+import { createSchedulerExecutor, type SchedulerWakeEngine } from "./scheduler-executor.js";
 import { BackgroundExecutorRegistry } from "./background-executors.js";
 import { HeadlessBrowserFallback } from "./headless-browser.js";
 import { initHttpProxy } from "./http-proxy.js";
@@ -217,7 +225,7 @@ import {
 } from "./web-build.js";
 import { storageIntegritySnapshot } from "./versioned-doc.js";
 import { backgroundTaskHost, disposeBackgroundTaskHost } from "./bg-tasks/host.js";
-import { JOB_TASK_PREFIX, outputSize, readFromOffset, readTailText } from "./bg-tasks/index.js";
+import { cleanJobId, outputSize, readFromOffset, readTailText } from "./bg-tasks/index.js";
 import { buildLangCookie, readLangCookie, renderUnauthorizedHtml, resolvePageLang } from "./unauthorized-page.js";
 import { formatStartupBannerLines } from "./startup-banner.js";
 import { getAppVersion, getPkgRoot } from "./pkg-info.js";
@@ -240,13 +248,14 @@ import {
 	createRemoteSdkOperations,
 	getGlobalRemoteSshService,
 	isRemoteWorkspaceUri,
+	parseRemoteWorkspaceUri,
 	serveRemoteWorkspaceFile,
 	setGlobalRemoteSshService,
 } from "./remote-ssh-service.js";
 import { handlePluginMessage } from "./dispatch-plugin-handlers.js";
 import { materializeNativeCliReferences } from "./native-cli-references.js";
 import { CanvasOrchestrator } from "./canvas/canvas-orchestrator.js";
-import { executeScheduledCanvas, validateScheduledCanvas } from "./canvas/canvas-scheduled-task.js";
+import { validateScheduledCanvas } from "./canvas/canvas-scheduled-task.js";
 import { setCanvasBroadcaster, setCanvasRuntime } from "./canvas/canvas-agent-tool.js";
 import { handleCanvasMessage } from "./canvas/canvas-dispatch.js";
 import { registerCanvasHookRoutes, isCanvasHookRequest } from "./canvas/canvas-hooks.js";
@@ -286,6 +295,12 @@ try {
 	console.warn(`[data] 无法创建数据目录 ${DATA_DIR}: ${(err as Error).message}`);
 }
 const sharedStateStore = new ClientStateStore(join(DATA_DIR, "client-state.json"));
+const pendingCheckpointStore = createPendingCheckpointStore();
+/**
+ * 审批规则库（单例）：设置页（pi 与 keel 共用一份规则表）与 keel 的规则先判都读它。
+ * 两个实例各自 mtime 缓存会短暂分叉，所以只建一个。
+ */
+const sharedApprovalRules = new ApprovalRulesStore(join(DATA_DIR, "approval-rules.json"));
 const EXPLICIT_CWD = cliFlag("--cwd");
 const CWD = EXPLICIT_CWD ? resolve(EXPLICIT_CWD) : (sharedStateStore.getLastCwd() ?? "");
 if (CWD) {
@@ -398,7 +413,7 @@ else if (shellPath.reason === "failed")
 	);
 
 if (process.platform === "win32") {
-	process.env.PATH = `${windowsBashDir()}${delimiter}${process.env.PATH ?? ""}`;
+	prependWindowsBashToPath();
 	void ensureWindowsBash();
 } else if (process.platform === "darwin") {
 	const macPaths = [
@@ -948,15 +963,19 @@ let currentDefaultEngine: EngineId =
 			? "opencode"
 			: EXPLICIT_ENGINE_ARG === "dsh"
 				? "dsh"
-				: EXPLICIT_ENGINE_ARG === "codex"
-					? "codex"
-					: EXPLICIT_ENGINE_ARG === "durable"
-						? "durable"
-						: EXPLICIT_ENGINE_ARG === "claude"
-							? "claude"
-							: EXPLICIT_ENGINE_ARG === "pi"
-								? "pi"
-								: (sharedStateStore.getDefaultEngine() ?? "pi");
+				: EXPLICIT_ENGINE_ARG === "pi-acp"
+					? "pi-acp"
+					: EXPLICIT_ENGINE_ARG === "codex"
+						? "codex"
+						: EXPLICIT_ENGINE_ARG === "durable"
+							? "durable"
+							: EXPLICIT_ENGINE_ARG === "keel"
+								? "keel"
+								: EXPLICIT_ENGINE_ARG === "claude"
+									? "claude"
+									: EXPLICIT_ENGINE_ARG === "pi"
+										? "pi"
+										: (sharedStateStore.getDefaultEngine() ?? "pi");
 const clientEngines = new Map<string, EngineId>();
 
 /**
@@ -1096,6 +1115,11 @@ app.use(["/api/file", "/api/attachment/:hash", "/api/preview"], (req, res, next)
 	next();
 });
 
+// 粘贴 / 选择附件的那一刻就落库：草稿里只留 hash 引用（见 server/attachment-upload-route.ts）。
+registerAttachmentUploadRoute(app, (clientId) =>
+	uploadLimitBytes(sharedStateStore.getSettingsSnapshot(clientId), "chat"),
+);
+
 app.get("/api/attachment/:hash", async (req, res) => {
 	try {
 		const hash = String(req.params.hash ?? "").trim();
@@ -1162,10 +1186,24 @@ app.get("/api/file", async (req, res) => {
 	}
 });
 
+/**
+ * 面板的 job 日志 / stdin 两条 HTTP 路由的**隔离判据**：必须显式给 `clientId`。
+ *
+ * 为什么（issue 级现场）：这两条不走 WS 消息，拿不到「这条连接是谁」，于是以前直接查进程单例
+ * 注册表 —— 任何已认证客户端都能读别人任务的日志，还能往别人正在跑的进程 stdin 里写数据
+ * （`writeInput` 对 `sleep` / 等口令的进程就是命令注入面）。而 `ClientJobs` 早就写着
+ * 「别人的任务读/停一律当不存在」。这里补上同一套判据：走视图，无主一律 404。
+ *
+ * 用 `transientView`（不 memoize）：路由的 `clientId` 来自请求参数，按它建常驻视图会被乱传的 id 撑大。
+ */
 app.get("/api/bg-tasks/:id/log", (req, res) => {
-	const rawId = String(req.params.id ?? "").trim();
-	const id = rawId.startsWith(JOB_TASK_PREFIX) ? rawId.slice(JOB_TASK_PREFIX.length) : rawId;
-	const task = backgroundTaskHost(DATA_DIR).get(id);
+	const clientId = String(req.query.clientId ?? "").trim();
+	if (!clientId) {
+		res.status(400).json({ error: "Missing clientId" });
+		return;
+	}
+	const id = cleanJobId(String(req.params.id ?? ""));
+	const task = backgroundTasks.transientView(clientId).get(id);
 	if (!task) {
 		res.status(404).json({ error: "Background task not found" });
 		return;
@@ -1177,25 +1215,35 @@ app.get("/api/bg-tasks/:id/log", (req, res) => {
 			res.status(400).json({ error: "Invalid offset" });
 			return;
 		}
-		const { text, next } = readFromOffset(task.outputPath, Math.floor(offset));
-		res.json({ text, next, status: task.status, exitCode: task.exitCode ?? null });
+		// `pending > 0`：这一窗没读完，前端据此再拉一轮（终态也一样），别把尾巴丢掉。
+		const { text, next, pending } = readFromOffset(task.outputPath, Math.floor(offset));
+		res.json({ text, next, pending, status: task.status, exitCode: task.exitCode ?? null });
 		return;
 	}
 	const tailLines = Math.max(1, Math.min(500, Number(req.query.tail) || 120));
 	const text = readTailText(task.outputPath, tailLines);
 	const next = outputSize(task.outputPath);
-	res.json({ text, next, status: task.status, exitCode: task.exitCode ?? null });
+	res.json({ text, next, pending: 0, status: task.status, exitCode: task.exitCode ?? null });
 });
 
 app.post("/api/bg-tasks/:id/input", (req, res) => {
-	const rawId = String(req.params.id ?? "").trim();
-	const id = rawId.startsWith(JOB_TASK_PREFIX) ? rawId.slice(JOB_TASK_PREFIX.length) : rawId;
+	const clientId = String(req.query.clientId ?? "").trim();
+	if (!clientId) {
+		res.status(400).json({ error: "Missing clientId" });
+		return;
+	}
+	const id = cleanJobId(String(req.params.id ?? ""));
 	const input = typeof req.body?.input === "string" ? req.body.input : "";
 	if (!input) {
 		res.status(400).json({ error: "Missing input" });
 		return;
 	}
-	const result = backgroundTaskHost(DATA_DIR).writeInput(id, input);
+	const view = backgroundTasks.transientView(clientId);
+	if (!view.get(id)) {
+		res.status(404).json({ error: "Background task not found" });
+		return;
+	}
+	const result = view.writeInput(id, input);
 	if (!result.ok) {
 		res.status(400).json({ error: result.error ?? "Failed to write stdin" });
 		return;
@@ -1966,12 +2014,14 @@ import {
 	AgyAcpDriver,
 	OpenCodeAcpDriver,
 	DshAcpDriver,
+	PiAcpDriver,
 	internalMcpRegistry,
 } from "./universal/index.js";
 import { MultiEngineBroker } from "./multi-engine.js";
 import { ENGINE_CATALOG } from "./engine-catalog.js";
 import { findEngineHoldingClient, resolveOwnerRoute, type EngineHolder } from "./engine-owner-route.js";
 import { DurableAgentService } from "./durable/index.js";
+import { KeelAgentService } from "./keel-engine/index.js";
 import {
 	probeAllEngines,
 	probeEngine,
@@ -1986,6 +2036,7 @@ import type { EngineId, EngineStatus } from "./protocol.js";
 
 import type { DispatchSession, EngineService } from "./engine-service.js";
 import { TerminalManager } from "./terminals.js";
+import { createCoreTerminalBash } from "./core-terminal-bash-adapter.js";
 import { imageMimeOfName } from "./text-sniff.js";
 import {
 	hasActiveSubagentRun,
@@ -2000,6 +2051,7 @@ let codexServiceInstance: UniversalAgentService | null = null;
 let agyServiceInstance: UniversalAgentService | null = null;
 let opencodeServiceInstance: UniversalAgentService | null = null;
 let dshServiceInstance: UniversalAgentService | null = null;
+let piAcpServiceInstance: UniversalAgentService | null = null;
 
 function getInternalMcpUrl(): string | null {
 	const addr = httpServer.address();
@@ -2007,6 +2059,7 @@ function getInternalMcpUrl(): string | null {
 	return port > 0 ? `http://127.0.0.1:${port}/__pi/internal-mcp` : null;
 }
 let durableServiceInstance: DurableAgentService | null = null;
+let keelServiceInstance: KeelAgentService | null = null;
 let wireEngineHooks: ((svc: EngineService) => void) | null = null;
 let sharedSocketCount = 0;
 let sharedQuiesced = false;
@@ -2024,13 +2077,12 @@ const coreWebUis = new Map<string, WebUIContext>();
 function coreWebUiOf(
 	clientId: string,
 	send?: (msg: ServerMessage) => void,
-	context?: { activeConversationId: () => string | null; isConversationAlive: (convId: string) => boolean },
+	context?: { activeConversationId: () => string | null },
 ): WebUIContext {
 	const existing = coreWebUis.get(clientId);
 	if (existing) return existing;
 	const created = new WebUIContext((msg) => send?.(msg), {
 		activeConversationId: context?.activeConversationId ?? (() => null),
-		isConversationAlive: context?.isConversationAlive ?? (() => true),
 	});
 	coreWebUis.set(clientId, created);
 	return created;
@@ -2051,7 +2103,9 @@ function engineHolders(): EngineHolder[] {
 	add("agy", agyServiceInstance);
 	add("opencode", opencodeServiceInstance);
 	add("dsh", dshServiceInstance);
+	add("pi-acp", piAcpServiceInstance);
 	add("durable", durableServiceInstance);
+	add("keel", keelServiceInstance);
 	return list;
 }
 
@@ -2059,18 +2113,21 @@ function activeEngines(): EngineService[] {
 	return engineHolders().map((h) => h.service);
 }
 
-/**
- * 定时任务的路由：这条对话现在归哪个引擎的席位（没人开着 = `undefined`）。
- * 走 `engineHolders()` 这一份清单，不另建引擎表（否则引擎路由会漂）。
- */
-function conversationHolder(conversationId: string): EngineHolder | undefined {
-	const id = String(conversationId ?? "").trim();
-	if (!id) return undefined;
-	for (const holder of engineHolders()) {
-		const svc = holder.service as unknown as SchedulerWakeEngine;
-		if (svc.getConversation?.(id)) return holder;
+/** 汇总所有活跃引擎在同一工作目录的并行运行对话（供 UI 并行提醒与 AI 认领简报跨引擎共用）。 */
+function allParallelProjectPeers(
+	cwd: string,
+	excludeConvId?: string,
+	excludeClientId?: string,
+	skipService?: EngineService | null,
+): Array<{ title: string; isSubagent?: boolean; sameClient?: boolean }> {
+	if (!cwd) return [];
+	const out: Array<{ title: string; isSubagent?: boolean; sameClient?: boolean }> = [];
+	for (const svc of activeEngines()) {
+		if (skipService && svc === skipService) continue;
+		const peers = svc.listParallelProjectPeers?.(cwd, excludeConvId, excludeClientId);
+		if (peers?.length) out.push(...peers);
 	}
-	return undefined;
+	return out;
 }
 
 /**
@@ -2091,6 +2148,24 @@ function skillCatalogFor(clientId: string, cwd: string): SkillCatalogEntry[] {
 }
 
 function ensureEngine(engine: EngineId): EngineService {
+	if (engine === "pi-acp") {
+		if (!piAcpServiceInstance) {
+			piAcpServiceInstance = new UniversalAgentService({
+				cwd: CWD,
+				dataDir: DATA_DIR,
+				agentDir: getAgentDir(),
+				stateStore: sharedStateStore,
+				engine: "pi-acp",
+				backgroundTasks,
+				internalMcpUrl: getInternalMcpUrl,
+				driverFactory: (cwd) => new PiAcpDriver(cwd, { agentDir: getAgentDir(), dataDir: DATA_DIR }),
+			});
+			for (let i = 0; i < sharedSocketCount; i++) piAcpServiceInstance.noteSocketOpen();
+			if (sharedQuiesced) piAcpServiceInstance.quiesce();
+			wireEngineHooks?.(piAcpServiceInstance);
+		}
+		return piAcpServiceInstance;
+	}
 	if (engine === "dsh") {
 		if (!dshServiceInstance) {
 			dshServiceInstance = new UniversalAgentService({
@@ -2179,6 +2254,40 @@ function ensureEngine(engine: EngineId): EngineService {
 		}
 		return durableServiceInstance;
 	}
+	if (engine === "keel") {
+		if (!keelServiceInstance) {
+			keelServiceInstance = new KeelAgentService({
+				// 审批规则库：与设置页共用同一个 store（同一份规则，两处不会各读各的）。
+				approvalDecider: (() => {
+					const decide = createApprovalRuleDecider({
+						rules: () => sharedApprovalRules.list(),
+						cwd: () => CWD,
+					});
+					// 引擎给的是 ToolCallContext（工具定义 + 参数），适配器只吃名字 / 参数 / 能力。
+					return (call) => decide({ toolName: call.tool.name, args: call.args, capabilities: call.tool.capabilities });
+				})(),
+				cwd: CWD,
+				dataDir: DATA_DIR,
+				agentDir: getAgentDir(),
+				stateStore: sharedStateStore,
+				backgroundTasks,
+				internalMcpUrl: getInternalMcpUrl,
+				// 远程工作区（ssh://）：换 SSH 执行载体，`remoteSsh` 能力位随之变真。
+				remoteFor: (cwd) => {
+					const parsed = parseRemoteWorkspaceUri(cwd);
+					const svc = getGlobalRemoteSshService();
+					if (!parsed || !svc) return null;
+					return { uri: cwd.trim(), root: parsed.remotePath, transport: svc };
+				},
+				// 沙盒工作区：受管根内的对话换成沙盒载体（文件锁在副本里、exec 一律拒绝）。
+				sandboxRootFor: (cwd) => piSandboxManager.getByCwd(cwd)?.path ?? null,
+			});
+			for (let i = 0; i < sharedSocketCount; i++) keelServiceInstance.noteSocketOpen();
+			if (sharedQuiesced) keelServiceInstance.quiesce();
+			wireEngineHooks?.(keelServiceInstance);
+		}
+		return keelServiceInstance;
+	}
 	if (engine === "claude") {
 		if (!claudeServiceInstance) {
 			claudeServiceInstance = new UniversalAgentService({
@@ -2232,7 +2341,7 @@ function ensureEngine(engine: EngineId): EngineService {
 
 	if (!piServiceInstance) {
 		// 启动时就落一行：哪个编排层在跑、能不能接客户端（排查「我用的到底是哪版」的第一现场）。
-		console.log(`[engine] pi → keel (packages/keel)${resolvePiEngineAttach() ? "" : " · attach off"}`);
+		console.log(`[engine] pi → keel (server/core/runtime)${resolvePiEngineAttach() ? "" : " · attach off"}`);
 		piServiceInstance = new CoreEngine(CWD, {
 			// `serviceStatus().version`（`keel server status` 的「版本」行）= keel 自身版本，
 			// 与通用引擎（`UniversalService` 的 `getAppVersion()`）同一语义；SDK 版本另有 `piVersion`。
@@ -2251,6 +2360,11 @@ function ensureEngine(engine: EngineId): EngineService {
 				}),
 			// 远程工作区里的内置工具要用 SSH/SFTP：传入 cwd 可能是 ssh:// URI 或含 .pi-remote-uri 的本地镜像目录。
 			terminalManager: ({ emit, cwd, lang }) => new TerminalManager(emit, cwd, lang),
+			// 终端接管 bash：设置开着时 bash 走可见终端（宿主真实现 `server/terminals.ts`）。
+			// 这段接线一度随 `agent-service` 一起丢失，设置/preset/UI 成了空开关；这里接回。
+			terminalBash: createCoreTerminalBash({
+				getSettings: (clientId) => sharedStateStore.getSettingsSnapshot(clientId),
+			}),
 			remoteOpsOf: (cwd) => createRemoteSdkOperations(cwd) ?? undefined,
 			settingsFrame: (sinks) =>
 				createCoreSettingsAdapter({
@@ -2286,13 +2400,9 @@ function ensureEngine(engine: EngineId): EngineService {
 			// 模型运行时 / 凭证 / 提示词口径全归宿主；内核只转发并回一帧。
 			scmCommitMessage: (sinks) =>
 				createCoreScmCommitMessage({ agentDir: getAgentDir(), stateStore: sharedStateStore, ...sinks }),
-			// 后台任务面：端口/插件行归本引擎 tracker，job 注册表归宿主共享服务，切引擎不丢任务。
-			background: (sinks) =>
-				createCoreBackground({
-					dataDir: DATA_DIR,
-					...sinks,
-					jobs: backgroundTasks.registryFor(sinks.clientId, sinks.getClientId),
-				}),
+			// 后台任务面：面板（端口/插件/job 行）由 `createBackgroundPanel` 统一装配，
+			// 人操作（起脚本 / 重启 / 停 job）与工具面注册表都走宿主共享服务 —— 切引擎不丢任务。
+			background: (sinks) => createCoreBackground({ ...sinks, tasks: backgroundTasks }),
 			plugins: (sinks) =>
 				createCorePlugins({
 					...sinks,
@@ -2317,6 +2427,9 @@ function ensureEngine(engine: EngineId): EngineService {
 				},
 				consume: (file) => compactionSidecar.consumeInterrupted(file),
 			},
+			// 待执行压缩正文的 sidecar：`compact_context` 登记时落一份，重启后打开会话读回来补做。
+			// 进程单例（按 sessionFile 落盘），所以只建一份。
+			pendingCheckpoint: pendingCheckpointStore,
 			workspaceHost: () => createCoreWorkspace({ dataDir: DATA_DIR }),
 			sandbox: (sinks) => createCoreSandbox({ dataDir: DATA_DIR, manager: piSandboxManager, ...sinks }),
 			worktree: () => createCoreWorktree(),
@@ -2347,6 +2460,8 @@ function ensureEngine(engine: EngineId): EngineService {
 			toolInfo: (sinks) => createCoreToolInfoAdapter(sinks),
 			// 随手问：转录摘取与磁盘历史读都在宿主叶子里，内核只解析会话。
 			quickAsk: () => createCoreQuickAskAdapter(),
+			externalParallelPeers: (cwd, excludeConvId, excludeClientId) =>
+				allParallelProjectPeers(cwd, excludeConvId, excludeClientId, piServiceInstance),
 			// UI 桥：装 pi CLI 的进程归宿主，探针真值读宿主环境（`env.piConfigured` / `piAgentInstalled`）。
 			uiBridge: (clientId, send, context) =>
 				coreUiBridges.portOf(clientId, coreWebUiOf(clientId, send, context), () => {
@@ -2362,6 +2477,12 @@ function ensureEngine(engine: EngineId): EngineService {
 					sessionFile: conv.meta.sessionFile,
 				}),
 			}),
+			// 截断历史（编辑重问 / 重新生成）前，把被丢弃分支里真实创建过、还没启动的定时任务取消掉（#966）。
+			// 调度存储只有宿主这一份：`cancelUnstartedFromCalls` 自己负责「先落盘、后 commit」的顺序。
+			// 不接的后果：一条被用户编辑掉的 prompt 里建的 `schedule` 任务还会照旧触发。
+			cancelDiscardedSchedules: async (input) => {
+				await scheduler.cancelUnstartedFromCalls(input.sessionFile, input.toolCallIds, input.commit);
+			},
 			// LSP：客户端/语言服务器子进程全在宿主叶子 `server/lsp-tool.ts`（内核不 spawn）。
 			// `patch` 的实时诊断与 `lsp` 工具本体都从这里进去；没装语言服务器时诊断返回 null（老口径：尽力而为）。
 			lsp: {
@@ -2380,6 +2501,8 @@ function ensureEngine(engine: EngineId): EngineService {
 							cwd: () => cwd,
 							activeConversationId: () => conversationId,
 							...(botId ? { botId: () => botId } : {}),
+							// 标准引擎就是 pi：无头执行落回 pi（与工具桥接那边同一口径）。
+							engine: () => "pi",
 							// 转录里登记过的 schedule 调用要被历史截断/丢弃时能取消（老 #966 口径）。
 							executionSource: () => ({ cwd, conversationId, sessionFile: sessionFile?.() ?? "" }),
 						},
@@ -2400,6 +2523,22 @@ function ensureEngine(engine: EngineId): EngineService {
 						{ cwd: () => cwd, self: () => ({ convId: conversationId, title }), store: () => claimStore },
 						lang as () => ServerLang,
 					),
+				// 认领表的读侧出口：每轮开工前把「这个项目里别人认领了什么 + 当前并行运行者」交给内核，
+				// 追加成请求的最后一条 system 消息。无并行且无他人认领 = 返回 undefined（零上下文开销）。
+				claimReminder:
+					({ clientId, cwd, conversationId, title }) =>
+					(input) => {
+						const parallelOn = sharedStateStore.getSettings(clientId)?.parallelReminderEnabled !== false;
+						const peers = parallelOn ? allParallelProjectPeers(cwd, conversationId, clientId) : [];
+						return claimBriefingText({
+							cwd,
+							self: { convId: conversationId, title },
+							// 新一轮开始 = 本对话上一轮已结束：先放掉它留下的认领，再读表。
+							claims: refreshClaimsForTurn(claimStore, cwd, conversationId),
+							peers,
+							touches: () => extractTouches(input.messages as never),
+						});
+					},
 				// 取回被上下文打包层外置的工具输出：objects 目录在 agentDir/sessions 下，路径只有宿主知道。
 				obsRecall: ({ sessionFile }) =>
 					makeObsRecallTool({ sessionsDir: join(getAgentDir(), "sessions"), sessionFile }),
@@ -2415,12 +2554,17 @@ function ensureEngine(engine: EngineId): EngineService {
 									focus: pending.focus,
 									...(pending.keepRecentTokens === undefined ? {} : { keepRecentTokens: pending.keepRecentTokens }),
 									...(pending.summary ? { summary: pending.summary } : {}),
+									// 工具路径必定续接：模型是按用户命令压的，不该因为压缩把活干到一半停在那个 checkpoint。
+									resume: true,
 								}),
 						},
 						lang as () => ServerLang,
 					),
 				// 画布流水线编辑：runtime / broadcaster 已在模块里设好，工具只认 dataDir 与 cwd。
 				canvas: ({ cwd, lang }) => makeCanvasTool({ dataDir: DATA_DIR, getCwd: () => cwd }, lang as () => ServerLang),
+				// 引擎自带插件行（DSH profile）：组合树读 dsh 自己的 home，覆盖层写 dataDir；
+				// 「装包」不在这里——`dsh plugin --profile acp add <pkg>` 仍归人（供应链动作）。
+				enginePlugin: ({ lang }) => makeEnginePluginTool({ dataDir: () => DATA_DIR }, lang as () => ServerLang),
 				// 全局持久化记忆：共享进程单例 memoryService，按工作区自动派生 scope，默认联合检索工作区+全局。
 				memory: ({ cwd, conversationId, readOnly }) => {
 					const wsScope = workspaceScopeForCwd(cwd);
@@ -2961,127 +3105,23 @@ const canvasTriggerRunnerInstance = new CanvasTriggerRunner(DATA_DIR, canvasOrch
 canvasTriggerRunner = canvasTriggerRunnerInstance;
 const canvasTriggerPoller = new CanvasTriggerPoller(canvasTriggerStore, canvasTriggerRunnerInstance);
 
-/**
- * 定时任务需要的引擎能力（只有这两个，而且是可选的）：有持有者就投，没持有者就后台跑。
- * 旧代码在这里完全按方法是否存在现场分支，于是四层回落长在了引导文件里、没有测试能覆盖。
- * 策略现在在 `scheduler-delivery.ts`，这里只负责接线。
- */
-interface SchedulerWakeEngine {
-	/** 目标对话的当前 cwd（材料跨 cwd 时先暂存到执行侧；缺失则退回 task.cwd） */
-	getConversation?: (id: string) => { cwd?: string } | undefined;
-	wakeConversation?: (
-		id: string,
-		text: string,
-		opts?: { sessionFile?: string; cwd?: string; taskId?: string },
-	) => Promise<SchedulerWakeReceipt | undefined>;
-	chatFromScheduler?: (t: {
-		id: string;
-		name?: string;
-		cwd: string;
-		prompt: string;
-		model?: string;
-		thinkingLevel?: string;
-		botId?: string;
-	}) => Promise<{ ok: boolean; conversationId?: string; sessionFile?: string; error?: string }>;
-}
-
 const clientTerminals = new ClientTerminalRegistry(CWD);
 const headlessBrowser = new HeadlessBrowserFallback();
 const scheduler = new SchedulerStore(DATA_DIR, {
 	validateTask: (task) => validateScheduledCanvas(DATA_DIR, task),
-	executor: async (task) => {
-		if (task.target === "canvas") {
-			return executeScheduledCanvas(DATA_DIR, canvasOrchestrator, task);
-		}
-		const svc = ensureEngine("pi") as unknown as SchedulerWakeEngine;
-		if (typeof svc.chatFromScheduler !== "function" && typeof svc.wakeConversation !== "function") {
-			return { ok: false, error: "当前引擎不支持定时任务（仅标准 pi 引擎）" };
-		}
-		/** 报告回投：先找「这条对话现在归谁」（通用引擎也能唤醒自己开着的那条，#1112）；
-		 *  没人持有才回退到 pi——只有它能按转录恢复一条已关闭的对话。 */
-		const holder = conversationHolder(String(task.conversationId ?? ""));
-		const holderSvc = (holder?.service ?? null) as unknown as SchedulerWakeEngine | null;
-		const result = await deliverScheduledRun(task, {
-			// R7：执行侧真实 cwd（会话可能被切到别的工作区/工作树）
-			runCwd: (t) => {
-				const id = String(t.conversationId ?? "").trim();
-				if (!id) return undefined;
-				const cwd = holderSvc?.getConversation?.(id)?.cwd ?? svc.getConversation?.(id)?.cwd;
-				return String(cwd ?? "").trim() || undefined;
-			},
-			wake: async (o) => {
-				const opts = {
-					...(o.sessionFile ? { sessionFile: o.sessionFile } : {}),
-					cwd: o.cwd,
-					taskId: o.taskId,
-				};
-				if (holderSvc?.wakeConversation) {
-					const receipt = await holderSvc.wakeConversation(o.conversationId, o.text, opts);
-					if (receipt) return receipt;
-				}
-				// 通用引擎的对话关掉后没有转录可恢复：别让 pi 去认领一条不属于它的对话，直接说实话。
-				if (!holder && !String(o.sessionFile ?? "").trim()) {
-					return { ok: false, error: "原对话已关闭，且没有可恢复的转录地址" };
-				}
-				if ((!holder || holder.engine === "pi") && svc.wakeConversation) {
-					const receipt = await svc.wakeConversation(o.conversationId, o.text, opts);
-					if (receipt) return receipt;
-				}
-				return { ok: false, error: "原对话已不在运行中（通用引擎不能按转录恢复）" };
-			},
-			headless: (t) =>
-				svc.chatFromScheduler
-					? svc.chatFromScheduler({
-							id: t.id,
-							name: t.name,
-							cwd: t.cwd,
-							prompt: t.prompt,
-							model: t.model,
-							thinkingLevel: t.thinkingLevel,
-							...(t.botId ? { botId: t.botId } : {}),
-						})
-					: Promise.resolve({ ok: false, error: "当前引擎不支持后台执行定时任务" }),
-			notice: (level, text, textEn) => pushNoticeToAll(level, text, textEn),
-		});
-		// 老任务只存了运行时 id：补录持久地址必须是「成功投递」的显式产物（issue #959）。
-		// 不能用任意结果里的 sessionFile 反推：唤醒失败转无头执行时它也带着一个 sessionFile，
-		// 那会把绑定永久改到无头会话上。
-		const backfill = result.backfill;
-		if (!String(task.sessionFile ?? "").trim() && backfill?.sessionFile) {
-			try {
-				scheduler.rebind(task.id, {
-					sessionFile: backfill.sessionFile,
-					conversationId: backfill.conversationId ?? "",
-				});
-			} catch {}
-		}
-		try {
-			const taskLabel = String(task.name ?? "").trim() || task.id;
-			const targetConvId = result.conversationId || task.conversationId || undefined;
-			const targetSessionFile = result.sessionFile || task.sessionFile || undefined;
-			notificationService.push({
-				title: result.ok ? `定时任务已完成：${taskLabel}` : `定时任务执行失败：${taskLabel}`,
-				body: result.error ? result.error : task.prompt.slice(0, 160),
-				level: result.ok ? "success" : "error",
-				sourceKind: task.botId ? "bot" : "scheduler",
-				sourceId: task.botId || task.id,
-				sourceName: task.botId ? `Bot · ${task.botId}` : "定时任务",
-				target:
-					targetConvId || targetSessionFile
-						? {
-								kind: "conversation",
-								taskId: task.id,
-								...(targetConvId ? { conversationId: targetConvId } : {}),
-								...(targetSessionFile ? { sessionFile: targetSessionFile } : {}),
-								...(task.cwd ? { cwd: task.cwd } : {}),
-							}
-						: task.botId
-							? { kind: "bot", botId: task.botId }
-							: { kind: "view", view: "scheduler" },
-			});
-		} catch {}
-		return result;
-	},
+	// 接线（路由 / 回执 / 通知）单源在 `scheduler-executor.ts`：引导文件里不再内联一份四层回落。
+	executor: createSchedulerExecutor({
+		dataDir: DATA_DIR,
+		canvas: canvasOrchestrator,
+		store: () => scheduler,
+		engines: () => engineHolders(),
+		ensureEngine: (engine) =>
+			ensureEngine(engine as Parameters<typeof ensureEngine>[0]) as unknown as SchedulerWakeEngine,
+		notice: (level, text, textEn) => pushNoticeToAll(level, text, textEn ?? text),
+		publish: (notification) => {
+			notificationService.push(notification);
+		},
+	}),
 	onChange: () => pushSchedulerTasks(),
 	notify: (level, text, textEn) => pushNoticeToAll(level, text, textEn ?? text),
 	onTaskRemoved: (taskId) => {
@@ -3182,6 +3222,14 @@ wireEngineHooks = (svc: EngineService) => {
 	if ("claimStore" in svc) {
 		(svc as unknown as { claimStore: typeof claimStore }).claimStore = claimStore;
 	}
+	if ("parallelPeersProvider" in svc) {
+		(
+			svc as unknown as {
+				parallelPeersProvider: typeof allParallelProjectPeers;
+			}
+		).parallelPeersProvider = (cwd, excludeConvId, excludeClientId) =>
+			allParallelProjectPeers(cwd, excludeConvId, excludeClientId);
+	}
 };
 for (const s of activeEngines()) wireEngineHooks(s);
 
@@ -3201,7 +3249,9 @@ pluginMgr.conversationProvider = (opts) => {
 		...(agyServiceInstance ? ([["agy", agyServiceInstance]] as Array<[EngineId, EngineService]>) : []),
 		...(opencodeServiceInstance ? ([["opencode", opencodeServiceInstance]] as Array<[EngineId, EngineService]>) : []),
 		...(dshServiceInstance ? ([["dsh", dshServiceInstance]] as Array<[EngineId, EngineService]>) : []),
+		...(piAcpServiceInstance ? ([["pi-acp", piAcpServiceInstance]] as Array<[EngineId, EngineService]>) : []),
 		...(durableServiceInstance ? ([["durable", durableServiceInstance]] as Array<[EngineId, EngineService]>) : []),
+		...(keelServiceInstance ? ([["keel", keelServiceInstance]] as Array<[EngineId, EngineService]>) : []),
 	];
 	const snapshots = entries.map(([id, svc]) => {
 		try {
@@ -3234,11 +3284,9 @@ backgroundExecutors.register({
 	start: () => {
 		scheduler.start();
 	},
-	health: () => {
-		const tasks = scheduler.list();
-		const enabled = tasks.filter((t) => t.enabled).length;
-		return { ok: true, detail: `${tasks.length} task(s), ${enabled} enabled`, stats: { tasks: tasks.length, enabled } };
-	},
+	// 判据（读盘失败 / 到期未触发 / 在跑数 / 最近失败）全在 `schedulerHealth()`：引导文件只转交一份视图
+	// 加一份运行时事实（在飞执行含孤儿、读盘错误）。
+	health: () => schedulerHealth(scheduler.list(), Date.now(), scheduler.runtimeState()),
 });
 backgroundExecutors.register({
 	id: "plugins:always-on",
@@ -3531,15 +3579,18 @@ wss.on("connection", (ws) => {
 	};
 
 	const windowTap = new MessageWindowTap(sendRaw, readMessageWindowConfig(process.env));
-	let lastSentPluginsEpoch = -1;
+	let lastSentPluginsSig = "";
 	/**
 	 * 本连接的投递入口。返回 false = 这一帧没送到（视图切换过滤 / 背压），
 	 * 出帧闸据此不把它记成已送达（issue #965）。
 	 */
 	const send = (msg: ServerMessage): boolean | void => {
 		if (msg.type === "plugins") {
-			if (msg.epoch === lastSentPluginsEpoch) return true;
-			lastSentPluginsEpoch = msg.epoch;
+			// `epoch` 只随重载/授权递增，ui.update/patch/settings 推送不会改 epoch；
+			// 按 epoch+负载快照去重，避免把运行时 UI 更新（如底栏徽标刷新）误吞掉。
+			const sig = `${msg.epoch}:${JSON.stringify(msg.plugins)}`;
+			if (sig === lastSentPluginsSig) return true;
+			lastSentPluginsSig = sig;
 		}
 		if (
 			clientId &&
@@ -3605,21 +3656,25 @@ wss.on("connection", (ws) => {
 					? "opencode"
 					: msg.engine === "dsh"
 						? "dsh"
-						: msg.engine === "codex"
-							? "codex"
-							: msg.engine === "durable"
-								? "durable"
-								: msg.engine === "claude"
-									? "claude"
-									: msg.engine === "pi"
-										? "pi"
-										: null;
+						: msg.engine === "pi-acp"
+							? "pi-acp"
+							: msg.engine === "codex"
+								? "codex"
+								: msg.engine === "durable"
+									? "durable"
+									: msg.engine === "keel"
+										? "keel"
+										: msg.engine === "claude"
+											? "claude"
+											: msg.engine === "pi"
+												? "pi"
+												: null;
 		if (!targetEngine) {
 			send({
 				type: "notice",
 				level: "error",
-				text: `无效的引擎类型：${String(msg.engine)}（仅支持 pi / codex / claude / agy / opencode / dsh / durable）`,
-				textEn: `Invalid engine "${String(msg.engine)}" (supported: pi, codex, claude, agy, opencode, dsh, durable)`,
+				text: `无效的引擎类型：${String(msg.engine)}（仅支持 pi / keel / codex / claude / agy / opencode / dsh / durable）`,
+				textEn: `Invalid engine "${String(msg.engine)}" (supported: pi, keel, codex, claude, agy, opencode, dsh, durable)`,
 			});
 			return;
 		}
@@ -3745,6 +3800,12 @@ wss.on("connection", (ws) => {
 						"已热切换至 OpenCode 引擎（其他引擎后台会话保持运行，可随时切回）",
 						"Switched to OpenCode engine in-place (other background conversations keep running)",
 					);
+				} else if (targetEngine === "pi-acp") {
+					newCs.emitNotice(
+						"info",
+						"已热切换至 Pi ACP 引擎（独立 pi CLI，其他引擎后台会话保持运行，可随时切回）",
+						"Switched to the Pi ACP engine (standalone pi CLI; other background conversations keep running)",
+					);
 				} else if (targetEngine === "dsh") {
 					newCs.emitNotice(
 						"info",
@@ -3756,6 +3817,12 @@ wss.on("connection", (ws) => {
 						"info",
 						"已热切换至 Pi Durable 引擎（其他引擎后台会话保持运行，可随时切回）",
 						"Switched to Pi Durable engine in-place (other background conversations keep running)",
+					);
+				} else if (targetEngine === "keel") {
+					newCs.emitNotice(
+						"info",
+						"已热切换至 Keel 独立引擎（其他引擎后台会话保持运行，可随时切回）",
+						"Switched to Keel engine in-place (other background conversations keep running)",
 					);
 				} else {
 					newCs.emitNotice(
@@ -4314,7 +4381,7 @@ wss.on("connection", (ws) => {
 					void cs.removeQueued(msg.kind, msg.text, msg.index, msg.id);
 					break;
 				case "draft_update":
-					cs.saveDraft?.(msg.sessionId, msg.text, msg.ts);
+					cs.saveDraft?.(msg.sessionId, msg.text, msg.ts, msg.attachments);
 					break;
 				case "abort":
 					void cs.abort();
@@ -4635,7 +4702,7 @@ wss.on("connection", (ws) => {
 				broker = new MultiEngineBroker({
 					clientId: cid,
 					initialEngine: resolveClientEngine(cid),
-					allEngines: ["pi", "claude", "codex", "agy", "opencode", "dsh", "durable"],
+					allEngines: ["pi", "keel", "claude", "codex", "agy", "opencode", "dsh", "pi-acp", "durable"],
 					ensureEngine,
 					probeEngine: (engine, force) => probeEngine(engine, force, { skipUpdateCheck: true }),
 					send,
@@ -4922,6 +4989,12 @@ const stopControl = startControlServer({
 });
 
 const SHUTDOWN_FORCE_EXIT_MS = 5000;
+/**
+ * 强制退出预算里留给「落盘之后」的收尾（服务 / 插件 / 子进程）：`scheduler.flush()` 的 drain
+ * 只能用剩余时间，不能把整个预算吃掉——那一来 force exit 就会抢在终态记录之前，
+ * 下次启动把一次我们自己中止的运行报成「结果未知」（正是 flush 要避免的那件事）。
+ */
+const SHUTDOWN_TEARDOWN_HEADROOM_MS = 1500;
 
 let shuttingDown = false;
 async function shutdown(signal: "SIGINT" | "SIGTERM" = "SIGINT"): Promise<void> {
@@ -4956,6 +5029,8 @@ async function shutdown(signal: "SIGINT" | "SIGTERM" = "SIGINT"): Promise<void> 
 		process.exit(1);
 	}, SHUTDOWN_FORCE_EXIT_MS);
 	forceExitTimer.unref();
+	// 与 forceExitTimer 同一时刻起算：flush 拿到的是「绝对截止时刻 − 后续收尾余量」。
+	const drainDeadline = Date.now() + SHUTDOWN_FORCE_EXIT_MS - SHUTDOWN_TEARDOWN_HEADROOM_MS;
 	let code = 0;
 	try {
 		clearInterval(heartbeatTimer);
@@ -4964,6 +5039,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM" = "SIGINT"): Promise<void> 
 		await headlessBrowser.close();
 		stopControl();
 		scheduler.stop();
+		await scheduler.flush(drainDeadline);
 		canvasTriggerPoller.stop();
 		await canvasTriggerStore.flush();
 		await pluginMgr.dispose();

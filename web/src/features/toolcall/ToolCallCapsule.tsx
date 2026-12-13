@@ -4,6 +4,8 @@ import type { UiToolCallBlock } from "../../types";
 import { useT } from "../../i18n";
 import { HalfRingSpinner } from "../../components/HalfRingSpinner";
 import { resolveToolHeadline, toolArgHints } from "../../tool-args";
+import { toolFileTarget } from "../../tool-file-preview";
+import { ToolFileLink } from "../../components/ToolFileLink";
 import type { UiSlotEntry } from "../../ui-slots";
 import {
 	hasToolResultMarkdown,
@@ -59,6 +61,8 @@ export const ToolCallCapsule = memo(function ToolCallCapsule({
 	const hints = toolArgHints(block.argumentsText);
 	const headline = resolveToolHeadline({ name: block.name, argumentsText: block.argumentsText, hints });
 	const inspectorTitle = headline ? `${displayName}(${headline.text})` : `${displayName}()`;
+
+	const fileTarget = toolFileTarget(block, hints, view.result?.details);
 
 	useToolInspectorLiveSync({
 		blockId: block.id,
@@ -139,6 +143,16 @@ export const ToolCallCapsule = memo(function ToolCallCapsule({
 			<div className="toolcall-head chead">
 				<span className={`toolcall-icon chead-icon ${iconClassName}`}>{icon}</span>
 				<span className="toolcall-name chead-title">{displayName}</span>
+				{fileTarget && (
+					<ToolFileLink
+						className="toolcall-path"
+						path={fileTarget.path}
+						label={headline?.text ?? fileTarget.path}
+						lineStart={fileTarget.lineStart}
+						lineEnd={fileTarget.lineEnd}
+						showIcon={false}
+					/>
+				)}
 				<span
 					className="toolcall-status"
 					title={exitHint ? `${statusLabel} · ${exitHint}` : statusLabel}

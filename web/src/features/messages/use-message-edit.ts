@@ -62,7 +62,11 @@ export function useMessageEdit({
 
 	const canEdit = !readOnly && message.role === "user" && !streaming && !isEmptyStreaming && !!onEdit;
 	const canDelete =
-		!readOnly && engine === "pi" && !streaming && !editing && (message.role === "user" || message.role === "assistant");
+		!readOnly &&
+		(engine === "pi" || engine === "keel") &&
+		!streaming &&
+		!editing &&
+		(message.role === "user" || message.role === "assistant");
 	const deleteMessage = () => {
 		if (canDelete) appSend({ type: "delete_message", messageId: message.id });
 	};

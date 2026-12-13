@@ -13,7 +13,10 @@ const TOOLCALL_PATH = join(ROOT, "web", "src", "components", "ToolCallBlock.tsx"
 const LEFT_PANEL_PATH = join(ROOT, "web", "src", "components", "LeftPanel.tsx");
 const PROJECTS_SECTION_PATH = join(ROOT, "web", "src", "features", "sidebar", "components", "ProjectsSection.tsx");
 const HISTORY_ROWS_PATH = join(ROOT, "web", "src", "features", "sidebar", "components", "HistoryRows.tsx");
-const THEME_FLOW_ZURICH_PATH = join(ROOT, "themes", "flow-zurich.css");
+const ROW_WIDGETS_PATH = join(ROOT, "web", "src", "features", "sidebar", "components", "RowWidgets.tsx");
+const THEME_FLOW_LIGHT_PATH = join(ROOT, "themes", "flow-silk-light.css");
+const THEME_FLOW_DARK_PATH = join(ROOT, "themes", "flow-silk-dark.css");
+const THEME_FLOW_EYE_PATH = join(ROOT, "themes", "flow-silk-eye.css");
 const WP_ENGINE_STYLES_PATH = join(ROOT, "plugins", "wallpaper-engine", "client", "styles.mjs");
 
 describe("半圆环转动等待指示器 (HalfRingSpinner)", () => {
@@ -70,17 +73,23 @@ describe("半圆环转动等待指示器 (HalfRingSpinner)", () => {
 		const leftPanelSrc = readFileSync(LEFT_PANEL_PATH, "utf8");
 		const projectsSrc = readFileSync(PROJECTS_SECTION_PATH, "utf8");
 		const historySrc = readFileSync(HISTORY_ROWS_PATH, "utf8");
+		const rowWidgetsSrc = readFileSync(ROW_WIDGETS_PATH, "utf8");
 		expect(projectsSrc).toContain("HalfRingSpinner");
-		expect(historySrc).toContain("HalfRingSpinner");
+		// 行状态角标的单源在 RowWidgets（“切换中”的半圆环只在这里渲染一次），
+		// 历史行/运行行只声明「该显示哪一种状态」。
+		expect(rowWidgetsSrc).toContain("HalfRingSpinner");
+		expect(historySrc).toContain("RowStatusIndicator");
 		expect(leftPanelSrc).not.toContain("FiLoader");
 		expect(projectsSrc).not.toContain("FiLoader");
 		expect(historySrc).not.toContain("FiLoader");
 	});
 
-	it("极简行文 (flow-zurich) 与壁纸插件主题动画引用有效关键帧且支持旋转", () => {
-		const flowCss = readThemeCss(THEME_FLOW_ZURICH_PATH);
-		expect(flowCss).not.toContain("conv-spin");
-		expect(flowCss).toContain("animation: spin 0.85s linear infinite");
+	it("极简行文 (flow-silk-light / flow-silk-dark) 与壁纸插件主题动画引用有效关键帧且支持旋转", () => {
+		for (const p of [THEME_FLOW_LIGHT_PATH, THEME_FLOW_DARK_PATH, THEME_FLOW_EYE_PATH]) {
+			const flowCss = readThemeCss(p);
+			expect(flowCss).not.toContain("conv-spin");
+			expect(flowCss).toContain("animation: spin 0.85s linear infinite");
+		}
 
 		const wpEngineStyles = readFileSync(WP_ENGINE_STYLES_PATH, "utf8");
 		expect(wpEngineStyles).not.toContain("conv-spin");

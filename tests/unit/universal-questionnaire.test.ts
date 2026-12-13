@@ -69,6 +69,32 @@ class QuestionProbeDriver extends BaseAgentDriver {
 	dispose(): void {}
 }
 
+class GatedNativeQuestionDriver extends BaseAgentDriver {
+	readonly id = "gated-question";
+	readonly name = "Gated question";
+	readonly capabilities: AgentCapabilities = { mcpTransport: "http", nativeAskUser: true };
+	result: { output?: string } | null = null;
+	readonly started = deferred();
+	readonly go = deferred();
+	readonly askStarted = deferred();
+
+	async createSession(): Promise<string> {
+		return "gated-session";
+	}
+	async resumeSession(): Promise<void> {}
+	override async sendPrompt(_prompt: string, _attachments: undefined, sink: AgentEventSink): Promise<void> {
+		this.started.resolve();
+		await this.go.promise;
+		this.askStarted.resolve();
+		this.result = {
+			output: JSON.stringify(await sink.onAskUserQuestions!(questions, new AbortController().signal)),
+		};
+		sink.onTurnComplete();
+	}
+	async abort(): Promise<void> {}
+	dispose(): void {}
+}
+
 class NativeQuestionProbeDriver extends QuestionProbeDriver {
 	readonly capabilities: AgentCapabilities = { mcpTransport: "http", nativeAskUser: true };
 	listed: string[] = [];
@@ -100,13 +126,17 @@ describe("Universal 引擎问卷", () => {
 		rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 	});
 
-	function makeSession(driver: BaseAgentDriver, engine = "claude"): UniversalSession {
+	function makeSession(
+		driver: BaseAgentDriver,
+		engine = "claude",
+		sendOverride?: (message: ServerMessage) => void,
+	): UniversalSession {
 		session = new UniversalSession({
 			clientId: "client-question",
 			cwd: dir,
 			dataDir: dir,
 			agentDir: dir,
-			send: (message) => sent.push(message),
+			send: sendOverride ?? ((message) => sent.push(message)),
 			store: new UniversalSessionStore(dir, engine),
 			stateStore,
 			driver,
@@ -172,6 +202,65 @@ describe("Universal 引擎问卷", () => {
 			expect(driver.result?.output).toContain("完整实现");
 		},
 	);
+
+	it("刷新空档里到达的提问会排队，重连后恢复并可回答", async () => {
+		const driver = new GatedNativeQuestionDriver(dir);
+		const frames: ServerMessage[] = [];
+		const send = (message: ServerMessage) => frames.push(message);
+		const chat = makeSession(driver, "claude", send);
+
+		await chat.newChat();
+		const turn = chat.prompt("native question");
+		await driver.started.promise;
+		// 页面正在刷新：最后一个 sink 断开后才发出提问。
+		chat.detachSink(send);
+		driver.go.resolve();
+
+		const restored: ServerMessage[] = [];
+		chat.attachSink((message) => restored.push(message));
+		await vi.waitFor(() => {
+			const hasPending =
+				restored.some((message) => message.type === "question_pending") ||
+				restored.some((message) => message.type === "snapshot" && message.state.pendingQuestion);
+			expect(hasPending).toBe(true);
+		});
+		const pendingFrame = restored.find(
+			(message): message is Extract<ServerMessage, { type: "question_pending" }> => message.type === "question_pending",
+		);
+		const snapshot = restored.find(
+			(message): message is Extract<ServerMessage, { type: "snapshot" }> => message.type === "snapshot",
+		);
+		const questionId = pendingFrame?.id ?? snapshot?.state.pendingQuestion?.id;
+		expect(questionId).toBeTruthy();
+		expect(chat.resolveQuestion(questionId!, [{ id: "scope", selected: ["完整实现"] }])).toBe(true);
+		await turn;
+		expect(driver.result?.output).toContain("完整实现");
+	});
+
+	it("宽限期结束仍无人重连：取消等待中的提问", async () => {
+		const driver = new GatedNativeQuestionDriver(dir);
+		const frames: ServerMessage[] = [];
+		const send = (message: ServerMessage) => frames.push(message);
+		const chat = makeSession(driver, "claude", send);
+
+		await chat.newChat();
+		const turn = chat.prompt("native question");
+		await driver.started.promise;
+		vi.useFakeTimers();
+		try {
+			chat.detachSink(send);
+			driver.go.resolve();
+			await driver.askStarted.promise;
+			await Promise.resolve();
+			vi.advanceTimersByTime(30_000);
+			await turn;
+			expect(driver.result?.output).toContain('"cancelled":true');
+			expect(frames.some((message) => message.type === "question_pending")).toBe(false);
+		} finally {
+			chat.dispose();
+			vi.useRealTimers();
+		}
+	});
 
 	it("关闭问卷后工具不可见", async () => {
 		commitSettingsPatch(

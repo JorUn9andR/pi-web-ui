@@ -105,4 +105,59 @@ describe("universal engine session list identity", () => {
 		expect(open?.sessionId).toBe(row.sessionId);
 		session.dispose();
 	});
+
+	it("超出当前页的对话不得被宣告为 history（否则它在左栏一行都没有）", async () => {
+		const cwd = join(dir, "many");
+		mkdirSync(cwd);
+		const store = new UniversalSessionStore(join(dir, "data"));
+		for (let i = 0; i < 25; i++) {
+			await store.saveConversation(cwd, {
+				id: `old-${i}`,
+				title: `Old ${i}`,
+				createdAt: i,
+				updatedAt: i,
+				messages: [],
+			});
+		}
+		const sent: ServerMessage[] = [];
+		const session = new UniversalSession({
+			clientId: "page-client",
+			cwd,
+			agentDir: join(dir, "agent"),
+			send: (m) => sent.push(m),
+			store,
+			driver: new MockAgentDriver(cwd),
+		});
+		try {
+			await session.prompt("当前对话");
+			// 前端首屏就要 20 条（`SESSION_LIST_FIRST_PAGE`）：其余的对话这一帧**没有**历史行。
+			session.setSessionListLimit(cwd, 20);
+			sent.length = 0;
+			await session.refreshSessions();
+
+			const sessions = sent.find((m): m is Extract<ServerMessage, { type: "sessions" }> => m.type === "sessions");
+			const convs = sent.find(
+				(m): m is Extract<ServerMessage, { type: "conversations" }> => m.type === "conversations",
+			);
+			expect(sessions && convs).toBeTruthy();
+			expect(sessions!.sessions).toHaveLength(20);
+			expect(sessions!.hasMore).toBe(true);
+
+			const sentIds = new Set(sessions!.sessions.map((row) => row.sessionId));
+			const unsent = convs!.conversations.filter((c) => !sentIds.has(c.id));
+			// 没发历史行的对话必须继续自占一行：`rowKind` 的判据是「已发」而不是「该发」。
+			expect(unsent.length).toBeGreaterThan(0);
+			expect(unsent.every((c) => c.rowKind === "open")).toBe(true);
+			expect(convs!.conversations.filter((c) => sentIds.has(c.id)).every((c) => c.rowKind === "history")).toBe(true);
+
+			// 翻页之后它才交给自己那一行。
+			await session.pushSessionsForCwd(cwd);
+			const paged = sent
+				.filter((m): m is Extract<ServerMessage, { type: "sessions" }> => m.type === "sessions")
+				.at(-1)!;
+			expect(paged.sessions.length).toBeGreaterThanOrEqual(20);
+		} finally {
+			session.dispose();
+		}
+	});
 });

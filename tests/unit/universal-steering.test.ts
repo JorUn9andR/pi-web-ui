@@ -272,4 +272,36 @@ describe("UniversalSession steering", () => {
 		expect(state.streamingMessage).toBeNull();
 		expect(state.isStreaming).toBe(false);
 	});
+
+	it("enqueues a second rapid steer while the first steer rpc is still in flight", async () => {
+		const driver = new ControllableSteerDriver(tempDir);
+		let releaseFirstSteer!: () => void;
+		const originalSteer = driver.steer.bind(driver);
+		driver.steer = async (prompt) => {
+			if (prompt === "first steer") {
+				await new Promise<void>((resolve) => {
+					releaseFirstSteer = resolve;
+				});
+			}
+			return originalSteer(prompt);
+		};
+		const { session, sent } = makeSession(driver);
+
+		const first = session.prompt("first");
+		await vi.waitFor(() => expect(driver.sink).toBeDefined());
+
+		const steerOne = session.prompt("first steer");
+		await vi.waitFor(() => expect(releaseFirstSteer).toBeDefined());
+		// 第一发注入还在飞时连发第二发：必须排队，不能并发重入第二发 steer RPC。
+		await session.prompt("second steer");
+		expect(driver.steerCalls).toEqual([]);
+		expect(foldSnapshotFrames(sent)!.queue.steering).toEqual(["second steer"]);
+
+		releaseFirstSteer();
+		await steerOne;
+		expect(driver.steerCalls).toEqual(["first steer"]);
+
+		driver.complete("done");
+		await first;
+	});
 });

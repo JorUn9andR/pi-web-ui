@@ -1,6 +1,6 @@
 import type { PromptAttachment, QueuedPromptItem, UiContentBlock, UiMessage, UiState } from "./types";
 import { hasSendableContent } from "./composer-gate";
-import { removeQueuedByIndexOrText } from "../../packages/keel/src/queue-utils.js";
+import { removeQueuedByIndexOrText } from "../../server/core/runtime/queue-utils.js";
 import { formatStreamingPrompt, readTextQuote, splitQuotedPrompt } from "../../server/text-quote.js";
 
 export const OPTIMISTIC_ADD_TTL_MS = 15_000;
@@ -126,6 +126,11 @@ export function formatOptimisticQueuedPrompt(text: string, attachments?: readonl
 		if (att.mode === "conversation") {
 			const title = att.name || att.conversationId || att.sessionPath || "conversation";
 			textAsides.push(`<conversation-ref title="${escapeXmlAttr(title)}"></conversation-ref>`);
+			continue;
+		}
+		if (att.mode === "terminal") {
+			// 终端引用按 tab 现场解析，预览里只需要一个可读的占位。
+			textAsides.push(`<terminal-ref title="${escapeXmlAttr(att.name || att.terminalId || "terminal")}" />`);
 			continue;
 		}
 		if (att.path) {

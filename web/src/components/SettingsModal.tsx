@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
-import { FiChevronLeft, FiMoon, FiSearch, FiSettings, FiSun, FiX } from "react-icons/fi";
+import { FiChevronLeft, FiSearch, FiSettings, FiX } from "react-icons/fi";
 import { excludeBuiltinModules, isBuiltinModule } from "../../../server/builtin-modules";
 import { AGENT_TOOL_CATALOG, filterToolsByPreset } from "../../../server/tool-manager.js";
 import { appSend, useAppGlobals, useEngineStatuses } from "../app-globals";
@@ -61,6 +61,18 @@ const ApprovalRulesTab = lazy(() =>
 );
 const PresetShareModal = lazy(() => import("./PresetShareModal").then((m) => ({ default: m.PresetShareModal })));
 
+/**
+ * 设置面板的引擎分支判定（唯一一处）：keel 与 pi 是同一套设置分区（同一 SDK、界面同形），
+ * 所以比较前先把 keel 归一成 pi——分区与导航只认这三个布尔量，不会两处走岔。
+ */
+function engineBranches(appEngine: string): { isClaude: boolean; isCodex: boolean; isPi: boolean } {
+	const engine = appEngine === "keel" ? "pi" : appEngine;
+	const isClaude = engine === "claude";
+	const isCodex = engine === "codex";
+	const isPi = engine === "pi";
+	return { isClaude, isCodex, isPi };
+}
+
 export function SettingsModal({ chat, ...props }: SettingsModalProps) {
 	const managedChat = useMemo(
 		() => ({
@@ -98,6 +110,7 @@ function LoadedSettingsModal({
 	onSoundChange,
 	tts,
 	onTtsChange,
+	models,
 	themes,
 	currentTheme,
 	onThemeChange,
@@ -115,9 +128,7 @@ function LoadedSettingsModal({
 	} = useSettingsSync(serverSettings, (patch) => appSend({ type: "set_settings", ...patch } as never));
 	const { engine, managed } = useAppGlobals();
 	const engines = useEngineStatuses();
-	const isClaude = engine === "claude";
-	const isCodex = engine === "codex";
-	const isPi = engine === "pi";
+	const { isClaude, isCodex, isPi } = engineBranches(engine);
 	const defaultTab: SettingsTab = isPi ? "prompt" : "models";
 	const [tab, setTab] = useState<SettingsTab>(initialSection ?? defaultTab);
 	const modalRef = useRef<HTMLDivElement>(null);
@@ -187,6 +198,12 @@ function LoadedSettingsModal({
 	const pluginUpdates = chat.pluginUpdates;
 	const hasBuiltinPluginUpdate = Object.values(pluginUpdates ?? {}).some((u) => u.updatable && (u.builtin ?? false));
 	const hasAnyPluginUpdate = Object.values(pluginUpdates ?? {}).some((u) => u.updatable);
+	/**
+	 * 插件文件换了但内核没重载（`staleVersion`）：也要点红点。两种情况对用户是同一件事——
+	 * 「这里的代码不是正在跑的那份」，都得重启服务才生效。
+	 */
+	const hasStalePluginCode = (chat.plugins ?? []).some((p) => Boolean(p.staleVersion));
+	const hasPluginAttention = hasBuiltinPluginUpdate || hasAnyPluginUpdate || hasStalePluginCode;
 	const inDesktopShell = isDesktopShell();
 
 	const [tabSearchQuery, setTabSearchQuery] = useState("");
@@ -223,7 +240,7 @@ function LoadedSettingsModal({
 		settings,
 		chat,
 		disabledToolsCount,
-		hasPluginUpdate: hasBuiltinPluginUpdate || hasAnyPluginUpdate,
+		hasPluginUpdate: hasPluginAttention,
 		tabSearchQuery,
 	});
 
@@ -233,7 +250,6 @@ function LoadedSettingsModal({
 		recentLogs,
 		clearRecentLogs,
 		currentScheme,
-		toggleAppearance,
 		searchPaletteOpen,
 		setSearchPaletteOpen,
 		searchActiveIdx,
@@ -409,15 +425,6 @@ function LoadedSettingsModal({
 					<div className="settings-head-actions">
 						<button
 							type="button"
-							className="settings-appearance-btn"
-							title={currentScheme === "dark" ? t("settingsSwitchLightMode") : t("settingsSwitchDarkMode")}
-							aria-label={currentScheme === "dark" ? t("settingsSwitchLightMode") : t("settingsSwitchDarkMode")}
-							onClick={toggleAppearance}
-						>
-							{currentScheme === "dark" ? <FiSun /> : <FiMoon />}
-						</button>
-						<button
-							type="button"
 							className={`settings-live-pill${saveStatus === "saving" ? " syncing" : ""}${
 								saveStatus === "failed" ? " failed" : ""
 							}`}
@@ -509,13 +516,22 @@ function LoadedSettingsModal({
 											onOpenPresetShare={setPresetShareFor}
 										/>
 									)}
-									{tab === "context" && <ContextQueueTab settings={settings} onPatch={setPartial} />}
+									{tab === "context" && <ContextQueueTab settings={settings} onPatch={setPartial} models={models} />}
 									{tab === "quick-ask" && <QuickAskSettings settings={settings} onChange={setPartial} />}
 									{tab === "scheduler" && (
 										<SchedulerPanel
 											tasks={chat.schedulerTasks}
 											cwd={chat.state?.cwd ?? ""}
 											models={settings.subagentModels}
+											// 只读视图 / 拿不到转录就不给改绑入口：没有持久身份的「绑定」只会造出新的串台。
+											activeConversation={
+												chat.state && !chat.state.readOnly && chat.state.sessionFile
+													? {
+															conversationId: chat.state.conversationId,
+															sessionFile: chat.state.sessionFile,
+														}
+													: undefined
+											}
 										/>
 									)}
 									{tab === "tools" && isPi && (
@@ -587,7 +603,7 @@ function LoadedSettingsModal({
 											settings={settings}
 											chat={chat}
 											managed={managed}
-											hasPluginUpdate={hasBuiltinPluginUpdate || hasAnyPluginUpdate}
+											hasPluginUpdate={hasPluginAttention}
 											pageEntries={uiSlots["settings.pages"]}
 											onPatch={setPartial}
 											onRunTerminalCommand={runTerminalCommand}

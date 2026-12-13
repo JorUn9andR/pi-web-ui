@@ -7,12 +7,12 @@ import {
 	UniversalSession,
 	UniversalAgentService,
 	MockAgentDriver,
-	ClaudeCodeDriver,
+	ClaudeAcpDriver,
 	type UniversalConversation,
 } from "../../server/universal/index.js";
 import "../../server/markers/index.js";
 import type { ServerMessage } from "../../server/protocol.js";
-import type { AgentEventSink } from "../../server/universal/driver-base.js";
+import type { AgentEventSink, AgentSessionReplayOutcome } from "../../server/universal/driver-base.js";
 import { foldSnapshotFrames } from "../helpers/snapshot-frames.js";
 
 describe("Universal Agent 底座体系单测", () => {
@@ -116,99 +116,19 @@ describe("Universal Agent 底座体系单测", () => {
 		});
 	});
 
-	describe("3. ClaudeCodeDriver 驱动行为与事件解析", () => {
+	describe("3. Claude 驱动能力声明与模型列表", () => {
 		it("能力声明与模型列表正常", async () => {
-			const driver = new ClaudeCodeDriver(tempDir);
+			const driver = new ClaudeAcpDriver(tempDir, { agentDir: tempDir });
 			expect(driver.id).toBe("claude-code");
-			// forkSession 已实现（分叉 CLI 转写尾部）
+			// 能力面由驱动声明：分叉走 session/fork，历史编辑走宿主上下文重建。
 			expect(driver.capabilities.supportsTreeFork).toBe(true);
-			expect(driver.capabilities.supportsHistoryEdit).toBe(false);
+			expect(driver.capabilities.supportsHistoryEdit).toBe(true);
 
 			const models = await driver.listModels();
 			expect(models.length).toBeGreaterThan(0);
 			expect(models[0].id).toBe("default");
 			expect(models.map((m) => m.id)).toEqual(expect.arrayContaining(["opus", "sonnet", "haiku"]));
 			expect(models.some((m) => m.id.startsWith("claude-3-"))).toBe(false);
-		});
-
-		it("能够正确解析 Claude Code NDJSON 事件流并分发到 sink", () => {
-			const driver = new ClaudeCodeDriver(tempDir);
-			const received: {
-				text: string[];
-				thinking: string[];
-				toolsStarted: Array<{ id: string; name: string }>;
-				toolsEnded: Array<{ id: string; output?: string; error?: string }>;
-				completeMeta?: unknown;
-			} = {
-				text: [],
-				thinking: [],
-				toolsStarted: [],
-				toolsEnded: [],
-			};
-
-			const sink = {
-				onTextDelta: (d: string) => received.text.push(d),
-				onThinkingDelta: (d: string) => received.thinking.push(d),
-				onToolStart: (id: string, name: string) => received.toolsStarted.push({ id, name }),
-				onToolEnd: (id: string, res: { output?: string; error?: string }) => received.toolsEnded.push({ id, ...res }),
-				onTurnComplete: (meta: unknown) => {
-					received.completeMeta = meta;
-				},
-				onError: () => {},
-			};
-
-			const activeJson = new Map<string, string>();
-			const parse = (evt: Record<string, unknown>) => {
-				(driver as any).handleClaudeEvent(evt, sink, activeJson);
-			};
-
-			parse({
-				type: "content_block_delta",
-				delta: { type: "thinking_delta", thinking: "Pondering problem..." },
-			});
-			expect(received.thinking).toEqual(["Pondering problem..."]);
-
-			parse({
-				type: "content_block_delta",
-				delta: { type: "text_delta", text: "I will list the files." },
-			});
-			expect(received.text).toEqual(["I will list the files."]);
-
-			parse({
-				type: "tool_use",
-				id: "call_abc",
-				name: "Bash",
-				input: { command: "ls -la" },
-			});
-			expect(received.toolsStarted).toEqual([{ id: "call_abc", name: "Bash" }]);
-
-			parse({
-				type: "tool_result",
-				tool_use_id: "call_abc",
-				content: "README.md\npackage.json",
-				is_error: false,
-			});
-			expect(received.toolsEnded).toEqual([{ id: "call_abc", output: "README.md\npackage.json" }]);
-
-			parse({
-				type: "result",
-				usage: {
-					input_tokens: 150,
-					output_tokens: 60,
-					cache_read_input_tokens: 100,
-					cache_creation_input_tokens: 0,
-				},
-				model: "claude-3-7-sonnet-20250219",
-			});
-			expect(received.completeMeta).toMatchObject({
-				usage: {
-					inputTokens: 150,
-					outputTokens: 60,
-					cacheReadTokens: 100,
-					cacheWriteTokens: 0,
-				},
-				model: "claude-3-7-sonnet-20250219",
-			});
 		});
 	});
 
@@ -411,6 +331,120 @@ describe("Universal Agent 底座体系单测", () => {
 			session.dispose();
 		});
 
+		it("回合结束时仍有活的原生子代理：子行保持运行，连接强制关闭才转 unknown", async () => {
+			let lastSink: AgentEventSink | undefined;
+			class KeepaliveChildDriver extends MockAgentDriver {
+				override async createSession() {
+					return "root-keep";
+				}
+
+				override liveSubagentSessionIds(): string[] {
+					return ["child-keep"];
+				}
+
+				override async sendPrompt(_prompt: string, _attachments: any, sink: AgentEventSink): Promise<void> {
+					lastSink = sink;
+					sink.onSubagentSpawned?.({
+						sessionId: "child-keep",
+						parentSessionId: "root-keep",
+						title: "Background",
+						state: { state: "running" },
+					});
+					// 父回合返回，但子代理仍在跑：连接保活，子行不能在本回合收尾时被标 unknown。
+					sink.onTurnComplete({});
+				}
+			}
+
+			const sent: ServerMessage[] = [];
+			const session = new UniversalSession({
+				clientId: "test-keepalive-child",
+				cwd: tempDir,
+				send: (msg) => sent.push(msg),
+				store: new UniversalSessionStore(tempDir),
+				driver: new KeepaliveChildDriver(tempDir),
+			});
+			await session.prompt("start");
+
+			const childFrame = sent
+				.filter((m) => m.type === "conversations")
+				.map((m) => m as Extract<ServerMessage, { type: "conversations" }>)
+				.filter((m) => m.conversations.some((c) => c.id === "acp-sa-child-keep"))
+				.at(-1);
+			expect(childFrame?.conversations.find((c) => c.id === "acp-sa-child-keep")).toMatchObject({
+				isStreaming: true,
+			});
+
+			// 连接被强制关闭（abort/dispose）：此时才标 unknown 并附原因。
+			lastSink?.onSubagentClosed?.("abort");
+			const afterClose = sent
+				.filter((m) => m.type === "conversations")
+				.map((m) => m as Extract<ServerMessage, { type: "conversations" }>)
+				.at(-1);
+			expect(afterClose?.conversations.find((c) => c.id === "acp-sa-child-keep")).toMatchObject({
+				isStreaming: false,
+			});
+
+			session.dispose();
+		});
+
+		it("父回合结束后子代理才收口：卡片结果照写转录，且不被收尾写成 interrupted", async () => {
+			let childSink: ReturnType<NonNullable<AgentEventSink["onSubagentSpawned"]>> | undefined;
+			class BackgroundChildDriver extends MockAgentDriver {
+				override async createSession() {
+					return "root-bg";
+				}
+
+				override liveSubagentSessionIds(): string[] {
+					return ["child-bg"];
+				}
+
+				override async sendPrompt(_prompt: string, _attachments: any, sink: AgentEventSink): Promise<void> {
+					childSink = sink.onSubagentSpawned?.({
+						sessionId: "child-bg",
+						parentSessionId: "root-bg",
+						title: "Background",
+						state: { state: "running" },
+					});
+					// 父回合带着一张「还在跑」的合成卡结束。
+					sink.onTurnComplete({});
+				}
+			}
+
+			const sent: ServerMessage[] = [];
+			const session = new UniversalSession({
+				clientId: "test-background-card",
+				cwd: tempDir,
+				send: (msg) => sent.push(msg),
+				store: new UniversalSessionStore(tempDir),
+				driver: new BackgroundChildDriver(tempDir),
+			});
+			await session.prompt("start");
+			const convId = session.activeConversationId();
+			const afterTurn = session.getMessagesOfConversation(convId) ?? [];
+			// 收尾不能把「还在跑」误报成「已中断」。
+			expect(
+				afterTurn.some((m) => m.role === "toolResult" && m.toolCallId === "sa-child-bg" && m.isError === true),
+			).toBe(false);
+
+			// 回合结束之后子代理才说话、才收口：卡片照旧写回父转录。
+			childSink?.onTextDelta("late answer");
+			childSink?.onState({
+				sessionId: "child-bg",
+				parentSessionId: "root-bg",
+				state: { state: "idle", stopReason: "end_turn" },
+			});
+			const messages = session.getMessagesOfConversation(convId) ?? [];
+			const card = messages
+				.flatMap((m) => m.content)
+				.find((block) => block.type === "toolCall" && block.id === "sa-child-bg");
+			expect(card).toBeDefined();
+			const result = messages.find((m) => m.role === "toolResult" && m.toolCallId === "sa-child-bg");
+			expect(result?.content).toEqual([{ type: "text", text: "late answer" }]);
+			expect(result?.isError).toBe(false);
+
+			session.dispose();
+		});
+
 		it("中止或异常结束回合时，原生 ACP 子代理同步停止转圈", async () => {
 			let resolveRun: (() => void) | undefined;
 			class AbortableNativeSubagentDriver extends MockAgentDriver {
@@ -587,7 +621,7 @@ describe("Universal Agent 底座体系单测", () => {
 					supportsSubagents: true,
 				};
 
-				override async replaySession(sessionId: string, sink: AgentEventSink): Promise<boolean> {
+				override async replaySession(sessionId: string, sink: AgentEventSink): Promise<AgentSessionReplayOutcome> {
 					this.replayed.push(sessionId);
 					sink.onSubagentReset?.();
 					const info = {
@@ -602,7 +636,7 @@ describe("Universal Agent 底座体系单测", () => {
 					const child = sink.onSubagentSpawned?.(info);
 					child?.onTextDelta("replayed child");
 					child?.onState(info);
-					return true;
+					return "replayed";
 				}
 			}
 
@@ -685,7 +719,7 @@ describe("Universal Agent 底座体系单测", () => {
 					supportsSubagents: true,
 				};
 
-				override async replaySession(sessionId: string, sink: AgentEventSink): Promise<boolean> {
+				override async replaySession(sessionId: string, sink: AgentEventSink): Promise<AgentSessionReplayOutcome> {
 					this.replayed.push(sessionId);
 					sink.onSubagentReset?.();
 					const info = {
@@ -696,7 +730,7 @@ describe("Universal Agent 底座体系单测", () => {
 						state: { state: "idle" },
 					};
 					sink.onSubagentSpawned?.(info)?.onTextDelta("replayed");
-					return true;
+					return "replayed";
 				}
 			}
 
@@ -928,91 +962,106 @@ describe("Universal Agent 底座体系单测", () => {
 		});
 	});
 
-	describe("6. ClaudeCodeDriver 事件流与工具调用解析", () => {
-		it("正确解析 assistant 消息中的 thinking 与 tool_use，以及 user 消息中的 tool_result", () => {
-			const driver = new ClaudeCodeDriver(tempDir);
-			const starts: Array<{ id: string; name: string; input: unknown }> = [];
-			const ends: Array<{ id: string; result: unknown }> = [];
-			const deltas: string[] = [];
-			const thinkings: string[] = [];
+	describe("7. ACP 压缩生命周期映射到横幅与摘要卡", () => {
+		class CompactionDriver extends MockAgentDriver {
+			private readonly gate: Promise<void>;
+			private releaseGate!: () => void;
+			constructor(
+				cwd: string,
+				private readonly terminalSummary?: string,
+				private readonly duplicateTerminal = false,
+			) {
+				super(cwd);
+				this.gate = new Promise<void>((resolve) => {
+					this.releaseGate = resolve;
+				});
+			}
 
-			const sink = {
-				onTextDelta: (delta: string) => deltas.push(delta),
-				onThinkingDelta: (th: string) => thinkings.push(th),
-				onToolStart: (id: string, name: string, input: unknown) => starts.push({ id, name, input }),
-				onToolEnd: (id: string, result: unknown) => ends.push({ id, result }),
-				onTurnComplete: () => {},
-				onError: () => {},
-			};
+			release() {
+				this.releaseGate();
+			}
 
-			const activeToolJson = new Map<string, string>();
+			override async createSession() {
+				return "compact-root";
+			}
 
-			(driver as any).handleClaudeEvent(
-				{
-					type: "assistant",
-					message: {
-						role: "assistant",
-						content: [{ type: "thinking", thinking: "正在构思方案..." }],
-					},
-				},
-				sink,
-				activeToolJson,
-			);
-			expect(thinkings).toEqual(["正在构思方案..."]);
+			override handlesNativeSlashCommand(name: string) {
+				return name === "compact";
+			}
 
-			(driver as any).handleClaudeEvent(
-				{
-					type: "assistant",
-					message: {
-						role: "assistant",
-						content: [{ type: "tool_use", id: "call_read_1", name: "Read", input: { file_path: "a.ts" } }],
-					},
-				},
-				sink,
-				activeToolJson,
-			);
-			expect(starts).toHaveLength(1);
-			expect(starts[0]).toEqual({ id: "call_read_1", name: "Read", input: { file_path: "a.ts" } });
+			override async sendPrompt(_prompt: string, _attachments: unknown, sink: AgentEventSink): Promise<void> {
+				sink.onCompactionUpdate?.({ compactionId: "cmp-1", status: "in_progress" });
+				await this.gate;
+				sink.onCompactionSummaryChunk?.({ compactionId: "cmp-1", text: "streamed summary" });
+				const terminal = {
+					compactionId: "cmp-1",
+					status: "completed" as const,
+					...(this.terminalSummary ? { summary: this.terminalSummary } : {}),
+				};
+				sink.onCompactionUpdate?.(terminal);
+				if (this.duplicateTerminal) sink.onCompactionUpdate?.(terminal);
+				sink.onTextDelta("done");
+				sink.onTurnComplete({});
+			}
+		}
 
-			(driver as any).handleClaudeEvent(
-				{
-					type: "assistant",
-					message: {
-						role: "assistant",
-						content: [{ type: "tool_use", id: "call_read_1", name: "Read", input: { file_path: "a.ts" } }],
-					},
-				},
-				sink,
-				activeToolJson,
-			);
-			expect(starts).toHaveLength(1);
+		async function runCompaction(prompt: string, terminalSummary?: string, duplicateTerminal = false) {
+			const sent: ServerMessage[] = [];
+			const driver = new CompactionDriver(tempDir, terminalSummary, duplicateTerminal);
+			const session = new UniversalSession({
+				clientId: "compact-test",
+				cwd: tempDir,
+				send: (msg) => sent.push(msg),
+				store: new UniversalSessionStore(tempDir),
+				driver,
+			});
+			const done = session.prompt(prompt);
+			await vi.waitFor(() => {
+				const state = foldSnapshotFrames(sent);
+				expect(state?.compaction).toBeTruthy();
+			});
+			const during = foldSnapshotFrames(sent)!;
+			driver.release();
+			await done;
+			const after = foldSnapshotFrames(sent)!;
+			session.dispose();
+			return { during, after };
+		}
 
-			(driver as any).handleClaudeEvent(
-				{
-					type: "user",
-					message: {
-						role: "user",
-						content: [{ type: "tool_result", tool_use_id: "call_read_1", content: "file content" }],
-					},
-				},
-				sink,
-				activeToolJson,
-			);
-			expect(ends).toHaveLength(1);
-			expect(ends[0]).toEqual({ id: "call_read_1", result: { output: "file content" } });
+		it("手动 /compact：横幅标记 manual，完成后落摘要卡并清横幅", async () => {
+			const { during, after } = await runCompaction("/compact", "final summary");
 
-			(driver as any).handleClaudeEvent(
-				{
-					type: "stream_event",
-					event: {
-						type: "content_block_delta",
-						delta: { type: "text_delta", text: "最终结果" },
-					},
-				},
-				sink,
-				activeToolJson,
-			);
-			expect(deltas).toEqual(["最终结果"]);
+			expect(during.compaction).toMatchObject({ reason: "manual" });
+			expect(typeof during.compaction?.startedAt).toBe("number");
+			expect(after.compaction).toBeNull();
+
+			const card = after.messages.find((m) => m.role === "compactionSummary");
+			expect(card).toMatchObject({
+				content: [{ type: "text", text: "final summary" }],
+				historyAvailable: false,
+			});
+			expect(card?.tokensBefore).toBeUndefined();
+			expect(
+				after.messages.some(
+					(m) => m.role === "assistant" && m.content.some((b) => b.type === "text" && b.text === "done"),
+				),
+			).toBe(true);
+		});
+
+		it("终端帧没有 summary 时用流式块拼出摘要", async () => {
+			const { after } = await runCompaction("/compact");
+			const card = after.messages.find((m) => m.role === "compactionSummary");
+			expect(card?.content).toEqual([{ type: "text", text: "streamed summary" }]);
+		});
+
+		it("重复的终端帧只落一张摘要卡", async () => {
+			const { after } = await runCompaction("/compact", "final summary", true);
+			expect(after.messages.filter((m) => m.role === "compactionSummary")).toHaveLength(1);
+		});
+
+		it("普通回合里的自动压缩标记为阈值触发", async () => {
+			const { during } = await runCompaction("continue");
+			expect(during.compaction).toMatchObject({ reason: "threshold" });
 		});
 	});
 });

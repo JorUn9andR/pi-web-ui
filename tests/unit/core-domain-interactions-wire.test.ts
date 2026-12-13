@@ -7,8 +7,8 @@ import {
 	createApprovalWaiter,
 	type ApprovalWaiter,
 	type InteractionKind,
-} from "../../packages/keel/src/domains/interactions/index.js";
-import type { TransportPort } from "../../packages/keel/src/contracts/ports.js";
+} from "../../server/core/runtime/domains/interactions/index.js";
+import type { TransportPort } from "../../server/core/runtime/contracts/ports.js";
 import type { ServerMessage } from "../../server/protocol.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -71,6 +71,7 @@ describe("interactions/wire · 发帧形状", () => {
 				toolCallId: "appr-1",
 				toolName: "bash",
 				params: {},
+				argsEditable: true,
 				conversationId: "c1",
 			},
 		]);
@@ -94,9 +95,12 @@ describe("interactions/wire · 发帧形状", () => {
 			params: { command: "rm -rf /" },
 			reason: "危险删除",
 			category: { id: "fs-delete", label: "fs-delete", labelEn: "fs-delete" },
+			// 本域的 `edit` 回执会真的套到工具调用参数上，所以「编辑后执行」必须标成可编辑。
+			argsEditable: true,
 			conversationId: "c1",
 		});
 		expect(Object.keys(pendingFrames(frames)[0] as Record<string, unknown>).sort()).toEqual([
+			"argsEditable",
 			"category",
 			"conversationId",
 			"id",
@@ -144,7 +148,7 @@ describe("interactions/wire · 发帧形状", () => {
 	});
 
 	it("源文件不读时钟（id 与登记序号都来自注入/本地计数）", () => {
-		const source = readFileSync(join(root, "packages", "keel", "src", "domains", "interactions", "wire.ts"), "utf8");
+		const source = readFileSync(join(root, "server", "core", "runtime", "domains", "interactions", "wire.ts"), "utf8");
 		expect(source).not.toMatch(/Date\.now|new Date\(/);
 	});
 });
@@ -161,6 +165,7 @@ describe("interactions/wire · 登记与快照", () => {
 				toolName: "bash",
 				params: { command: "ls" },
 				reason: "写文件",
+				argsEditable: true,
 				conversationId: "c1",
 			},
 		]);
